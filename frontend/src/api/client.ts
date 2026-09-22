@@ -1,0 +1,156 @@
+import type { components } from './schema'
+
+// FastAPI 的默认值在 OpenAPI 中表示为可选，但响应序列化始终包含这些字段。
+// 通过映射类型收紧生成类型，避免维护第二份手写接口定义。
+type DeepRequired<T> = T extends Array<infer U>
+  ? DeepRequired<U>[]
+  : T extends object
+    ? { [K in keyof T]-?: DeepRequired<T[K]> }
+    : T
+
+export type BatchSummary = components['schemas']['BatchSummary'] & {
+  platform: string
+  marketplace: string
+  language: string
+  template_key: string
+  image_text_language: 'zh-CN' | 'en'
+}
+type GeneratedProductDraft = DeepRequired<components['schemas']['ProductDraft-Output']>
+type GeneratedAsset = GeneratedProductDraft['assets'][number]
+export type ProductDraft = Omit<GeneratedProductDraft, 'assets'> & {
+  assets: Array<Omit<GeneratedAsset, 'role'> & {
+    role: string
+    sku_id: string | null
+    position: number
+    processing_requirements: string[]
+  }>
+}
+export type BatchDetail = Omit<components['schemas']['BatchDetail'], 'products'> & { products: ProductDraft[] }
+export type ValidationResponse = components['schemas']['ValidationResponse']
+export interface ImportRecord {
+  id: string
+  status: string
+  kind: string
+  filename: string
+  error_code?: string | null
+  error_message?: string | null
+  summary: {
+    file_count?: number
+    image_count?: number
+    filenames?: string[]
+    product_ids?: string[]
+    detected_fields?: string[]
+    missing_fields?: string[]
+    requires_review?: boolean
+    vision?: { available?: boolean; same_subject?: boolean | null; confidence?: number; warnings?: string[] }
+  }
+  created_at: string
+  updated_at: string
+}
+export type ArtifactPreview =
+  | { type: 'table'; sheet: string; rows: unknown[][]; truncated: boolean }
+  | { type: 'json'; value: unknown }
+  | { type: 'text'; value: string }
+export interface PlatformTemplate { key: string; label: string; platform: string; marketplace: string; language: string }
+export interface BatchBlocker {
+  id: string
+  code: string
+  message: string
+  product_id?: string | null
+  sku?: string | null
+  field?: string | null
+  excel_row?: number | null
+}
+export interface GeneratedImage {
+  id: string
+  product_id: string
+  filename: string
+  slot: string
+  preview_url: string
+  download_url: string
+  copy_url: string
+  address_type: 'public' | 'local'
+}
+export interface ManagedFile {
+  id: string
+  kind: string
+  slot?: string | null
+  filename: string
+  mime_type: string
+  url: string
+  public_url?: string | null
+  public_verified: boolean
+}
+export interface SingleImageJob {
+  id: string
+  status: string
+  image_text_language: 'zh-CN' | 'en'
+  upload_to_oss: boolean
+  stage_snapshot: Record<string, unknown> & { stage?: string; progress?: number; top1?: { title?: string; asin?: string } }
+  result: Record<string, unknown> & { images?: Array<{ ok: boolean; slot: string; file_id?: string; url?: string; error?: string }>; images_ok?: number }
+  retry_count: number
+  next_retry_at?: string | null
+  error_code?: string | null
+  error_message?: string | null
+  files: ManagedFile[]
+}
+
+const headers = { 'Content-Type': 'application/json' }
+
+async function request<T>(path: string, options?: RequestInit): Promise<T> {
+  const response = await fetch(path, options)
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({ detail: response.statusText }))
+    const error = new Error(typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail))
+    Object.assign(error, { status: response.status, body })
+    throw error
+  }
+  return response.json() as Promise<T>
+}
+
+export const api = {
+  listBatches: () => request<BatchSummary[]>('/api/v1/batches'),
+  listPlatformTemplates: () => request<PlatformTemplate[]>('/api/v1/platform-templates'),
+  createBatch: (payload: { name: string; platform: string; marketplace: string; language: string; template_key: string }) => request<BatchSummary>('/api/v1/batches', {
+    method: 'POST', headers, body: JSON.stringify(payload),
+  }),
+  getBatch: (id: string) => request<BatchDetail>(`/api/v1/batches/${id}`),
+  deleteBatch: (id: string) => request<{ message: string }>(`/api/v1/batches/${id}`, { method: 'DELETE' }),
+  createProduct: (batchId: string, draft: ProductDraft) => request<ProductDraft>(`/api/v1/batches/${batchId}/products`, {
+    method: 'POST', headers, body: JSON.stringify(draft),
+  }),
+  saveProduct: (draft: ProductDraft) => request<ProductDraft>(`/api/v1/products/${draft.id}`, {
+    method: 'PATCH', headers, body: JSON.stringify({ version: draft.version, draft }),
+  }),
+  confirmProduct: (id: string) => request<ProductDraft>(`/api/v1/products/${id}/confirm`, { method: 'POST' }),
+  validateBatch: (id: string) => request<ValidationResponse>(`/api/v1/batches/${id}/validate`, { method: 'POST' }),
+  runBatch: (id: string, imageTextLanguage: 'zh-CN' | 'en') => request<{ message: string }>(`/api/v1/batches/${id}/run`, {
+    method: 'POST', headers, body: JSON.stringify({ image_text_language: imageTextLanguage }),
+  }),
+  cancelBatch: (id: string) => request<{ message: string }>(`/api/v1/batches/${id}/cancel`, { method: 'POST' }),
+  retryProduct: (id: string) => request<{ message: string }>(`/api/v1/products/${id}/retry`, { method: 'POST' }),
+  listArtifacts: (id: string) => request<Array<{ id: string; kind: string; filename: string; product_id?: string }>>(`/api/v1/batches/${id}/artifacts`),
+  listImports: (id: string) => request<ImportRecord[]>(`/api/v1/batches/${id}/imports`),
+  deleteImport: (batchId: string, importId: string) => request<{ message: string }>(`/api/v1/batches/${batchId}/imports/${importId}`, { method: 'DELETE' }),
+  previewArtifact: (id: string) => request<ArtifactPreview>(`/api/v1/artifacts/${id}/preview`),
+  listBlockers: (id: string) => request<BatchBlocker[]>(`/api/v1/batches/${id}/blockers`),
+  listGeneratedImages: (id: string) => request<GeneratedImage[]>(`/api/v1/batches/${id}/generated-images`),
+  uploadFiles: async (id: string, files: File[]) => {
+    const body = new FormData()
+    files.forEach((file) => body.append('files', file))
+    body.append('kind', 'auto')
+    return request<{ import_ids: string[]; status: string }>(`/api/v1/batches/${id}/imports`, { method: 'POST', body })
+  },
+  createSingleImageJob: (image: File, imageTextLanguage: 'zh-CN' | 'en', uploadToOss: boolean) => {
+    const body = new FormData()
+    body.append('image', image)
+    body.append('image_text_language', imageTextLanguage)
+    body.append('upload_to_oss', String(uploadToOss))
+    return request<SingleImageJob>('/api/v1/single-image-jobs', { method: 'POST', body })
+  },
+  getSingleImageJob: (id: string) => request<SingleImageJob>(`/api/v1/single-image-jobs/${id}`),
+  retrySingleImageJob: (id: string, slot?: string) => request<{ message: string }>(`/api/v1/single-image-jobs/${id}/retry`, {
+    method: 'POST', headers, body: JSON.stringify({ slot: slot || null }),
+  }),
+  cancelSingleImageJob: (id: string) => request<{ message: string }>(`/api/v1/single-image-jobs/${id}/cancel`, { method: 'POST' }),
+}

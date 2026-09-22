@@ -1,0 +1,9 @@
+{
+  "mode": "check-update",
+  "platform": "voghion",
+  "catalog_count": 111,
+  "new_count": 0,
+  "changed_count": 0,
+  "skipped_count": 111,
+  "error_count": 0
+}

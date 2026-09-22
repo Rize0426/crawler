@@ -1,0 +1,440 @@
+from __future__ import annotations
+
+import inspect
+import base64
+import hashlib
+import sys
+import re
+import tempfile
+import unittest
+from io import BytesIO
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from openpyxl import load_workbook
+from PIL import Image
+
+import run_pipeline
+from app.pipeline import stages as pipeline_stages
+from app.assets.oss import OssAssetStore, sha256_file, upload_pipeline_assets
+from app.config import image_api_connection, validate_service_config, vision_description_models
+from app.domain.contracts import ImageTextLanguage
+from app.export.excel import write_import_draft
+from app.export.excel import load_product_facts
+from app.generation import images as image_generation
+from app.generation import text as text_generation
+from app.paths import (
+    IMAGE_MODULES_CONFIG,
+    IMAGE_PROMPT,
+    IMAGE_PROMPT_CHINESE,
+    IMPORT_TEMPLATE,
+    image_prompt_path,
+)
+from app.seed import extract_seed_content
+from app.validation import validate_startup
+
+
+class PipelineLogicTests(unittest.TestCase):
+    def test_seed_files_are_resolved_from_initial_sample(self) -> None:
+        self.assertEqual(run_pipeline.SEED_TXT.parent.name, "initial-samples")
+        self.assertEqual(run_pipeline.ASSET_GUIDE.parent.name, "initial-samples")
+        self.assertEqual(run_pipeline.SEED_TXT.parent.parent.name, "resources")
+        self.assertTrue(run_pipeline.SEED_IMAGE.is_file())
+        self.assertTrue(all(path.is_file() for path in run_pipeline.REFERENCE_IMAGES))
+
+    def test_import_template_is_resolved_from_resources(self) -> None:
+        self.assertEqual(IMPORT_TEMPLATE.parent.name, "resources")
+        self.assertTrue(IMPORT_TEMPLATE.is_file())
+
+    def test_extracts_suggested_english_title(self) -> None:
+        text = run_pipeline.SEED_TXT.read_text(encoding="utf-8-sig")
+        seed = extract_seed_content(text)
+        self.assertTrue(seed["title"])
+        self.assertRegex(seed["title"], r"[A-Za-z]")
+
+    def test_image_prompt_and_modules_are_product_independent_resources(self) -> None:
+        self.assertEqual(IMAGE_PROMPT.parent.name, "resources")
+        self.assertEqual(IMAGE_MODULES_CONFIG.parent.name, "resources")
+        seed = extract_seed_content(run_pipeline.SEED_TXT.read_text(encoding="utf-8-sig"))
+        template = IMAGE_PROMPT.read_text(encoding="utf-8-sig")
+        self.assertNotIn(seed["title"], template)
+        self.assertIn("@图片1", template)
+        self.assertIn("@图片2", template)
+        self.assertIn("{{product_copy}}", template)
+
+    def test_four_image_modules_have_distinct_themes(self) -> None:
+        modules = image_generation.load_image_modules(IMAGE_MODULES_CONFIG)
+        slots = [module["slot"] for module in modules]
+        descriptions = "\n".join(module["brief"] for module in modules)
+        self.assertEqual(len(slots), 4)
+        self.assertEqual(len(set(slots)), 4)
+        for theme in ("生活场景图", "细节 / 特写图", "卖点 / 功能图", "尺寸与规格图"):
+            self.assertIn(theme, descriptions)
+
+    def test_prompt_renders_current_context_and_reserves_safe_area(self) -> None:
+        template = IMAGE_PROMPT.read_text(encoding="utf-8-sig")
+        prompt = image_generation.image_prompt("尺寸与规格图", "Insulated Travel Bottle", template)
+        self.assertIn("Insulated Travel Bottle", prompt)
+        self.assertIn("@图片1", prompt)
+        self.assertIn("本次单张图片生成主题：尺寸与规格图", prompt)
+        self.assertNotIn("{{product_copy}}", prompt)
+
+    def test_image_prompt_language_is_runtime_only(self) -> None:
+        template_bytes = IMAGE_PROMPT.read_bytes()
+        template = template_bytes.decode("utf-8-sig")
+        chinese = image_generation.image_prompt("卖点图", "Travel Bottle", template, "zh-CN")
+        english = image_generation.image_prompt("卖点图", "Travel Bottle", template, "en")
+        self.assertIn("图片文案语言：zh-CN", chinese)
+        self.assertIn("必须使用简体中文", chinese)
+        self.assertIn("图片文案语言：en", english)
+        self.assertIn("必须使用英文", english)
+        self.assertEqual(IMAGE_PROMPT.read_bytes(), template_bytes)
+
+    def test_image_prompt_template_hash_is_fixed(self) -> None:
+        self.assertEqual(
+            hashlib.sha256(IMAGE_PROMPT.read_bytes()).hexdigest(),
+            "eac316da62dd60bf31eee0d5de3a031c49a024980d264d6cdaf1f2d0dc76b09e",
+        )
+
+    def test_image_prompt_template_is_selected_by_language(self) -> None:
+        """运行时语言必须解析到各自模板，不允许调用方猜测文件名。"""
+
+        self.assertEqual(image_prompt_path(ImageTextLanguage.EN), IMAGE_PROMPT)
+        self.assertEqual(image_prompt_path("zh-CN"), IMAGE_PROMPT_CHINESE)
+        self.assertEqual(IMAGE_PROMPT.name, "image_prompt_template.txt")
+        self.assertEqual(IMAGE_PROMPT_CHINESE.name, "image_prompt_template_Chinese.txt")
+
+    def test_default_cli_context_selects_chinese_prompt_template(self) -> None:
+        """旧 CLI 入口也必须按语言选择中文模板，避免绕过批次路由。"""
+
+        from app.pipeline.context import default_context
+
+        context = default_context(Path("output") / "test-zh", image_text_language="zh-CN")
+        self.assertEqual(context.image_text_language, ImageTextLanguage.ZH_CN)
+        self.assertEqual(context.image_prompt_path, IMAGE_PROMPT_CHINESE)
+
+    def test_legacy_batch_entry_uses_shared_reference_service(self) -> None:
+        """旧批次入口不能绕过统一的参考图下载与去重服务。"""
+
+        source = inspect.getsource(run_pipeline.run)
+        self.assertIn("ensure_generation_references", source)
+        self.assertIn("source=route.source", source)
+        self.assertIn("pipeline_context.seed_images[:1]", source)
+
+    def test_batch_image_stage_injects_full_product_text_and_routes_reference_source(self) -> None:
+        """批次生图必须注入完整商品信息 TXT，并按语言路由参考图数据源。"""
+
+        source = inspect.getsource(pipeline_stages.generate_images)
+        self.assertIn('current.seed_listing_path.read_text(encoding="utf-8-sig").strip()', source)
+        self.assertIn("source=route.source", source)
+        self.assertNotIn('seed["title"]', source)
+
+    def test_worker_stage_reuse_is_scoped_to_image_text_language(self) -> None:
+        """切换中英文时必须重跑采集、生图等阶段，不能复用另一条数据源的结果。"""
+
+        from app.worker.actors import _stage_idempotency_key
+
+        common = ("product-id", 3, "collect_candidates", "v1")
+        english = _stage_idempotency_key(*common, ImageTextLanguage.EN)
+        chinese = _stage_idempotency_key(*common, ImageTextLanguage.ZH_CN)
+
+        self.assertNotEqual(english, chinese)
+        self.assertEqual(english, _stage_idempotency_key(*common, "en"))
+
+    def test_chinese_image_prompt_has_only_the_confirmed_dynamic_slot_change(self) -> None:
+        """固定中文模板加入占位符后的内容，防止后续误改提示词主体。"""
+
+        template = IMAGE_PROMPT_CHINESE.read_text(encoding="utf-8-sig")
+        self.assertEqual(template.count("{{product_copy}}"), 1)
+        self.assertEqual(
+            hashlib.sha256(IMAGE_PROMPT_CHINESE.read_bytes()).hexdigest(),
+            "3f5f7a250b02c1cb248df605ed1c84c6eae4d479c72be131e5a475e913aa163f",
+        )
+
+    def test_vision_description_reuses_image_api_with_ordered_models(self) -> None:
+        """视觉描述复用生图 API 地址和密钥，但使用独立的文本视觉模型顺序。"""
+
+        config = {
+            "AIHUB_BASE_URL": "https://general.example/v1",
+            "AIHUB_API_KEY": "general-key",
+            "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
+            "AIHUB_IMAGE_API_KEY": "image-key",
+        }
+        self.assertEqual(image_api_connection(config), ("https://images.example/v1", "image-key"))
+        self.assertEqual(vision_description_models(config), ("gpt-5.6-sol", "gpt-5.5"))
+        issues = validate_service_config(
+            config,
+            require_text=False,
+            require_image=False,
+            require_oss=False,
+            require_vision=True,
+        )
+        self.assertFalse(any(issue["level"] == "error" for issue in issues))
+
+    def test_visual_description_model_override_does_not_change_image_generation_model(self) -> None:
+        """视觉描述模型覆盖不得污染独立的图片生成模型配置。"""
+
+        config = {
+            "AIHUB_VISION_PRIMARY_MODEL": "gpt-5.6-sol",
+            "AIHUB_VISION_FALLBACK_MODEL": "gpt-5.5",
+            "AIHUB_IMAGE_MODEL": "gpt-image-2",
+        }
+        self.assertEqual(vision_description_models(config), ("gpt-5.6-sol", "gpt-5.5"))
+        self.assertEqual(run_pipeline.build_image_payload(config, "prompt", [])[
+            "tools"
+        ][0]["model"], "gpt-image-2")
+
+    def test_image_prompt_uses_seed_title_not_optimized_listing(self) -> None:
+        template = IMAGE_PROMPT.read_text(encoding="utf-8-sig")
+        seed = extract_seed_content(run_pipeline.SEED_TXT.read_text(encoding="utf-8-sig"))
+        prompt = image_generation.image_prompt("卖点 / 功能图", seed["title"], template)
+        self.assertIn(seed["title"], prompt)
+        self.assertNotIn("Optimized replacement title", prompt)
+
+    def test_image_modules_exclude_unverified_competitor_claims(self) -> None:
+        modules = image_generation.load_image_modules(IMAGE_MODULES_CONFIG)
+        descriptions = "\n".join(module["brief"] for module in modules)
+        self.assertIn("不虚构竞品", descriptions)
+        self.assertIn("当前商品事实", descriptions)
+        self.assertIn("未知规格不估算", descriptions)
+
+    def test_empty_product_facts_remain_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "facts.json"
+            path.write_text('{"spu":"","skus":[]}', encoding="utf-8")
+            facts = load_product_facts(path)
+        self.assertEqual(facts["spu"], "")
+        self.assertEqual(facts["skus"], [])
+
+    def test_core_phrase_is_derived_for_an_arbitrary_product(self) -> None:
+        title = "Northwind Insulated Travel Bottle, Stainless Steel Drinkware"
+        self.assertEqual(run_pipeline.extract_core_phrase(title), "travel bottle")
+
+    def test_search_qualifiers_are_derived_from_the_current_title(self) -> None:
+        queries = run_pipeline.build_search_queries(
+            "travel bottle", "Northwind Travel Bottle, Stainless Steel Drinkware"
+        )
+        self.assertIn("travel bottle stainless steel drinkware", queries)
+        self.assertEqual(queries[-1], "travel bottle best seller")
+
+    def test_strict_relevance_requires_all_core_tokens(self) -> None:
+        self.assertTrue(run_pipeline.strict_relevance({"title": "Insulated Travel Bottle"}, "travel bottle"))
+        self.assertFalse(run_pipeline.strict_relevance({"title": "Travel Organizer"}, "travel bottle"))
+        self.assertFalse(run_pipeline.strict_relevance({"title": "Glass Bottle"}, "travel bottle"))
+        self.assertTrue(run_pipeline.strict_relevance({"title": "Sci-Fi Turret Model"}, "sci fi turret"))
+        self.assertTrue(run_pipeline.strict_relevance({"title": "Sci Fi Turret Model"}, "sci-fi turret"))
+
+    def test_strict_relevance_rejects_digital_only_result(self) -> None:
+        item = {"title": "Travel Bottle STL File Digital Download"}
+        self.assertFalse(run_pipeline.strict_relevance(item, "travel bottle"))
+        self.assertTrue(run_pipeline.strict_relevance(item, "travel bottle", seed_is_digital=True))
+
+    def test_browser_fallback_threshold(self) -> None:
+        self.assertTrue(run_pipeline.needs_browser_fallback(9))
+        self.assertFalse(run_pipeline.needs_browser_fallback(10))
+
+    def test_parent_asin_dedupe_keeps_more_complete_record(self) -> None:
+        records = [
+            {"id": "A000000001", "parent_asin": "P000000001", "title": "Travel Bottle"},
+            {"id": "A000000002", "parent_asin": "P000000001", "title": "Travel Bottle", "summary": "Five bullets", "bsr": "#10"},
+        ]
+        result = run_pipeline.dedupe_products(records)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["id"], "A000000002")
+
+    def test_image_payload_routes_models_correctly(self) -> None:
+        config = {"AIHUB_TEXT_MODEL": "gpt-main", "AIHUB_IMAGE_MODEL": "gpt-image-test"}
+        payload = run_pipeline.build_image_payload(config, "prompt", [])
+        self.assertEqual(payload["model"], "gpt-main")
+        self.assertEqual(payload["tools"][0]["model"], "gpt-image-test")
+        self.assertEqual(payload["tools"][0]["type"], "image_generation")
+
+    def test_text_generation_falls_back_to_independent_image_api_channel(self) -> None:
+        config = {
+            "AIHUB_BASE_URL": "https://primary.example/v1",
+            "AIHUB_API_KEY": "primary-key",
+            "AIHUB_TEXT_MODEL": "gpt-primary",
+            "AIHUB_TEXT_FALLBACK_MODEL": "gpt-5.5",
+            "AIHUB_IMAGE_BASE_URL": "https://alternate.example/v1",
+            "AIHUB_IMAGE_API_KEY": "alternate-key",
+        }
+        seed = {
+            "title": "Product Title", "bullets": "One\nTwo\nThree\nFour\nFive",
+            "description": "Description", "search_terms": "search terms",
+        }
+        response = {
+            "id": "response-1", "model": "gpt-5.5",
+            "choices": [{"message": {"content": '{"title":"Title","bullet_points":["1","2","3","4","5"],"description":"Description","search_terms":"terms"}'}}],
+        }
+        with patch.object(
+            text_generation, "http_json", side_effect=[RuntimeError("HTTP 429"), response],
+        ) as request:
+            listing, meta = text_generation.optimize_listing(config, seed, "guide", [])
+        self.assertEqual(listing["title"], "Title")
+        self.assertTrue(meta["ok"])
+        self.assertEqual(meta["channel"], "alternate_fallback")
+        self.assertEqual([item["channel"] for item in meta["attempts"]], ["primary", "alternate_fallback"])
+        self.assertEqual(request.call_args_list[0].args[0], "https://primary.example/v1/chat/completions")
+        self.assertEqual(request.call_args_list[0].kwargs["api_key"], "primary-key")
+        self.assertEqual(request.call_args_list[1].args[0], "https://alternate.example/v1/chat/completions")
+        self.assertEqual(request.call_args_list[1].kwargs["api_key"], "alternate-key")
+
+    def test_independent_image_api_prefers_edits_with_references(self) -> None:
+        image_buffer = BytesIO()
+        Image.new("RGB", (32, 32), "red").save(image_buffer, format="PNG")
+        encoded = base64.b64encode(image_buffer.getvalue()).decode("ascii")
+        config = {
+            "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
+            "AIHUB_IMAGE_API_KEY": "test-key",
+            "AIHUB_TEXT_MODEL": "gpt-main",
+            "AIHUB_IMAGE_MODEL": "gpt-image-test",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "result.jpg"
+            with patch.object(image_generation, "http_multipart_json", return_value={"data": [{"b64_json": encoded}]}), patch.object(image_generation, "http_json") as json_request:
+                result = run_pipeline.generate_detail_image(
+                    config, "prompt", output, [Path(directory) / "reference.jpg"]
+                )
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["route"], "/images/edits")
+            self.assertEqual(result["reference_mode"], "input_images")
+            self.assertTrue(output.is_file())
+            json_request.assert_not_called()
+
+    def test_excel_mapping_uses_local_paths_and_listing(self) -> None:
+        listing = {
+            "title": "A Valid Generic Product Title",
+            "bullet_points": ["One", "Two", "Three", "Four", "Five"],
+            "description": "Description",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "result.xlsx"
+            local_image = str(Path(directory) / "detail.jpg")
+            write_import_draft(target, listing, [{"ok": True, "output": local_image}])
+            workbook = load_workbook(target, read_only=True, data_only=False)
+            sheet = workbook["0"]
+            self.assertEqual(sheet.cell(3, 2).value, listing["title"])
+            self.assertIn("One", sheet.cell(3, 19).value)
+            self.assertEqual(sheet.cell(3, 17).value, local_image)
+            workbook.close()
+
+    def test_import_draft_clears_template_examples_and_blocks_missing_facts(self) -> None:
+        """Example values in the supplied template must never leak into a new import."""
+
+        listing = {"title": "Generic Product Title", "bullet_points": ["One"] * 5, "description": "Description"}
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "result.xlsx"
+            audit = write_import_draft(target, listing, [], facts={"dangerous_goods_code": 1, "skus": []})
+            self.assertEqual(audit["rows"], 1)
+            workbook = load_workbook(target, read_only=True, data_only=False)
+            sheet = workbook["0"]
+            self.assertIsNone(sheet.cell(3, 1).value)
+            self.assertIsNone(sheet.cell(4, 1).value)
+            self.assertFalse(audit["import_ready"])
+            self.assertTrue(any("sku" in blocker for blocker in audit["blockers"]))
+            workbook.close()
+
+    def test_oss_upload_uses_sha256_key_and_is_idempotent(self) -> None:
+        """A repeated local image must resolve to one stable OSS object key."""
+
+        class FakeBucket:
+            def __init__(self) -> None:
+                self.objects: set[str] = set()
+                self.put_calls = 0
+
+            def object_exists(self, key: str) -> bool:
+                return key in self.objects
+
+            def put_object_from_file(self, key: str, path: str, headers: dict) -> SimpleNamespace:
+                self.objects.add(key)
+                self.put_calls += 1
+                return SimpleNamespace(request_id="request", etag="etag")
+
+        bucket = FakeBucket()
+        fake_oss2 = SimpleNamespace(Auth=lambda *_: object(), Bucket=lambda *_: bucket)
+        config = {
+            "OSS_ACCESS_KEY_ID": "id",
+            "OSS_ACCESS_KEY_SECRET": "secret",
+            "OSS_BUCKET_NAME": "bucket",
+            "OSS_ENDPOINT": "oss-cn-beijing.aliyuncs.com",
+            "OSS_OBJECT_PREFIX": "products",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            image_path = Path(directory) / "sample.png"
+            Image.new("RGB", (32, 32), "blue").save(image_path)
+            with patch.dict(sys.modules, {"oss2": fake_oss2}), patch(
+                "app.assets.oss.public_url_reachable", return_value=(True, 200, "")
+            ):
+                store = OssAssetStore(config)
+                first = store.upload(image_path, product_id="sample", role="main")
+                second = store.upload(image_path, product_id="sample", role="main")
+            self.assertIn(sha256_file(image_path), first["object_key"])
+            self.assertEqual(first["object_key"], second["object_key"])
+            self.assertEqual(bucket.put_calls, 1)
+            self.assertNotIn("secret", str(first))
+
+    def test_pipeline_upload_preserves_input_image_roles(self) -> None:
+        class FakeStore:
+            def __init__(self, config: dict[str, str]) -> None:
+                self.config = config
+
+            def upload(self, path: Path, *, product_id: str, role: str) -> dict:
+                return {
+                    "ok": True, "local_path": str(path.resolve()), "public_url": f"https://cdn.example/{role}.jpg",
+                    "public_reachable": True,
+                }
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = []
+            for name in ("main", "front", "sku", "dimension", "feature", "scene", "detail", "extra"):
+                path = root / f"{name}.png"
+                Image.new("RGB", (16, 16), "blue").save(path)
+                paths.append(path)
+            generated = [
+                {"ok": True, "output": str(path), "slot": slot}
+                for path, slot in zip(paths[4:], ("feature", "scene", "detail", "extra"))
+            ]
+            input_assets = [
+                {"path": str(paths[0]), "role": "main", "position": 0},
+                {"path": str(paths[1]), "role": "front", "position": 1},
+                {"path": str(paths[2]), "role": "sku", "sku_id": "sku-id", "position": 2},
+                {"path": str(paths[3]), "role": "spec_2_image", "position": 3},
+            ]
+            with patch("app.assets.oss.OssAssetStore", FakeStore):
+                result = upload_pipeline_assets({}, paths[0], generated, product_id="product", input_assets=input_assets)
+            self.assertTrue(result["upload_complete"])
+            self.assertTrue(result["public_access_complete"])
+            self.assertEqual([item["role"] for item in result["input_assets"]], ["main", "sku", "spec_2_image"])
+            self.assertEqual(result["input_assets"][1]["sku_id"], "sku-id")
+
+    def test_preflight_validates_services_without_exposing_values(self) -> None:
+        """Preflight reports key names and blockers, never credential values."""
+
+        config = {
+            "AIHUB_BASE_URL": "https://text.example/v1",
+            "AIHUB_API_KEY": "text-secret",
+            "AIHUB_TEXT_MODEL": "text-model",
+            "AIHUB_IMAGE_BASE_URL": "https://image.example/v1",
+            "AIHUB_IMAGE_API_KEY": "image-secret",
+            "AIHUB_IMAGE_MODEL": "image-model",
+            "OSS_ACCESS_KEY_ID": "id",
+            "OSS_ACCESS_KEY_SECRET": "oss-secret",
+            "OSS_BUCKET_NAME": "bucket",
+            "OSS_ENDPOINT": "oss-cn-beijing.aliyuncs.com",
+        }
+        issues = validate_startup(config, require_text=True, require_image=True, require_oss=True)
+        serialized = str(issues)
+        self.assertFalse(any(item["level"] == "error" for item in issues))
+        self.assertNotIn("text-secret", serialized)
+        self.assertNotIn("image-secret", serialized)
+        self.assertNotIn("oss-secret", serialized)
+
+    def test_pipeline_has_no_interactive_input(self) -> None:
+        source = inspect.getsource(run_pipeline)
+        self.assertIsNone(re.search(r"\binput\s*\(", source))
+
+
+if __name__ == "__main__":
+    unittest.main()

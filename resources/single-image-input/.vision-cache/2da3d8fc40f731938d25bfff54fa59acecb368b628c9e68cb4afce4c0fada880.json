@@ -1,0 +1,95 @@
+{
+  "product_title_en": "3D-Printed Sci-Fi Turret Miniature",
+  "search_keyword_en": "sci-fi turret miniature",
+  "product_description_en": "A freestanding sci-fi turret miniature with a large cylindrical cannon, a box-shaped armored housing, two raised rear modules, and four splayed support legs. The model has a bright yellow, orange, red, and dark gray color scheme with molded vents, panel lines, and mechanical details. Visible layer lines suggest 3D-printed plastic construction, and the design is suited to tabletop gaming terrain, miniature displays, or science-fiction dioramas.",
+  "product_category_en": "Tabletop Gaming Terrain Miniatures",
+  "category_hypotheses_en": [
+    "Tabletop Gaming Terrain Miniatures",
+    "Sci-Fi Miniature Accessories",
+    "Diorama Models",
+    "3D-Printed Display Models"
+  ],
+  "use_case_en": "Used as a stationary weapon emplacement or terrain feature for tabletop games, science-fiction dioramas, and miniature displays.",
+  "material_or_process_en": "Multicolor 3D-printed plastic with visible additive-manufacturing layer lines and assembled mechanical-style components.",
+  "exact_search_queries_en": [
+    "3D printed sci-fi turret miniature",
+    "tabletop gaming cannon turret terrain",
+    "four leg sci-fi gun emplacement",
+    "yellow futuristic turret miniature",
+    "sci-fi defense turret terrain model"
+  ],
+  "reference_search_queries_en": [
+    "tabletop sci-fi terrain",
+    "miniature gun emplacement",
+    "futuristic cannon model",
+    "space wargaming terrain",
+    "3D printed defense turret",
+    "robotic sentry turret miniature"
+  ],
+  "search_queries_en": [
+    "3D printed sci-fi turret miniature",
+    "tabletop gaming cannon turret terrain",
+    "four leg sci-fi gun emplacement",
+    "yellow futuristic turret miniature",
+    "sci-fi defense turret terrain model",
+    "tabletop sci-fi terrain",
+    "miniature gun emplacement",
+    "futuristic cannon model",
+    "space wargaming terrain",
+    "3D printed defense turret",
+    "robotic sentry turret miniature"
+  ],
+  "must_have_terms_en": [
+    "sci-fi turret",
+    "turret miniature",
+    "cannon",
+    "tabletop terrain"
+  ],
+  "optional_terms_en": [
+    "3D printed",
+    "four leg",
+    "gun emplacement",
+    "defense turret",
+    "futuristic",
+    "yellow"
+  ],
+  "hard_exclusions_en": [
+    "real firearm",
+    "camera turret",
+    "water sprinkler",
+    "drill",
+    "vehicle-mounted weapon"
+  ],
+  "negative_keywords_en": [
+    "tank",
+    "action figure",
+    "Nerf blaster",
+    "security camera",
+    "airsoft gun",
+    "irrigation sprinkler",
+    "chess piece"
+  ],
+  "visible_facts": [
+    "The object has one large forward-facing cylindrical cannon.",
+    "The main housing is predominantly bright yellow.",
+    "Dark gray side panels and mechanical joints are visible.",
+    "An orange platform separates the upper housing from the base.",
+    "Four angled support legs form a stationary base.",
+    "Two tall red rectangular modules rise behind the main housing.",
+    "The surfaces include vents, recessed panels, slots, and geometric mechanical detailing.",
+    "Fine horizontal layer lines are visible on several surfaces."
+  ],
+  "uncertainties": [
+    "The exact scale and physical dimensions cannot be determined from the image.",
+    "It is unclear whether any cannon, platform, or leg components articulate.",
+    "The exact plastic type and printing method cannot be confirmed from appearance alone.",
+    "The intended tabletop game system, if any, is unknown.",
+    "The image does not establish whether the item is sold assembled, painted, or as printable files."
+  ],
+  "confidence": 0.93,
+  "model": "gpt-5.5",
+  "channel": "alternate_fallback",
+  "input_file": "D:\\cmy\\crawler\\resources\\单图生图输入\\微信图片_20260917131833_3_1.jpg",
+  "cache_hit": false,
+  "vision_schema_version": 2
+}

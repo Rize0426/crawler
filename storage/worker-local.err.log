@@ -1,0 +1,4 @@
+[2026-09-16 18:04:17,450] [PID 40692] [MainThread] [dramatiq.MainProcess] [INFO] Dramatiq '1.18.0' is booting up.
+[2026-09-16 18:04:17,253] [PID 32720] [MainThread] [dramatiq.WorkerProcess(0)] [INFO] Worker process is ready for action.
+[2026-09-16 18:04:20,836] [PID 43764] [MainThread] [dramatiq.ForkProcess(0)] [INFO] Fork process 'dramatiq.middleware.prometheus:_run_exposition_server' is ready for action.
+[2026-09-16 18:04:21,115] [PID 32720] [Thread-8] [dramatiq.worker.WorkerThread] [WARNING] Actor 'recover_stale_jobs' returned a value that is not None, and you haven't added the Results middleware to the broker, so the value has been discarded. Consider adding the Results middleware to your broker or piping the result into another actor.

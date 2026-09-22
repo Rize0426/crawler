@@ -1,0 +1,130 @@
+"""本地图片分类器。只做图片质量、主体和规格图分类，不生成商品事实字段。"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageFilter, ImageStat
+
+
+CLASSIFIER_VERSION = "local-rules-v1"
+_DIMENSION_TERMS = ("尺寸", "规格", "dimension", "dimensions", "size", "spec", "measurement", "measure")
+_DETAIL_TERMS = ("细节", "特写", "detail", "closeup", "close-up", "macro")
+_PACKAGE_TERMS = ("包装", "说明书", "package", "packaging", "manual", "instruction")
+
+
+def _name_tokens(path: Path) -> str:
+    """将文件名标准化为可审计的分类文本。"""
+    return re.sub(r"[\W_]+", " ", path.stem.lower(), flags=re.UNICODE).strip()
+
+
+def _edge_ratio(image: Image.Image) -> float:
+    """用边缘像素比例估计图片是否主要展示结构或细节。"""
+    gray = image.convert("L").resize((96, 96))
+    edges = gray.filter(ImageFilter.FIND_EDGES)
+    values = list(edges.getdata())
+    return sum(value >= 48 for value in values) / max(len(values), 1)
+
+
+def classify_image(path: Path) -> dict[str, Any]:
+    """为单张图片输出主体、尺寸图和角色分类。"""
+    tokens = _name_tokens(path)
+    with Image.open(path) as source:
+        image = source.convert("RGB")
+        width, height = image.size
+        stat = ImageStat.Stat(image.resize((32, 32)))
+        brightness = sum(stat.mean) / 3 / 255
+        edge_ratio = _edge_ratio(image)
+    dimension_hint = any(term in tokens for term in _DIMENSION_TERMS) or bool(
+        re.search(r"(?:\d+(?:[.]\d+)?\s*(?:mm|cm|in|inch)|\d+\s*[x×*]\s*\d+)", tokens)
+    )
+    package_hint = any(term in tokens for term in _PACKAGE_TERMS)
+    detail_hint = any(term in tokens for term in _DETAIL_TERMS)
+    white_background = brightness >= 0.84 and edge_ratio <= 0.34
+    is_subject = not package_hint
+    if dimension_hint:
+        role = "spec_2_image"
+    elif detail_hint or edge_ratio >= 0.42:
+        role = "detail"
+    elif white_background:
+        role = "main"
+    else:
+        role = "other"
+    confidence = 0.9 if dimension_hint or package_hint else (0.72 if white_background else 0.55)
+    return {
+        "file": str(path.resolve()),
+        "width": width,
+        "height": height,
+        "aspect_ratio": round(width / height, 4) if height else None,
+        "role": role,
+        "is_subject": is_subject,
+        "is_dimension_image": dimension_hint,
+        "confidence": confidence,
+        "source": "local_rules",
+        "classifier_version": CLASSIFIER_VERSION,
+        "signals": {
+            "filename_dimension_hint": dimension_hint,
+            "filename_package_hint": package_hint,
+            "filename_detail_hint": detail_hint,
+            "white_background_hint": white_background,
+            "edge_ratio": round(edge_ratio, 4),
+        },
+    }
+
+
+def classify_images(paths: list[Path]) -> dict[str, Any]:
+    """串行分类图片并返回可写入导入审计的结果。"""
+    results: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    for path in paths:
+        try:
+            results.append(classify_image(path))
+        except Exception as error:
+            warnings.append(f"图片分类失败：{path.name}: {str(error)[:200]}")
+            results.append({
+                "file": str(path.resolve()),
+                "role": "other",
+                "is_subject": None,
+                "is_dimension_image": False,
+                "confidence": 0.0,
+                "source": "local_rules",
+                "error": "IMAGE_CLASSIFICATION_FAILED",
+            })
+    subject_results = [item for item in results if item.get("is_subject") is True]
+    same_subject = bool(subject_results) and len(subject_results) == len(results)
+    if len(results) > 1:
+        warnings.append("同主体判断仅依据本地图片规则，复杂多主体图片需要人工确认")
+    if any(item.get("confidence", 0) < 0.6 for item in results):
+        warnings.append("存在低置信度图片分类，禁止自动提交外部表单")
+    groups = [list(range(1, len(results) + 1))] if same_subject else []
+    return {
+        "available": True,
+        "provider": "local_rules",
+        "model": CLASSIFIER_VERSION,
+        "same_subject": same_subject if results else None,
+        "confidence": min((float(item.get("confidence", 0)) for item in results), default=0.0),
+        "groups": groups,
+        "images": results,
+        "warnings": warnings,
+        "requires_review": bool(warnings) or any(item.get("confidence", 0) < 0.8 for item in results),
+    }
+
+
+def select_local_references(paths: list[Path], count: int = 3) -> list[int]:
+    """按角色优先级串行选择互补图片，返回 1 开始的序号。"""
+    if len(paths) < count:
+        raise ValueError(f"参考图候选不足：需要 {count} 张，当前 {len(paths)} 张")
+    priority = {"main": 0, "spec_2_image": 1, "detail": 2, "other": 3}
+    classified = [(index, classify_image(path)) for index, path in enumerate(paths, 1)]
+    classified.sort(key=lambda item: priority.get(item[1]["role"], 9))
+    selected: list[int] = []
+    seen_roles: set[str] = set()
+    for index, item in classified:
+        if item["role"] not in seen_roles or len(selected) < count:
+            selected.append(index)
+            seen_roles.add(item["role"])
+        if len(selected) == count:
+            break
+    return selected

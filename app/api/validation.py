@@ -1,0 +1,124 @@
+"""运行前的服务端业务校验，前端校验不能替代本模块。"""
+
+import re
+
+from app.domain.contracts import FieldSource, IssueLevel, ProductDraft, ValidationIssue
+
+
+def validate_product(product: ProductDraft) -> list[ValidationIssue]:
+    issues: list[ValidationIssue] = []
+    required_product_fields = {
+        "spu": (product.spu.value, "SPU（商品组编码）"),
+        "title": (product.listing.english_title.value or product.title.value, "商品标题或英文标题"),
+        "category_id": (product.category_id.value, "平台类目 ID"),
+        "brand_id": (product.brand_id.value, "品牌 ID"),
+        "weight": (product.weight.value, "重量"),
+        "package_length": (product.package_length.value, "包装长度"),
+        "package_width": (product.package_width.value, "包装宽度"),
+        "package_height": (product.package_height.value, "包装高度"),
+    }
+    for field_name, (value, label) in required_product_fields.items():
+        if value not in (None, ""):
+            continue
+        issues.append(ValidationIssue(
+            level=IssueLevel.ERROR, code="REQUIRED_FIELD", message=f"{label}不能为空",
+            product_id=product.id, field=field_name,
+        ))
+
+    title = str(product.title.value or "")
+    if title and (
+        not 30 <= len(title) <= 150
+        or not re.fullmatch(r"[\x20-\x7E]+", title)
+        or not re.search(r"[A-Za-z]", title)
+    ):
+        issues.append(ValidationIssue(
+            level=IssueLevel.ERROR, code="TITLE_FORMAT",
+            message="商品标题须为 30-150 个英文可打印字符，并至少包含一个英文字母",
+            product_id=product.id, field="title",
+        ))
+
+    def validate_id(field_name: str, value: object, label: str, minimum: int, maximum: int) -> None:
+        """验证以字符串保存的平台 ID，避免浏览器改写前导零。"""
+
+        if value in (None, ""):
+            return
+        raw = str(value)
+        if not raw.isascii() or not raw.isdigit() or not minimum <= int(raw) <= maximum:
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR, code="ID_FORMAT",
+                message=f"{label}请输入 {minimum}-{maximum} 的纯数字",
+                product_id=product.id, field=field_name,
+            ))
+
+    validate_id("category_id", product.category_id.value, "平台类目 ID", 1, 99999)
+    validate_id("brand_id", product.brand_id.value, "品牌 ID", 0, 999999)
+    validate_id("size_template_id", product.size_template_id.value, "尺码表 ID", 0, 999999)
+
+    for field_name, value, label in (
+        ("weight", product.weight.value, "重量"),
+        ("package_length", product.package_length.value, "包装长度"),
+        ("package_width", product.package_width.value, "包装宽度"),
+        ("package_height", product.package_height.value, "包装高度"),
+    ):
+        if value not in (None, "") and float(value) <= 0:
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR, code="POSITIVE_VALUE_REQUIRED", message=f"{label}必须大于 0",
+                product_id=product.id, field=field_name,
+            ))
+    if not product.assets:
+        issues.append(ValidationIssue(
+            level=IssueLevel.ERROR, code="IMAGE_REQUIRED", message="至少需要一张可识别的商品图片",
+            product_id=product.id, field="assets",
+        ))
+    elif sum(asset.valid and asset.role.value == "main" for asset in product.assets) != 1:
+        issues.append(ValidationIssue(
+            level=IssueLevel.ERROR, code="MAIN_IMAGE_REQUIRED", message="必须且只能指定一张商品主图",
+            product_id=product.id, field="assets",
+        ))
+    for index, sku in enumerate(product.skus):
+        for field_name, value, label in (
+            ("sku", sku.sku.value, "SKU 编码"),
+            ("price", sku.price.value, "售价"),
+            ("stock", sku.stock.value, "库存"),
+            ("spec_1", sku.spec_1.value, "规格 1"),
+            ("spec_2", sku.spec_2.value, "规格 2"),
+        ):
+            if value in (None, ""):
+                issues.append(ValidationIssue(
+                    level=IssueLevel.ERROR, code="REQUIRED_FIELD", message=f"第 {index + 1} 个变体的{label}不能为空",
+                    product_id=product.id, spu=product.spu.value, field=f"skus.{index}.{field_name}",
+                ))
+        sku_value = str(sku.sku.value or "")
+        if len(sku_value) > 150:
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR, code="SKU_TOO_LONG", message=f"第 {index + 1} 个变体的 SKU 编码最多 150 个字符",
+                product_id=product.id, spu=product.spu.value, sku=sku_value, field=f"skus.{index}.sku",
+            ))
+        stock = sku.stock.value
+        if stock not in (None, "") and (isinstance(stock, bool) or int(stock) != stock or not 0 <= int(stock) <= 99999):
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR, code="STOCK_FORMAT", message=f"第 {index + 1} 个变体的库存须为 0-99999 的整数",
+                product_id=product.id, spu=product.spu.value, sku=sku_value, field=f"skus.{index}.stock",
+            ))
+        for field_name, value, label in (("spec_1", sku.spec_1.value, "规格 1"), ("spec_2", sku.spec_2.value, "规格 2")):
+            raw = str(value or "")
+            if raw and ("：" in raw or ":" not in raw or any(not part.strip() for part in raw.split(":", 1))):
+                issues.append(ValidationIssue(
+                    level=IssueLevel.ERROR, code="SPEC_FORMAT",
+                    message=f"第 {index + 1} 个变体的{label}须使用英文半角冒号，例如 color:Black",
+                    product_id=product.id, spu=product.spu.value, sku=sku_value, field=f"skus.{index}.{field_name}",
+                ))
+    # LLM/视觉推测事实未经人工确认时禁止进入 ready。
+    automatic_sources = {FieldSource.LLM, FieldSource.VISION}
+    fields = {
+        "category_id": product.category_id,
+        "brand_id": product.brand_id,
+        "weight": product.weight,
+    }
+    for name, field in fields.items():
+        if field.value is not None and field.source in automatic_sources and not field.confirmed:
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR, code="UNCONFIRMED_INFERENCE",
+                message="模型推测值必须人工确认", product_id=product.id, field=name,
+            ))
+    return issues

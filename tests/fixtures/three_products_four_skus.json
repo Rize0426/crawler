@@ -1,0 +1,8 @@
+{
+  "name": "三商品四SKU",
+  "products": [
+    {"spu": {"value": "SPU-A", "source": "manual", "confirmed": true}, "skus": [{"sku": {"value": "SKU-A", "source": "manual", "confirmed": true}}]},
+    {"spu": {"value": "SPU-B", "source": "manual", "confirmed": true}, "skus": [{"sku": {"value": "SKU-B1", "source": "manual", "confirmed": true}}, {"sku": {"value": "SKU-B2", "source": "manual", "confirmed": true}}]},
+    {"spu": {"value": "SPU-C", "source": "manual", "confirmed": true}, "skus": [{"sku": {"value": "SKU-C", "source": "manual", "confirmed": true}}]}
+  ]
+}

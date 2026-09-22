@@ -1,0 +1,12 @@
+.env
+output/
+__pycache__/
+*.pyc
+.venv/
+docs/
+storage/taobao-auth/
+storage/taobao-login-profile/
+secrets/
+frontend/node_modules/
+storage/batches/
+storage/runtimes-logs/

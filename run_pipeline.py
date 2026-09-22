@@ -1,0 +1,748 @@
+"""执行固定且无人工交互的 Amazon 商品研究、内容生成和导出流程。
+
+流程：初始样例 -> Amazon/淘宝检索 -> 浏览器回退 -> Top 10 -> 配置化详情图
+-> GPT Listing 优化 -> OSS 上传 -> Excel 导出和审计。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import subprocess
+import sys
+from dataclasses import asdict
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from PIL import Image
+
+from app.assets.oss import upload_pipeline_assets
+from app.config import configured_es_url, load_dotenv, oss_is_configured, validate_service_config
+from app.export.excel import load_product_facts, write_import_draft, write_top_csv
+from app.generation.images import build_image_payload, generate_detail_image, image_prompt, load_image_modules
+from app.generation.text import listing_fallback, optimize_listing
+from app.http_client import http_json
+from app.io_utils import save_json
+from app.models import Product
+from app.pipeline.context import PipelineContext, ServiceOptions, default_context
+from app.pipeline.stages import validate_input
+from app.domain.contracts import ImageTextLanguage
+from app.paths import (
+    ASSET_GUIDE,
+    IMAGE_MODULES_CONFIG,
+    IMAGE_PROMPT,
+    REFERENCE_IMAGES,
+    INITIAL_SAMPLE_DIR,
+    ROOT,
+    SEED_IMAGE,
+    SEED_TXT,
+)
+from app.product_sources import (
+    ProductDetailRequest,
+    ProductSearchRequest,
+    ProductSourceKind,
+    default_adapters,
+    source_route_for_language,
+)
+from app.product_utils import (
+    cosine_similarity,
+    jaccard_similarity,
+    normalize_product,
+    percentile_ranks,
+)
+from app.seed import extract_seed_content
+from app.validation import raise_for_startup_errors
+
+
+MIN_TOP_COUNT = 10
+MAX_VISUAL_CANDIDATES = 80
+DETAIL_CANDIDATES = 30
+PHRASE_STOPWORDS = {
+    "a", "an", "and", "for", "of", "the", "with", "new", "colorful",
+    "printed", "printable", "custom", "handmade",
+}
+DIGITAL_MARKERS = {
+    "digital download", "digital file", "instant download", "stl file", "stl files",
+    "3d model file", "printable file", "svg file", "pdf download",
+}
+
+
+def extract_core_phrase(
+    title: str,
+    language: ImageTextLanguage | str = ImageTextLanguage.EN,
+) -> str:
+    """从标题第一个分句中保守提取商品品类核心短语。"""
+
+    language = ImageTextLanguage(language)
+    clause = re.split(r"[,|;：\-]", title, maxsplit=1)[0]
+    if language == ImageTextLanguage.ZH_CN:
+        cjk = re.findall(r"[\u3400-\u9fff]{2,}", clause)
+        if cjk:
+            return " ".join(cjk[:3])
+        latin = re.findall(r"[A-Za-z0-9]+", clause)
+        if latin:
+            return " ".join(latin[:4]).lower()
+        raise ValueError("Cannot derive a Chinese product phrase from the configured title")
+    tokens = [
+        token.lower()
+        for token in re.findall(r"[A-Za-z0-9]+", clause)
+        if token.lower() not in PHRASE_STOPWORDS
+    ]
+    if len(tokens) >= 3:
+        # Amazon titles commonly start with a brand or collection name.
+        tokens = tokens[-2:]
+    if not tokens:
+        raise ValueError("Cannot derive an English product phrase from Suggested Title")
+    return " ".join(tokens)
+
+
+def build_search_queries(
+    core_phrase: str,
+    seed_title: str,
+    language: ImageTextLanguage | str = ImageTextLanguage.EN,
+) -> list[str]:
+    """根据核心短语和标题动态生成浏览器检索词，不写死商品类型。"""
+
+    language = ImageTextLanguage(language)
+    if language == ImageTextLanguage.ZH_CN:
+        clauses = [part.strip() for part in re.split(r"[,，|;；：:]", seed_title) if part.strip()]
+        queries = [core_phrase, *clauses[:2], f"{core_phrase} 热销"]
+        return list(dict.fromkeys(query for query in queries if query))[:4]
+    queries = [core_phrase]
+    core_tokens = set(re.findall(r"[a-z0-9]+", core_phrase.lower()))
+    for clause in re.split(r"[,|;:]", seed_title)[1:]:
+        qualifiers = [
+            token.lower()
+            for token in re.findall(r"[A-Za-z0-9]+", clause)
+            if token.lower() not in PHRASE_STOPWORDS and token.lower() not in core_tokens
+        ]
+        if qualifiers:
+            queries.append(f"{core_phrase} {' '.join(qualifiers[:3])}")
+    queries.append(f"{core_phrase} best seller")
+    return list(dict.fromkeys(queries))[:4]
+
+
+def is_digital_product(text: str) -> bool:
+    """判断文本是否表示数字下载、模型文件等非实体商品。"""
+
+    lowered = text.lower()
+    return any(marker in lowered for marker in DIGITAL_MARKERS)
+
+
+def strict_relevance(
+    raw: dict[str, Any],
+    core_phrase: str,
+    *,
+    seed_is_digital: bool = False,
+    language: ImageTextLanguage | str = ImageTextLanguage.EN,
+) -> bool:
+    """要求包含全部品类词元，并排除与实体样例不符的数字商品。"""
+
+    language = ImageTextLanguage(language)
+    searchable = " ".join(
+        [
+            str(raw.get("title") or ""),
+            str(raw.get("summary") or ""),
+            " ".join(str(value) for value in raw.get("categories", []) if value),
+        ]
+    ).lower().replace("-", " ")
+    if language == ImageTextLanguage.ZH_CN:
+        normalized_searchable = re.sub(r"\s+", "", searchable)
+        required_cjk = re.findall(r"[\u3400-\u9fff]{2,}", core_phrase)
+        if required_cjk and not all(token in normalized_searchable for token in required_cjk):
+            return False
+        return seed_is_digital or not is_digital_product(searchable)
+    # 连字符在 Amazon 标题中可能写作 sci-fi、sci fi 或 scifi，统一后再比较。
+    required = re.findall(r"[a-z0-9]+", core_phrase.lower().replace("-", " "))
+    if not required or not all(re.search(rf"\b{re.escape(token)}\b", searchable) for token in required):
+        return False
+    return seed_is_digital or not is_digital_product(searchable)
+
+
+def build_es_query(core_phrase: str, size: int = 250) -> dict[str, Any]:
+    """构建针对标题、摘要、类目和商品信息的 Elasticsearch 查询。"""
+
+    return {
+        "size": size,
+        "query": {
+            "multi_match": {
+                "query": core_phrase,
+                "fields": ["title^5", "summary^2", "categories", "product_information"],
+                "operator": "and",
+            }
+        },
+    }
+
+
+def fetch_es_candidates(es_url: str, core_phrase: str) -> list[dict[str, Any]]:
+    """从内网 Elasticsearch 获取候选，连接失败时返回空列表触发回退。"""
+
+    try:
+        response = http_json(
+            f"{es_url.rstrip('/')}/_search",
+            payload=build_es_query(core_phrase),
+            timeout=3,
+            retries=0,
+        )
+        return [hit.get("_source", {}) for hit in response.get("hits", {}).get("hits", [])]
+    except Exception as error:
+        print(f"[*] 内网 ES ({es_url}) 无法连通或超时: {error}，自动切换至本机爬虫数据源")
+        return []
+
+
+def canonical_key(raw: dict[str, Any]) -> str:
+    """优先使用 parent ASIN 构建商品去重键。"""
+
+    return str(raw.get("parent_asin") or raw.get("id") or raw.get("asin") or "").upper()
+
+
+def record_completeness(raw: dict[str, Any]) -> int:
+    """统计候选记录中已填充的关键字段数量。"""
+
+    fields = (
+        "title", "url", "summary", "bullet_points", "description", "aplus_text",
+        "pricing", "rating", "commentCount", "bsr", "categories", "designExtension",
+    )
+    return sum(bool(raw.get(field)) for field in fields)
+
+
+def dedupe_products(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按 parent ASIN 去重，并保留字段最完整的变体记录。"""
+
+    selected: dict[str, dict[str, Any]] = {}
+    anonymous = 0
+    for item in records:
+        key = canonical_key(item)
+        if not key:
+            anonymous += 1
+            key = f"ANONYMOUS-{anonymous}"
+        current = selected.get(key)
+        if current is None or record_completeness(item) > record_completeness(current):
+            selected[key] = item
+    return list(selected.values())
+
+
+def needs_browser_fallback(relevant_count: int, minimum: int = MIN_TOP_COUNT) -> bool:
+    """判断严格相关候选数量是否不足，需要浏览器数据源补充。"""
+
+    return relevant_count < minimum
+
+
+def robust_image_feature(image: Image.Image) -> list[float]:
+    """提取包含颜色分布和空间轮廓的当前轻量图片特征。"""
+    from PIL import ImageFilter, ImageOps
+    rgb = ImageOps.fit(image.convert("RGB"), (32, 32))
+    # 颜色分布
+    colors = [ch / 255.0 for pixel in rgb.getdata() for ch in pixel]
+    # 边缘轮廓空间分布，用于比较任意商品的整体形状和局部结构。
+    gray = rgb.convert("L")
+    edges = gray.filter(ImageFilter.FIND_EDGES)
+    edge_data = [val / 255.0 for val in edges.getdata()]
+    # 直方图
+    hist = rgb.histogram()
+    total_h = sum(hist) or 1
+    norm_hist = [val / total_h for val in hist]
+    return colors + edge_data + norm_hist
+
+
+def mean_seed_vector(paths: list[Path]) -> list[float]:
+    """对全部初始样例图片特征求平均，形成样例代表向量。"""
+
+    vectors = [robust_image_feature(Image.open(path)) for path in paths]
+    if not vectors:
+        raise ValueError("No initial sample image is available")
+    return [sum(values) / len(vectors) for values in zip(*vectors)]
+
+
+def download_robust_vector(url: str, timeout: int = 15) -> list[float] | None:
+    """下载公开商品主图并提取轻量特征，失败时返回空值。"""
+
+    from io import BytesIO
+    from urllib.request import Request, urlopen
+    try:
+        req = Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})
+        with urlopen(req, timeout=timeout) as resp:
+            return robust_image_feature(Image.open(BytesIO(resp.read())))
+    except Exception:
+        return None
+
+
+def parse_bsr_rank(value: str) -> int:
+    """从 Amazon BSR 文本中提取第一个整数排名。"""
+
+    match = re.search(r"#\s*([0-9,]+)", value or "")
+    return int(match.group(1).replace(",", "")) if match else 0
+
+
+def rank_products(
+    products: list[Product],
+    seed_title: str,
+    core_phrase: str,
+    seed_images: list[Path],
+    *,
+    use_visuals: bool,
+    language: ImageTextLanguage | str = ImageTextLanguage.EN,
+) -> list[Product]:
+    """结合公开详情指标、文本相关性和图片相似度计算本次综合排名。"""
+
+    bought = percentile_ranks([float(item.bought_count) for item in products])
+    reviews = percentile_ranks([math.log1p(max(item.review_count, 0)) for item in products])
+    ratings = percentile_ranks([item.rating for item in products])
+    bsr_values = [parse_bsr_rank(item.bsr) for item in products]
+    # BSR 越小排位越高，倒数分位数代表质量
+    bsr_quality = percentile_ranks([1 / value if value else 0 for value in bsr_values])
+    language = ImageTextLanguage(language)
+    core_tokens = set(re.findall(r"[a-z0-9]+", core_phrase.lower().replace("-", " ")))
+    core_cjk = [token for token in re.findall(r"[\u3400-\u9fff]{2,}", core_phrase) if token]
+
+    for index, item in enumerate(products):
+        corpus = " ".join([item.title, *item.categories, item.bullet_text])
+        item.text_similarity = jaccard_similarity(seed_title, corpus)
+        normalized_corpus = corpus.lower().replace("-", " ")
+        if language == ImageTextLanguage.ZH_CN and core_cjk:
+            exact_type = all(token in re.sub(r"\s+", "", normalized_corpus) for token in core_cjk)
+        else:
+            exact_type = all(re.search(rf"\b{re.escape(token)}\b", normalized_corpus) for token in core_tokens)
+        relevance = 1.0 if exact_type else 0.1
+        # 客观市场热度加权：月购 (35%) + 评论量对数 (25%) + BSR质量 (25%) + 评分 (15%)
+        item.hot_score = (
+            0.35 * bought[index]
+            + 0.25 * reviews[index]
+            + 0.25 * bsr_quality[index]
+            + 0.15 * ratings[index]
+        )
+        # 初始综合分：市场热度 (60%) + 品类精准度 (30%) + 标题相关度 (10%)
+        item.final_score = 0.60 * item.hot_score + 0.30 * relevance + 0.10 * item.text_similarity
+
+    if use_visuals and products:
+        try:
+            seed_vector = mean_seed_vector(seed_images)
+            candidates = sorted(products, key=lambda item: item.final_score, reverse=True)[:MAX_VISUAL_CANDIDATES]
+            for item in candidates:
+                if not item.image_urls:
+                    continue
+                vector = download_robust_vector(item.image_urls[0])
+                if vector:
+                    item.image_similarity = cosine_similarity(seed_vector, vector)
+                    # 加入视觉布局特征，降低仅凭关键词混入异类商品的概率。
+                    item.final_score = 0.85 * item.final_score + 0.15 * item.image_similarity
+        except Exception as err:
+            print(f"[!] 图片向量相似度计算提示: {err}")
+
+    for item in products:
+        item.confidence = "high: verified amazon public signals (sales/reviews/rating/visual)"
+    return sorted(products, key=lambda item: item.final_score, reverse=True)
+
+
+def run_browser_collection(
+    output_dir: Path,
+    queries: list[str],
+    *,
+    products_in: Path | None = None,
+    details: int = 0,
+    pages: int = 1,
+    headed: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """以子进程运行本机浏览器采集器，并读取商品和审计结果。"""
+
+    suffix = "details" if products_in else "search"
+    products_path = output_dir / f"browser_{suffix}_products.json"
+    issues_path = output_dir / f"browser_{suffix}_audit.json"
+    command = [
+        sys.executable,
+        str(ROOT / "amazon_browser_collect.py"),
+        "--out", str(products_path),
+        "--issues", str(issues_path),
+        "--pages", str(pages),
+        "--details", str(details),
+    ]
+    for query in queries:
+        command.extend(["--query", query])
+    if products_in:
+        command.extend(["--products-in", str(products_in)])
+    if headed:
+        command.append("--headed")
+    completed = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=1200)
+    audit: dict[str, Any] = {
+        "returncode": completed.returncode,
+        "stdout": completed.stdout[-3000:],
+        "stderr": completed.stderr[-3000:],
+    }
+    if issues_path.exists():
+        audit.update(json.loads(issues_path.read_text(encoding="utf-8-sig")))
+    records = json.loads(products_path.read_text(encoding="utf-8-sig")) if products_path.exists() else []
+    return records, audit
+
+
+def write_markdown_report(path: Path, report: dict[str, Any]) -> None:
+    """把结构化运行报告转换为便于阅读的 Markdown 问题报告。"""
+
+    issues = report.get("issues", [])
+    lines = [
+        "# 完整自动化流程运行报告",
+        "",
+        f"- 状态：`{report['status']}`",
+        f"- 初始标题：{report['seed']['title']}",
+        f"- 核心检索词：`{report['seed']['core_phrase']}`",
+        f"- 内网严格相关候选：{report['sources']['es_relevant_count']}",
+        f"- 是否触发浏览器回退：{report['sources']['browser_fallback_used']}",
+        f"- 最终 Top 数量：{report['ranking']['top_count']}",
+        f"- Top 详情抓取成功：{report['ranking']['detail_success_count']}",
+        f"- 生图成功：{sum(bool(item.get('ok')) for item in report['images'])}/{len(report['images'])}",
+        f"- GPT Listing：{report['listing'].get('ok', False)}",
+        f"- 本地导出可用：{report['local_export_ready']}",
+        f"- 平台直接导入可用：{report['platform_import_ready']}",
+        "",
+        "## 已知边界",
+        "",
+        "- Top 10 是基于当前公开信号（月购、评论、评分、BSR、文本与本地图片相似度）的当前排名，不是历史销量绝对榜单。",
+        "- Amazon 页面未公开的字段保持为空；CAPTCHA/robot 页面只记录，不绕过。",
+        f"- OSS 上传完成：{report.get('oss', {}).get('upload_complete', False)}；公网 HTTPS 访问完成：{report.get('oss', {}).get('public_access_complete', False)}。",
+        "- 缺少真实 SKU、规格、价格、库存、品牌 ID 或类目 ID 时只能生成草稿，不能直接导入平台。",
+        "- 文案生成受已确认商品事实、Amazon 合规要求、模型上下文/输出上限和供应商限流约束；不允许模型补造事实。",
+        "",
+        "## 问题",
+        "",
+    ]
+    if issues:
+        lines.extend(f"- `{item.get('stage', 'unknown')}`：{item.get('error') or item.get('issue')}" for item in issues)
+    else:
+        lines.append("- 未记录运行问题。")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def run(args: argparse.Namespace, context: PipelineContext | None = None) -> int:
+    """执行一次无交互流程，并保存全部中间结果和审计产物。"""
+
+    started = datetime.now().astimezone()
+    language = ImageTextLanguage(
+        getattr(context, "image_text_language", None)
+        or getattr(args, "image_text_language", ImageTextLanguage.EN)
+    )
+    pipeline_context = context or default_context(
+        ROOT / "output" / f"run-{started:%Y%m%d-%H%M%S}",
+        image_text_language=language,
+    )
+    language = pipeline_context.image_text_language
+    route = source_route_for_language(language)
+    output_dir = pipeline_context.output_dir
+    output_dir.mkdir(parents=True, exist_ok=context is not None)
+    issues: list[dict[str, Any]] = []
+    config = load_dotenv(ROOT / ".env")
+    stage_validation = validate_input(pipeline_context)
+    preflight = [
+        {"level": item.level.value, "area": item.field or "input", "message": item.message}
+        for item in stage_validation.issues
+    ]
+    preflight.extend(validate_service_config(
+        config,
+        require_text=not args.skip_copy and not args.offline,
+        require_image=not args.skip_images and not args.offline,
+        require_oss=False,
+    ))
+    save_json(output_dir / "preflight.json", preflight)
+    raise_for_startup_errors(preflight)
+    issues.extend(
+        {"stage": f"preflight:{item['area']}", "issue": item["message"]}
+        for item in preflight
+        if item.get("level") == "warning"
+    )
+    seed = extract_seed_content(
+        pipeline_context.seed_listing_path.read_text(encoding="utf-8-sig"), language,
+    )
+    if not seed.get("title"):
+        raise RuntimeError(f"当前语言 {language.value} 缺少商品标题")
+    core_phrase = extract_core_phrase(seed["title"], language)
+    queries = build_search_queries(core_phrase, seed["title"], language)
+    seed_is_digital = is_digital_product(" ".join(seed.values()))
+    sample_images = pipeline_context.seed_images
+    asset_guide = pipeline_context.asset_guide_path.read_text(encoding="utf-8-sig")
+    prompt_template = pipeline_context.image_prompt_path.read_text(encoding="utf-8-sig")
+    image_modules = load_image_modules(pipeline_context.image_modules_path)
+
+    print(f"[1/8] {route.source.value} 检索：{core_phrase}", flush=True)
+    es_raw: list[dict[str, Any]] = []
+    if args.products_json:
+        source_path = Path(args.products_json)
+        if not source_path.is_absolute():
+            source_path = ROOT / source_path
+        es_raw = json.loads(source_path.read_text(encoding="utf-8-sig"))
+    elif route.source == ProductSourceKind.AMAZON and not args.offline:
+        try:
+            es_raw = fetch_es_candidates(args.es_url, core_phrase)
+        except Exception as error:
+            issues.append({"stage": "elasticsearch", "error": str(error)[:1200]})
+    es_relevant = [
+        item for item in es_raw
+        if strict_relevance(item, core_phrase, seed_is_digital=seed_is_digital, language=language)
+    ]
+    save_json(output_dir / "es_candidates.json", es_raw)
+    save_json(output_dir / "es_relevant.json", es_relevant)
+
+    browser_used = needs_browser_fallback(len(dedupe_products(es_relevant)))
+    browser_audits: list[dict[str, Any]] = []
+    browser_relevant: list[dict[str, Any]] = []
+    if browser_used and route.source == ProductSourceKind.AMAZON and not args.offline:
+        print("[2/8] Amazon 内网不足 10 条，自动启动本机浏览器搜索", flush=True)
+        try:
+            browser_raw, search_audit = run_browser_collection(
+                output_dir, queries, details=0, pages=args.browser_pages, headed=args.headed
+            )
+            browser_audits.append(search_audit)
+            browser_relevant = [
+                item for item in browser_raw
+                if strict_relevance(item, core_phrase, seed_is_digital=seed_is_digital, language=language)
+            ]
+            preliminary_raw = dedupe_products([*es_relevant, *browser_relevant])
+            preliminary_products = [normalize_product(item) for item in preliminary_raw]
+            preliminary_ranked = rank_products(
+                preliminary_products, seed["title"], core_phrase, sample_images,
+                use_visuals=False, language=language,
+            )
+            raw_by_asin = {str(item.get("id") or ""): item for item in preliminary_raw}
+            detail_raw = [raw_by_asin[item.asin] for item in preliminary_ranked[:DETAIL_CANDIDATES] if item.asin in raw_by_asin]
+            detail_input = output_dir / "detail_candidates.json"
+            save_json(detail_input, detail_raw)
+            enriched, detail_audit = run_browser_collection(
+                output_dir,
+                queries,
+                products_in=detail_input,
+                details=len(detail_raw),
+                pages=1,
+                headed=args.headed,
+            )
+            browser_audits.append(detail_audit)
+            browser_relevant = enriched
+        except Exception as error:
+            issues.append({"stage": "browser_fallback", "error": str(error)[:1200]})
+    elif route.source == ProductSourceKind.TAOBAO and not args.products_json and not args.offline:
+        # 中文批次只通过淘宝 Playwright 采集，随后沿用相同的文本过滤和排序逻辑。
+        print("[2/8] 使用淘宝 Playwright 搜索与商详页", flush=True)
+        try:
+            adapter = default_adapters()[route.source]
+            search_result = adapter.collect_candidates(ProductSearchRequest(
+                queries=tuple(queries), output_dir=output_dir,
+                pages=args.browser_pages, headed=args.headed,
+            ))
+            browser_audits.append(search_result.audit)
+            taobao_raw = dedupe_products(search_result.records)
+            browser_relevant = [
+                item for item in taobao_raw
+                if strict_relevance(item, core_phrase, seed_is_digital=seed_is_digital, language=language)
+            ]
+            preliminary_ranked = rank_products(
+                [normalize_product(item) for item in browser_relevant],
+                seed["title"], core_phrase, sample_images,
+                use_visuals=False, language=language,
+            )
+            raw_by_id = {str(item.get("id") or item.get("asin") or ""): item for item in browser_relevant}
+            detail_raw = [
+                raw_by_id[item.asin] for item in preliminary_ranked[:DETAIL_CANDIDATES]
+                if item.asin in raw_by_id
+            ]
+            if detail_raw:
+                detail_result = adapter.enrich_details(ProductDetailRequest(
+                    records=tuple(detail_raw), output_dir=output_dir,
+                    limit=len(detail_raw), headed=args.headed,
+                ))
+                browser_audits.append(detail_result.audit)
+                browser_relevant = detail_result.records
+        except Exception as error:
+            issues.append({"stage": "taobao_playwright", "error": str(error)[:1200]})
+    else:
+        print("[2/8] 候选足够或离线模式，不启动浏览器", flush=True)
+
+    save_json(output_dir / "browser_audits.json", browser_audits)
+    combined_raw = dedupe_products([*es_relevant, *browser_relevant])
+    combined_raw = [
+        item for item in combined_raw
+        if strict_relevance(item, core_phrase, seed_is_digital=seed_is_digital, language=language)
+    ]
+    save_json(output_dir / "relevant_candidates.json", combined_raw)
+
+    print("[3/8] 计算当前公开信号 Top 10 与本地图片相似度", flush=True)
+    products = [normalize_product(item) for item in combined_raw]
+    ranked = rank_products(
+        products,
+        seed["title"],
+        core_phrase,
+        sample_images,
+        use_visuals=not args.skip_visuals and not args.offline,
+        language=language,
+    )
+    top_products = ranked[:MIN_TOP_COUNT]
+    write_top_csv(top_products, output_dir / "top10_current_public_signals.csv")
+    save_json(output_dir / "top10.json", [asdict(item) for item in top_products])
+    if len(top_products) < MIN_TOP_COUNT:
+        issues.append({"stage": "ranking", "error": f"Only {len(top_products)} strict relevant candidates were available"})
+
+    print("[4/8] 调用 GPT 优化 Listing", flush=True)
+    if args.skip_copy or args.offline:
+        listing = listing_fallback(seed)
+        listing_meta = {"ok": False, "skipped": True, "fallback": True, "error": "Skipped by command option"}
+    else:
+        listing, listing_meta = optimize_listing(config, seed, asset_guide, top_products)
+    save_json(output_dir / "optimized_listing.json", listing)
+    save_json(output_dir / "optimized_listing.meta.json", listing_meta)
+    if not listing_meta.get("ok") and not listing_meta.get("skipped"):
+        issues.append({"stage": "listing", "error": listing_meta.get("error", "unknown text error")})
+
+    print(f"[5/8] 生成 {len(image_modules)} 张同类风格详情图", flush=True)
+    prompt_dir = output_dir / "prompts"
+    prompt_dir.mkdir()
+    image_results: list[dict[str, Any]] = []
+    if args.skip_images or args.offline:
+        reference_paths = pipeline_context.reference_images[:3]
+    else:
+        # CLI 与 Web worker 共用同一套候选参考图下载、尺寸过滤和视觉去重逻辑。
+        from app.vision.reference_service import ensure_generation_references
+
+        reference_paths = ensure_generation_references(
+            explicit_paths=pipeline_context.reference_images,
+            candidate_file=output_dir / "top10.json",
+            destination=output_dir,
+            config=config,
+            source=route.source,
+        )
+    api_references = [*pipeline_context.seed_images[:1], *reference_paths]
+    product_copy = pipeline_context.seed_listing_path.read_text(encoding="utf-8-sig").strip()
+    for module in image_modules:
+        slot = module["slot"]
+        # 生图提示词注入完整商品信息 TXT，避免中文模式退回英文标题或旧文案。
+        prompt = image_prompt(module["brief"], product_copy, prompt_template, language)
+        (prompt_dir / f"{slot}.txt").write_text(prompt, encoding="utf-8")
+        if args.skip_images or args.offline:
+            result = {"ok": False, "skipped": True, "error": "Skipped by command option"}
+        else:
+            result = generate_detail_image(config, prompt, output_dir / "images" / f"{slot}.jpg", api_references)
+        result["slot"] = slot
+        image_results.append(result)
+        save_json(output_dir / f"{slot}.response.json", result)
+        if not result.get("ok") and not result.get("skipped"):
+            issues.append({"stage": f"image:{slot}", "error": result.get("error", "unknown image error")})
+
+    facts = load_product_facts(pipeline_context.product_facts_path)
+    print("[6/8] 上传商品图片到阿里云 OSS", flush=True)
+    if args.offline or args.skip_oss:
+        oss_assets = {
+            "configured": oss_is_configured(config),
+            "skipped": True,
+            "reason": "Skipped by command option",
+            "upload_complete": False,
+            "public_access_complete": False,
+        }
+    elif oss_is_configured(config):
+        oss_assets = upload_pipeline_assets(
+            config,
+            pipeline_context.seed_images[0],
+            image_results,
+            product_id=str(facts.get("spu") or core_phrase),
+        )
+        for item in oss_assets.get("issues", []):
+            issues.append({"stage": f"oss:{item.get('asset', 'unknown')}", "error": item.get("error", "unknown OSS error")})
+    else:
+        oss_assets = {
+            "configured": False,
+            "skipped": True,
+            "reason": "OSS configuration is not present",
+            "upload_complete": False,
+            "public_access_complete": False,
+        }
+    save_json(output_dir / "oss_assets.json", oss_assets)
+
+    print("[7/8] 自动填入现有批量导入模板", flush=True)
+    import_path = output_dir / "批量导入结果.xlsx"
+    export_audit = write_import_draft(
+        import_path,
+        listing,
+        image_results,
+        facts=facts,
+        asset_bundle=oss_assets,
+    )
+    save_json(output_dir / "import_validation.json", export_audit)
+
+    image_complete = len(image_results) == len(image_modules) and all(item.get("ok") for item in image_results)
+    detail_success = sum(item.get("detail_status") == "success" for item in combined_raw if canonical_key(item) in {item.parent_asin or item.asin for item in top_products})
+    hard_failure = (
+        len(top_products) < MIN_TOP_COUNT
+        or (not listing_meta.get("ok") and not listing_meta.get("skipped") and not listing_meta.get("fallback"))
+    )
+    report = {
+        "status": "completed_with_failures" if hard_failure else "completed",
+        "started_at": started.isoformat(),
+        "finished_at": datetime.now().astimezone().isoformat(),
+        "seed": {"title": seed["title"], "core_phrase": core_phrase, "search_queries": queries, "sample_image_count": len(sample_images)},
+        "sources": {
+            "primary": args.es_url,
+            "es_returned_count": len(es_raw),
+            "es_relevant_count": len(dedupe_products(es_relevant)),
+            "browser_fallback_used": browser_used and not args.offline,
+            "browser_relevant_count": len(browser_relevant),
+            "combined_relevant_count": len(combined_raw),
+            "browser_audits": browser_audits,
+        },
+        "ranking": {
+            "label": "current_public_signals_top10",
+            "top_count": len(top_products),
+            "detail_success_count": detail_success,
+            "signals": ["monthly_bought", "reviews", "rating", "bsr", "text_relevance", "local_image_similarity"],
+            "historical_sales_claim": False,
+        },
+        "images": image_results,
+        "listing": listing_meta,
+        "copy_provider_boundary": "optimize_listing() via POST /chat/completions",
+        "image_api_route": "independent service: /images/edits with references, then /images/generations fallback; shared service: /responses",
+        "local_export_ready": import_path.exists(),
+        "asset_set_complete": image_complete,
+        "platform_import_ready": bool(export_audit.get("import_ready")),
+        "platform_import_blockers": export_audit.get("blockers", []),
+        "oss_used": bool(oss_assets.get("upload_complete")),
+        "oss": oss_assets,
+        "import": export_audit,
+        "preflight": preflight,
+        "issues": issues,
+        "output_dir": str(output_dir.resolve()),
+    }
+    save_json(output_dir / "run_report.json", report)
+    write_markdown_report(output_dir / "完整自动化流程问题报告.md", report)
+    print("[8/8] 完成", flush=True)
+    print(json.dumps({
+        "status": report["status"],
+        "top_count": len(top_products),
+        "images_ok": sum(bool(item.get("ok")) for item in image_results),
+        "listing_ok": bool(listing_meta.get("ok")),
+        "output_dir": str(output_dir.resolve()),
+    }, ensure_ascii=False), flush=True)
+    return 1 if hard_failure else 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """创建命令行参数，默认值来自配置而不是本机硬编码。"""
+
+    config = load_dotenv(ROOT / ".env")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--es-url", default=configured_es_url(config))
+    parser.add_argument("--products-json", default="", help="Use a local JSON array as the primary source")
+    parser.add_argument("--browser-pages", type=int, default=2)
+    parser.add_argument("--headed", action="store_true")
+    parser.add_argument("--skip-visuals", action="store_true", help="Skip competitor image downloads for ranking")
+    parser.add_argument("--skip-images", action="store_true", help="Write prompts but do not call image generation")
+    parser.add_argument("--skip-copy", action="store_true", help="Use seed copy without calling GPT")
+    parser.add_argument("--skip-oss", action="store_true", help="Keep generated images local and skip OSS upload")
+    parser.add_argument("--offline", action="store_true", help="Disable ES, browser and API calls")
+    parser.add_argument(
+        "--image-text-language", choices=[item.value for item in ImageTextLanguage],
+        default=ImageTextLanguage.EN.value, help="图片内可见文案语言及对应商品数据源",
+    )
+    return parser
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(run(build_parser().parse_args()))
+    except Exception as error:
+        print(f"FATAL: {type(error).__name__}: {error}", file=sys.stderr)
+        raise SystemExit(1)

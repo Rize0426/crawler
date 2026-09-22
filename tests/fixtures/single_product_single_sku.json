@@ -1,0 +1,6 @@
+{
+  "name": "单商品单SKU",
+  "products": [
+    {"spu": {"value": "SPU-001", "source": "manual", "confirmed": true}, "skus": [{"sku": {"value": "SKU-001", "source": "manual", "confirmed": true}}]}
+  ]
+}

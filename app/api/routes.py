@@ -1,0 +1,809 @@
+"""商品工作台 REST 与 SSE 路由。"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import shutil
+from mimetypes import guess_type
+from pathlib import Path
+from typing import Annotated
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
+from PIL import Image, UnidentifiedImageError
+from sqlalchemy import delete, select
+from sqlalchemy.orm import Session, selectinload
+
+from app.api.dependencies import current_user_id
+from app.api.schemas import (
+    BatchCreate, BatchDetail, BatchRunRequest, BatchSummary, BulkUpdateRequest,
+    ManagedFileResponse, MessageResponse, ProductPatch, SingleImageJobResponse,
+    SingleImageRetryRequest, ValidationResponse,
+)
+from app.api.service import batch_detail, batch_summaries, product_from_record, refresh_batch_status, sync_product_children
+from app.api.validation import validate_product
+from app.db.models import (
+    ArtifactRecord, AssetRecord, BatchRecord, ImportRecord, ManagedFileRecord,
+    ProductRecord, SingleImageJobRecord, ValidationIssueRecord,
+)
+from app.db.session import get_db
+from app.domain.contracts import BatchStatus, FieldSource, ImageTextLanguage, ProductDraft, ProductStatus, SourceField
+from app.domain.state_machine import ensure_product_transition
+from app.export.templates import TEMPLATES, get_platform_template
+from app.importers.service import import_content_sha256
+from app.product_sources.routing import source_route_for_language
+from app.settings import get_settings
+from app.worker.actors import parse_import, recover_stale_jobs, run_product, run_single_image_job
+
+
+router = APIRouter(prefix="/api/v1")
+Db = Annotated[Session, Depends(get_db)]
+User = Annotated[str, Depends(current_user_id)]
+
+
+def _owned_batch(db: Session, batch_id: UUID, user_id: str) -> BatchRecord:
+    batch = db.scalar(select(BatchRecord).where(BatchRecord.id == batch_id, BatchRecord.owner_id == user_id))
+    if not batch:
+        raise HTTPException(status_code=404, detail="批次不存在")
+    return batch
+
+
+def _owned_single_job(db: Session, job_id: UUID, user_id: str) -> SingleImageJobRecord:
+    job = db.scalar(select(SingleImageJobRecord).where(
+        SingleImageJobRecord.id == job_id, SingleImageJobRecord.owner_id == user_id,
+    ))
+    if not job:
+        raise HTTPException(status_code=404, detail="单图任务不存在")
+    return job
+
+
+def _single_job_response(db: Session, job: SingleImageJobRecord) -> SingleImageJobResponse:
+    """构建不包含磁盘路径的单图任务响应。"""
+
+    records = db.scalars(select(ManagedFileRecord).where(
+        ManagedFileRecord.single_image_job_id == job.id
+    ).order_by(ManagedFileRecord.created_at)).all()
+    snapshot = dict(job.stage_snapshot or {})
+    snapshot.pop("selected_reference_paths", None)
+    description = snapshot.get("description")
+    if isinstance(description, dict):
+        route = source_route_for_language(job.image_text_language)
+        snapshot["description"] = {
+            key: description.get(key) for key in (
+                route.title_field,
+                route.search_keyword_field,
+                route.product_description_field,
+                route.exact_queries_field,
+                route.reference_queries_field,
+                route.must_have_terms_field,
+                route.hard_exclusions_field,
+                "confidence", "uncertainties",
+            ) if key in description
+        }
+    files = [ManagedFileResponse(
+        id=item.id, kind=item.kind, slot=item.slot, filename=item.filename,
+        mime_type=item.mime_type, url=f"/api/v1/files/{item.id}",
+        public_url=item.public_url if item.public_verified else None,
+        public_verified=item.public_verified,
+    ) for item in records]
+    return SingleImageJobResponse(
+        id=job.id, status=job.status,
+        image_text_language=ImageTextLanguage(job.image_text_language),
+        upload_to_oss=job.upload_to_oss, stage_snapshot=snapshot,
+        result=job.result or {}, retry_count=job.retry_count,
+        next_retry_at=job.next_retry_at.isoformat() if job.next_retry_at else None,
+        error_code=job.error_code, error_message=job.error_message, files=files,
+    )
+
+
+@router.post("/batches", response_model=BatchSummary, status_code=201)
+def create_batch(payload: BatchCreate, db: Db, user_id: User) -> BatchSummary:
+    template = get_platform_template(payload.template_key)
+    if (payload.platform, payload.marketplace, payload.language) != (
+        template.platform, template.marketplace, template.language,
+    ):
+        raise HTTPException(status_code=422, detail="平台、地区、语言与所选模板不一致")
+    record = BatchRecord(
+        name=payload.name, owner_id=user_id, platform=payload.platform,
+        marketplace=payload.marketplace, language=payload.language,
+        template_key=payload.template_key,
+    )
+    db.add(record)
+    db.commit()
+    db.refresh(record)
+    return BatchSummary(
+        id=record.id, name=record.name, status=BatchStatus.DRAFT,
+        platform=record.platform, marketplace=record.marketplace,
+        language=record.language, template_key=record.template_key,
+        image_text_language=record.image_text_language,
+    )
+
+
+@router.get("/platform-templates")
+def list_platform_templates(user_id: User) -> list[dict[str, str]]:
+    """向新建批次页面提供唯一可信的模板选项。"""
+
+    return [
+        {
+            "key": item.key, "label": item.label, "platform": item.platform,
+            "marketplace": item.marketplace, "language": item.language,
+        }
+        for item in TEMPLATES.values()
+    ]
+
+
+@router.get("/batches", response_model=list[BatchSummary])
+def list_batches(db: Db, user_id: User) -> list[BatchSummary]:
+    # 列表查询在仓储层保留 owner 过滤，避免跨用户暴露批次。
+    records = db.scalars(select(BatchRecord).where(BatchRecord.owner_id == user_id).order_by(BatchRecord.created_at.desc())).all()
+    allowed = {record.id for record in records}
+    return [item for item in batch_summaries(db) if item.id in allowed]
+
+
+def _remove_storage_path(path: Path) -> None:
+    """仅删除存储根目录中的文件，数据库提交后再调用。"""
+
+    storage_root = get_settings().storage_root.resolve()
+    resolved = path.resolve()
+    try:
+        resolved.relative_to(storage_root)
+    except ValueError as error:
+        raise HTTPException(status_code=500, detail="存储路径不在受管目录中") from error
+    target = resolved if resolved.is_dir() else resolved.parent
+    if target.exists():
+        shutil.rmtree(target)
+
+
+@router.delete("/batches/{batch_id}", response_model=MessageResponse)
+def delete_batch(batch_id: UUID, db: Db, user_id: User) -> MessageResponse:
+    """删除非运行批次及其数据库明细和受管文件。"""
+
+    batch = _owned_batch(db, batch_id, user_id)
+    active_product_statuses = {
+        ProductStatus.QUEUED.value, ProductStatus.COLLECTING.value, ProductStatus.RANKING.value,
+        ProductStatus.GENERATING_COPY.value, ProductStatus.GENERATING_IMAGES.value,
+        ProductStatus.UPLOADING_ASSETS.value, ProductStatus.EXPORTING.value,
+    }
+    active_product = db.scalar(select(ProductRecord.id).where(
+        ProductRecord.batch_id == batch_id, ProductRecord.status.in_(active_product_statuses)
+    ))
+    parsing_import = db.scalar(select(ImportRecord.id).where(
+        ImportRecord.batch_id == batch_id, ImportRecord.status == "parsing"
+    ))
+    if active_product or parsing_import:
+        raise HTTPException(status_code=409, detail="批次正在解析或执行，请先取消并等待当前步骤结束")
+    batch_folder = get_settings().storage_root / "batches" / str(batch_id)
+    db.delete(batch)
+    db.commit()
+    _remove_storage_path(batch_folder)
+    return MessageResponse(message="批次及其文件已删除")
+
+
+@router.get("/batches/{batch_id}", response_model=BatchDetail)
+def get_batch(batch_id: UUID, db: Db, user_id: User) -> BatchDetail:
+    _owned_batch(db, batch_id, user_id)
+    return batch_detail(db, batch_id)
+
+
+@router.post("/batches/{batch_id}/products", response_model=ProductDraft, status_code=201)
+def create_product(batch_id: UUID, draft: ProductDraft, db: Db, user_id: User) -> ProductDraft:
+    batch = _owned_batch(db, batch_id, user_id)
+    count = len(batch.products)
+    if count >= get_settings().max_batch_products:
+        raise HTTPException(status_code=422, detail="单批最多 20 个商品")
+    draft.batch_id = batch_id
+    record = ProductRecord(
+        id=draft.id, batch_id=batch_id, version=draft.version, status=draft.status.value,
+        spu=draft.spu.value, draft=draft.model_dump(mode="json"),
+    )
+    db.add(record)
+    db.flush()
+    sync_product_children(db, record, draft)
+    db.commit()
+    return draft
+
+
+@router.get("/products/{product_id}", response_model=ProductDraft)
+def get_product(product_id: UUID, db: Db, user_id: User) -> ProductDraft:
+    record = db.get(ProductRecord, product_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="商品不存在")
+    _owned_batch(db, record.batch_id, user_id)
+    return product_from_record(record)
+
+
+@router.patch("/products/{product_id}", response_model=ProductDraft)
+def patch_product(product_id: UUID, payload: ProductPatch, db: Db, user_id: User) -> ProductDraft:
+    record = db.scalar(select(ProductRecord).where(ProductRecord.id == product_id).options(selectinload(ProductRecord.skus)))
+    if not record:
+        raise HTTPException(status_code=404, detail="商品不存在")
+    _owned_batch(db, record.batch_id, user_id)
+    if record.version != payload.version:
+        raise HTTPException(status_code=409, detail={
+            "code": "VERSION_CONFLICT", "server_version": record.version, "server_draft": record.draft,
+        })
+    draft = payload.draft.model_copy(deep=True)
+    draft.id = record.id
+    draft.batch_id = record.batch_id
+    draft.version = record.version + 1
+    record.version = draft.version
+    record.spu = draft.spu.value
+    record.status = draft.status.value
+    record.draft = draft.model_dump(mode="json")
+    sync_product_children(db, record, draft)
+    db.commit()
+    return draft
+
+
+@router.post("/products/{product_id}/confirm", response_model=ProductDraft)
+def confirm_product(product_id: UUID, db: Db, user_id: User) -> ProductDraft:
+    record = db.get(ProductRecord, product_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="商品不存在")
+    _owned_batch(db, record.batch_id, user_id)
+    draft = product_from_record(record)
+    issues = validate_product(draft)
+    if issues:
+        raise HTTPException(status_code=422, detail=[issue.model_dump(mode="json") for issue in issues])
+    ensure_product_transition(draft.status, ProductStatus.READY)
+    draft.status = ProductStatus.READY
+    draft.version += 1
+    record.status = draft.status.value
+    record.version = draft.version
+    record.draft = draft.model_dump(mode="json")
+    refresh_batch_status(db, record.batch_id)
+    db.commit()
+    return draft
+
+
+@router.post("/batches/{batch_id}/imports", status_code=202)
+def upload_import(
+    batch_id: UUID,
+    db: Db,
+    user_id: User,
+    files: list[UploadFile] = File(...),
+    kind: str = Form(default="auto"),
+) -> dict[str, object]:
+    _owned_batch(db, batch_id, user_id)
+    settings = get_settings()
+    if len(files) > settings.max_batch_products:
+        raise HTTPException(status_code=422, detail="一次最多上传 20 个文件")
+    allowed = {".zip", ".txt", ".json", ".jpg", ".jpeg", ".png", ".webp"}
+    suffixes = [Path(upload.filename or "upload").suffix.lower() for upload in files]
+    unsupported = [upload.filename for upload, suffix in zip(files, suffixes) if suffix not in allowed]
+    if unsupported:
+        raise HTTPException(status_code=422, detail=f"不支持的文件类型: {', '.join(str(item) for item in unsupported)}")
+    zip_count = sum(suffix == ".zip" for suffix in suffixes)
+    loose_count = int(any(suffix != ".zip" for suffix in suffixes))
+    existing_count = len(_owned_batch(db, batch_id, user_id).products)
+    if existing_count + zip_count + loose_count > settings.max_batch_products:
+        raise HTTPException(status_code=422, detail="导入后将超过单批 20 个商品的限制")
+
+    created: list[str] = []
+    created_folders: list[Path] = []
+    loose_uploads = [(upload, suffix) for upload, suffix in zip(files, suffixes) if suffix != ".zip"]
+    grouped_uploads: list[tuple[list[tuple[UploadFile, str]], str]] = [
+        ([(upload, suffix)], "zip") for upload, suffix in zip(files, suffixes) if suffix == ".zip"
+    ]
+    if loose_uploads:
+        grouped_uploads.append((loose_uploads, "loose_group"))
+
+    for uploads, group_kind in grouped_uploads:
+        import_id = uuid4()
+        folder = settings.storage_root / "batches" / str(batch_id) / "imports" / str(import_id)
+        folder.mkdir(parents=True, exist_ok=False)
+        created_folders.append(folder)
+        stored: list[Path] = []
+        total_bytes = 0
+        for index, (upload, suffix) in enumerate(uploads, 1):
+            # 原始文件名只用于展示，实际存储使用有序内部名称。
+            target = folder / f"source-{index:03d}{suffix}"
+            with target.open("wb") as output:
+                while chunk := upload.file.read(1024 * 1024):
+                    total_bytes += len(chunk)
+                    if total_bytes > settings.max_upload_bytes:
+                        for created_folder in created_folders:
+                            shutil.rmtree(created_folder, ignore_errors=True)
+                        db.rollback()
+                        raise HTTPException(status_code=413, detail="同一商品组文件合计超过 100 MB 限制")
+                    output.write(chunk)
+            stored.append(target)
+        record_path = stored[0] if group_kind == "zip" else folder
+        content_sha256 = import_content_sha256(record_path)
+        existing_records = db.scalars(select(ImportRecord).where(
+            ImportRecord.batch_id == batch_id,
+            ImportRecord.status.in_({"pending", "parsing", "completed"}),
+        )).all()
+        duplicate = next((
+            item for item in existing_records
+            if Path(item.storage_path).exists() and import_content_sha256(Path(item.storage_path)) == content_sha256
+        ), None)
+        if duplicate:
+            for created_folder in created_folders:
+                shutil.rmtree(created_folder, ignore_errors=True)
+            db.rollback()
+            raise HTTPException(status_code=409, detail=f"{uploads[0][0].filename or '文件'} 已在当前批次中提交，请勿重复上传")
+        display_name = uploads[0][0].filename or "upload"
+        if group_kind == "loose_group" and len(uploads) > 1:
+            display_name = f"散装商品资料（{len(uploads)} 个文件）"
+        record = ImportRecord(
+            id=import_id, batch_id=batch_id, status="pending", kind=group_kind if kind == "auto" else kind,
+            original_name=display_name[:255], storage_path=str(record_path.resolve()),
+            summary={
+                "file_count": len(uploads),
+                "filenames": [(item.filename or "upload")[:255] for item, _ in uploads],
+                "content_sha256": content_sha256,
+            },
+        )
+        db.add(record)
+        created.append(str(import_id))
+    db.commit()
+    for import_id in created:
+        parse_import.send(import_id)
+    return {"import_ids": created, "status": "pending"}
+
+
+def _import_payload(record: ImportRecord) -> dict[str, object]:
+    """统一导入记录的前端响应，避免详情与列表口径漂移。"""
+
+    return {
+        "id": record.id, "status": record.status, "kind": record.kind,
+        "filename": record.original_name, "error_code": record.error_code,
+        "error_message": record.error_message, "summary": record.summary or {},
+        "created_at": record.created_at, "updated_at": record.updated_at,
+    }
+
+
+@router.get("/batches/{batch_id}/imports")
+def list_imports(batch_id: UUID, db: Db, user_id: User) -> list[dict[str, object]]:
+    """列出批次全部解析任务，供页面持续展示成功、失败和待补字段。"""
+
+    _owned_batch(db, batch_id, user_id)
+    records = db.scalars(
+        select(ImportRecord).where(ImportRecord.batch_id == batch_id).order_by(ImportRecord.created_at.desc())
+    ).all()
+    return [_import_payload(record) for record in records]
+
+
+@router.get("/batches/{batch_id}/imports/{import_id}")
+def get_import(batch_id: UUID, import_id: UUID, db: Db, user_id: User) -> dict[str, object]:
+    _owned_batch(db, batch_id, user_id)
+    record = db.scalar(select(ImportRecord).where(ImportRecord.id == import_id, ImportRecord.batch_id == batch_id))
+    if not record:
+        raise HTTPException(status_code=404, detail="导入记录不存在")
+    return _import_payload(record)
+
+
+@router.delete("/batches/{batch_id}/imports/{import_id}", response_model=MessageResponse)
+def delete_import(batch_id: UUID, import_id: UUID, db: Db, user_id: User) -> MessageResponse:
+    """删除导入记录，并撤销该导入尚未执行的商品草稿。"""
+
+    _owned_batch(db, batch_id, user_id)
+    record = db.scalar(select(ImportRecord).where(ImportRecord.id == import_id, ImportRecord.batch_id == batch_id))
+    if not record:
+        raise HTTPException(status_code=404, detail="导入记录不存在")
+    if record.status == "parsing":
+        raise HTTPException(status_code=409, detail="文件正在解析，请等待解析结束后再删除")
+    product_ids: list[UUID] = []
+    for value in (record.summary or {}).get("product_ids", []):
+        try:
+            product_ids.append(UUID(str(value)))
+        except ValueError:
+            continue
+    products = db.scalars(select(ProductRecord).where(
+        ProductRecord.batch_id == batch_id, ProductRecord.id.in_(product_ids)
+    )).all() if product_ids else []
+    removable = {ProductStatus.DRAFT.value, ProductStatus.READY.value, ProductStatus.FAILED.value, ProductStatus.CANCELLED.value}
+    if any(product.status not in removable for product in products):
+        raise HTTPException(status_code=409, detail="该导入生成的商品已进入执行流程，不能直接删除")
+    storage_path = Path(record.storage_path)
+    for product in products:
+        db.delete(product)
+    db.delete(record)
+    db.flush()
+    refresh_batch_status(db, batch_id)
+    db.commit()
+    _remove_storage_path(storage_path)
+    return MessageResponse(message="导入文件及其未执行商品草稿已删除")
+
+
+@router.post("/batches/{batch_id}/bulk-update", response_model=BatchDetail)
+def bulk_update(batch_id: UUID, payload: BulkUpdateRequest, db: Db, user_id: User) -> BatchDetail:
+    _owned_batch(db, batch_id, user_id)
+    allowed = {"brand_id", "category_id", "dangerous_goods_code", "size_template_id"}
+    if not set(payload.fields) <= allowed:
+        raise HTTPException(status_code=422, detail="包含不允许批量修改的字段")
+    records = db.scalars(select(ProductRecord).where(
+        ProductRecord.batch_id == batch_id, ProductRecord.id.in_(payload.product_ids)
+    )).all()
+    for record in records:
+        draft = product_from_record(record)
+        for name, value in payload.fields.items():
+            setattr(draft, name, SourceField(value=value, source=FieldSource.MANUAL, confirmed=True))
+        draft.version += 1
+        record.version = draft.version
+        record.draft = draft.model_dump(mode="json")
+    db.commit()
+    return batch_detail(db, batch_id)
+
+
+@router.post("/batches/{batch_id}/validate", response_model=ValidationResponse)
+def validate_batch(batch_id: UUID, db: Db, user_id: User) -> ValidationResponse:
+    _owned_batch(db, batch_id, user_id)
+    db.execute(delete(ValidationIssueRecord).where(ValidationIssueRecord.batch_id == batch_id))
+    records = db.scalars(select(ProductRecord).where(ProductRecord.batch_id == batch_id)).all()
+    issues = [issue for record in records for issue in validate_product(product_from_record(record))]
+    for issue in issues:
+        db.add(ValidationIssueRecord(
+            batch_id=batch_id,
+            **issue.model_dump(exclude={"id", "created_at", "spu"}),
+        ))
+    db.commit()
+    blocked = {issue.product_id for issue in issues if issue.level.value == "error"}
+    return ValidationResponse(
+        valid=not blocked, product_count=len(records),
+        sku_count=sum(len(product_from_record(record).skus) for record in records),
+        import_ready_count=len(records) - len(blocked), issues=issues,
+    )
+
+
+@router.post("/batches/{batch_id}/run", response_model=MessageResponse, status_code=202)
+def run_batch(batch_id: UUID, payload: BatchRunRequest, db: Db, user_id: User) -> MessageResponse:
+    batch = _owned_batch(db, batch_id, user_id)
+    records = db.scalars(select(ProductRecord).where(ProductRecord.batch_id == batch_id)).all()
+    if not records or any(record.status != ProductStatus.READY.value for record in records):
+        raise HTTPException(status_code=422, detail="所有商品必须先通过校验并确认")
+    for record in records:
+        record.status = ProductStatus.QUEUED.value
+        draft = product_from_record(record)
+        draft.status = ProductStatus.QUEUED
+        draft.last_error = None
+        record.draft = draft.model_dump(mode="json")
+    batch.status = BatchStatus.QUEUED.value
+    batch.image_text_language = payload.image_text_language.value
+    db.commit()
+    for record in records:
+        run_product.send(str(record.id))
+    return MessageResponse(message="批次已进入队列")
+
+
+@router.post("/products/{product_id}/retry", response_model=MessageResponse, status_code=202)
+def retry_product(product_id: UUID, db: Db, user_id: User) -> MessageResponse:
+    record = db.get(ProductRecord, product_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="商品不存在")
+    _owned_batch(db, record.batch_id, user_id)
+    ensure_product_transition(ProductStatus(record.status), ProductStatus.QUEUED)
+    record.status = ProductStatus.QUEUED.value
+    draft = product_from_record(record)
+    draft.status = ProductStatus.QUEUED
+    draft.last_error = None
+    record.draft = draft.model_dump(mode="json")
+    db.commit()
+    run_product.send(str(product_id))
+    return MessageResponse(message="商品已重新入队")
+
+
+@router.post("/batches/{batch_id}/cancel", response_model=MessageResponse)
+def cancel_batch(batch_id: UUID, db: Db, user_id: User) -> MessageResponse:
+    batch = _owned_batch(db, batch_id, user_id)
+    records = db.scalars(select(ProductRecord).where(ProductRecord.batch_id == batch_id)).all()
+    for record in records:
+        if record.status not in {ProductStatus.COMPLETED.value, ProductStatus.CANCELLED.value}:
+            record.status = ProductStatus.CANCELLED.value
+            draft = product_from_record(record)
+            draft.status = ProductStatus.CANCELLED
+            record.draft = draft.model_dump(mode="json")
+    batch.status = BatchStatus.CANCELLED.value
+    db.commit()
+    return MessageResponse(message="批次取消请求已记录")
+
+
+@router.post("/maintenance/recover", response_model=MessageResponse, status_code=202)
+def recover_jobs(user_id: User) -> MessageResponse:
+    """手动触发数据库恢复扫描，适用于 Redis 清空或 worker 重启后。"""
+
+    recover_stale_jobs.send()
+    return MessageResponse(message="恢复扫描已进入维护队列")
+
+
+@router.get("/batches/{batch_id}/events")
+async def batch_events(batch_id: UUID, db: Db, user_id: User) -> StreamingResponse:
+    _owned_batch(db, batch_id, user_id)
+
+    async def events():
+        last_payload = ""
+        while True:
+            db.expire_all()
+            detail = batch_detail(db, batch_id)
+            payload = detail.model_dump_json()
+            if payload != last_payload:
+                yield f"event: batch\ndata: {payload}\n\n"
+                last_payload = payload
+            if detail.status in {BatchStatus.COMPLETED, BatchStatus.COMPLETED_WITH_BLOCKERS, BatchStatus.CANCELLED, BatchStatus.FAILED}:
+                break
+            await asyncio.sleep(1)
+
+    return StreamingResponse(events(), media_type="text/event-stream")
+
+
+@router.get("/batches/{batch_id}/artifacts")
+def list_artifacts(batch_id: UUID, db: Db, user_id: User) -> list[dict[str, object]]:
+    _owned_batch(db, batch_id, user_id)
+    records = db.scalars(select(ArtifactRecord).where(
+        ArtifactRecord.batch_id == batch_id,
+        ArtifactRecord.kind.in_({"batch_full_draft", "optimized_copy"}),
+    )).all()
+    return [{"id": item.id, "kind": item.kind, "filename": item.filename, "product_id": item.product_id} for item in records]
+
+
+@router.get("/artifacts/{artifact_id}/download")
+def download_artifact(artifact_id: UUID, db: Db, user_id: User) -> FileResponse:
+    record = db.get(ArtifactRecord, artifact_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="产物不存在")
+    if record.batch_id:
+        _owned_batch(db, record.batch_id, user_id)
+    path = Path(record.storage_path).resolve()
+    storage = get_settings().storage_root.resolve()
+    try:
+        path.relative_to(storage)
+    except ValueError as error:
+        raise HTTPException(status_code=403, detail="产物路径非法") from error
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="产物文件不存在")
+    return FileResponse(path, media_type=record.mime_type, filename=record.filename)
+
+
+@router.get("/artifacts/{artifact_id}/preview")
+def preview_artifact(artifact_id: UUID, db: Db, user_id: User) -> dict[str, object]:
+    """把 Excel/JSON/TXT 产物转换为受限的在线预览数据。"""
+
+    record = db.get(ArtifactRecord, artifact_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="产物不存在")
+    if record.batch_id:
+        _owned_batch(db, record.batch_id, user_id)
+    path = Path(record.storage_path).resolve()
+    storage = get_settings().storage_root.resolve()
+    try:
+        path.relative_to(storage)
+    except ValueError as error:
+        raise HTTPException(status_code=403, detail="产物路径非法") from error
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="产物文件不存在")
+    if path.suffix.lower() == ".xlsx":
+        from openpyxl import load_workbook
+
+        workbook = load_workbook(path, read_only=True, data_only=True)
+        sheet = workbook.active
+        sheet_name = sheet.title
+        truncated = sheet.max_row > 52 or sheet.max_column > 30
+        rows = [
+            [cell.value for cell in row[:30]]
+            for row in sheet.iter_rows(min_row=1, max_row=min(sheet.max_row, 52))
+        ]
+        workbook.close()
+        return {"type": "table", "sheet": sheet_name, "rows": rows, "truncated": truncated}
+    if path.suffix.lower() == ".json":
+        return {"type": "json", "value": json.loads(path.read_text(encoding="utf-8-sig"))}
+    if path.suffix.lower() in {".txt", ".md", ".csv"}:
+        return {"type": "text", "value": path.read_text(encoding="utf-8-sig", errors="replace")[:100000]}
+    raise HTTPException(status_code=415, detail=f"暂不支持在线预览 {guess_type(path.name)[0] or path.suffix} 文件")
+
+
+@router.get("/assets/{asset_id}/preview")
+def preview_asset(
+    asset_id: UUID, db: Db, user_id: User, download: bool = Query(False),
+) -> FileResponse:
+    """预览私有原始图片；先沿商品和批次链路校验所有权。"""
+
+    record = db.get(AssetRecord, asset_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="图片不存在")
+    product = db.get(ProductRecord, record.product_id)
+    if not product:
+        raise HTTPException(status_code=404, detail="商品不存在")
+    _owned_batch(db, product.batch_id, user_id)
+    path = Path(record.storage_path).resolve()
+    storage = get_settings().storage_root.resolve()
+    try:
+        path.relative_to(storage)
+    except ValueError as error:
+        raise HTTPException(status_code=403, detail="图片路径非法") from error
+    return FileResponse(path, media_type=record.mime_type, filename=path.name if download else None)
+
+
+@router.get("/batches/{batch_id}/generated-images")
+def list_generated_images(batch_id: UUID, db: Db, user_id: User) -> list[dict[str, object]]:
+    """返回结果中心所需的四图地址，不暴露本机文件路径。"""
+
+    _owned_batch(db, batch_id, user_id)
+    records = db.scalars(
+        select(AssetRecord).join(ProductRecord).where(
+            ProductRecord.batch_id == batch_id, AssetRecord.role == "detail",
+        ).order_by(ProductRecord.created_at, AssetRecord.position)
+    ).all()
+    generated = [item for item in records if Path(item.storage_path).parent.name == "images"]
+    return [{
+        "id": item.id, "product_id": item.product_id,
+        "filename": Path(item.storage_path).name,
+        "slot": Path(item.storage_path).stem,
+        "preview_url": f"/api/v1/assets/{item.id}/preview",
+        "download_url": f"/api/v1/assets/{item.id}/preview?download=true",
+        "copy_url": item.public_url if item.public_verified and item.public_url else f"/api/v1/assets/{item.id}/preview",
+        "address_type": "public" if item.public_verified and item.public_url else "local",
+    } for item in generated]
+
+
+def _batch_artifact_response(db: Session, batch_id: UUID, kind: str, user_id: str) -> FileResponse:
+    _owned_batch(db, batch_id, user_id)
+    record = db.scalar(select(ArtifactRecord).where(
+        ArtifactRecord.batch_id == batch_id, ArtifactRecord.kind == kind,
+    ))
+    if not record or not Path(record.storage_path).is_file():
+        raise HTTPException(status_code=404, detail="批次结果尚未生成")
+    return FileResponse(Path(record.storage_path), media_type=record.mime_type, filename=record.filename)
+
+
+@router.get("/batches/{batch_id}/result.xlsx")
+def download_batch_result(batch_id: UUID, db: Db, user_id: User) -> FileResponse:
+    return _batch_artifact_response(db, batch_id, "batch_full_draft", user_id)
+
+
+@router.get("/batches/{batch_id}/validated-result.xlsx")
+def download_validated_batch_result(batch_id: UUID, db: Db, user_id: User) -> FileResponse:
+    return _batch_artifact_response(db, batch_id, "batch_import_ready", user_id)
+
+
+@router.get("/batches/{batch_id}/blockers")
+def list_batch_blockers(batch_id: UUID, db: Db, user_id: User) -> list[dict[str, object]]:
+    _owned_batch(db, batch_id, user_id)
+    records = db.scalars(select(ValidationIssueRecord).where(
+        ValidationIssueRecord.batch_id == batch_id,
+        ValidationIssueRecord.level == "error",
+    ).order_by(ValidationIssueRecord.excel_row, ValidationIssueRecord.created_at)).all()
+    return [{
+        "id": item.id, "code": item.code, "message": item.message,
+        "product_id": item.product_id, "sku": item.sku, "field": item.field,
+        "excel_row": item.excel_row,
+    } for item in records]
+
+
+@router.get("/products/{product_id}/optimized-copy.txt")
+def download_optimized_copy(product_id: UUID, db: Db, user_id: User) -> FileResponse:
+    product = db.get(ProductRecord, product_id)
+    if not product:
+        raise HTTPException(status_code=404, detail="商品不存在")
+    _owned_batch(db, product.batch_id, user_id)
+    record = db.scalar(select(ArtifactRecord).where(
+        ArtifactRecord.product_id == product_id, ArtifactRecord.kind == "optimized_copy",
+    ))
+    if not record:
+        raise HTTPException(status_code=404, detail="优化文案尚未生成")
+    return FileResponse(Path(record.storage_path), media_type="text/plain", filename=record.filename)
+
+
+@router.post("/single-image-jobs", response_model=SingleImageJobResponse, status_code=202)
+def create_single_image_job(
+    db: Db, user_id: User, image: UploadFile = File(...),
+    image_text_language: ImageTextLanguage = Form(...), upload_to_oss: bool = Form(False),
+) -> SingleImageJobResponse:
+    """校验并保存一张商品图，随后把耗时流程投入 worker。"""
+
+    settings = get_settings()
+    suffix = Path(image.filename or "upload").suffix.lower()
+    if suffix not in {".jpg", ".jpeg", ".png", ".webp"}:
+        raise HTTPException(status_code=422, detail="仅支持 JPG、JPEG、PNG 或 WebP")
+    if image.content_type and image.content_type not in {"image/jpeg", "image/png", "image/webp", "application/octet-stream"}:
+        raise HTTPException(status_code=422, detail="上传文件的 MIME 类型不是受支持的图片")
+    payload = image.file.read(settings.max_upload_bytes + 1)
+    if not payload or len(payload) > settings.max_upload_bytes:
+        raise HTTPException(status_code=422, detail="图片为空或超过上传大小限制")
+    job_id = uuid4()
+    folder = settings.storage_root / "single-image" / str(job_id) / "input"
+    folder.mkdir(parents=True, exist_ok=False)
+    path = folder / f"source{suffix}"
+    path.write_bytes(payload)
+    try:
+        with Image.open(path) as decoded:
+            decoded.verify()
+        with Image.open(path) as decoded:
+            width, height = decoded.size
+            actual_mime = Image.MIME.get(decoded.format or "")
+        if width <= 0 or height <= 0 or width * height > settings.max_image_pixels:
+            raise ValueError("图片像素尺寸无效或过大")
+        if actual_mime not in {"image/jpeg", "image/png", "image/webp"}:
+            raise ValueError("图片内容类型不受支持")
+    except (UnidentifiedImageError, OSError, ValueError) as error:
+        shutil.rmtree(folder.parent, ignore_errors=True)
+        raise HTTPException(status_code=422, detail=f"图片无法解码：{error}") from error
+    job = SingleImageJobRecord(
+        id=job_id, owner_id=user_id, status="queued",
+        image_text_language=image_text_language.value, upload_to_oss=upload_to_oss,
+        input_path=str(path.resolve()), input_filename=image.filename or path.name,
+        input_mime_type=actual_mime or image.content_type or "application/octet-stream",
+        stage_snapshot={"stage": "queued", "progress": 0}, result={},
+    )
+    db.add(job)
+    db.flush()
+    db.add(ManagedFileRecord(
+        owner_id=user_id, single_image_job_id=job.id, kind="input",
+        storage_path=str(path.resolve()), filename=image.filename or path.name,
+        mime_type=job.input_mime_type, size_bytes=len(payload),
+        sha256=hashlib.sha256(payload).hexdigest(),
+    ))
+    db.commit()
+    run_single_image_job.send(str(job.id))
+    return _single_job_response(db, job)
+
+
+@router.get("/single-image-jobs/{job_id}", response_model=SingleImageJobResponse)
+def get_single_image_job(job_id: UUID, db: Db, user_id: User) -> SingleImageJobResponse:
+    return _single_job_response(db, _owned_single_job(db, job_id, user_id))
+
+
+@router.get("/single-image-jobs/{job_id}/events")
+async def single_image_events(job_id: UUID, db: Db, user_id: User) -> StreamingResponse:
+    _owned_single_job(db, job_id, user_id)
+
+    async def events():
+        while True:
+            db.expire_all()
+            job = _owned_single_job(db, job_id, user_id)
+            payload = _single_job_response(db, job).model_dump(mode="json")
+            yield f"event: job\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            if job.status in {"completed", "partial", "failed", "cancelled"}:
+                break
+            await asyncio.sleep(2)
+
+    return StreamingResponse(events(), media_type="text/event-stream")
+
+
+@router.post("/single-image-jobs/{job_id}/retry", response_model=MessageResponse, status_code=202)
+def retry_single_image_job(
+    job_id: UUID, payload: SingleImageRetryRequest, db: Db, user_id: User,
+) -> MessageResponse:
+    job = _owned_single_job(db, job_id, user_id)
+    if job.status not in {"partial", "failed", "waiting_rate_limit", "completed"}:
+        raise HTTPException(status_code=409, detail="当前任务状态不能重试")
+    job.status = "queued"
+    job.retry_slot = payload.slot
+    job.next_retry_at = None
+    job.error_code = None
+    job.error_message = None
+    db.commit()
+    run_single_image_job.send(str(job.id))
+    return MessageResponse(message="任务已重新入队")
+
+
+@router.post("/single-image-jobs/{job_id}/cancel", response_model=MessageResponse)
+def cancel_single_image_job(job_id: UUID, db: Db, user_id: User) -> MessageResponse:
+    job = _owned_single_job(db, job_id, user_id)
+    if job.status in {"completed", "partial", "failed", "cancelled"}:
+        raise HTTPException(status_code=409, detail="任务已结束")
+    job.status = "cancelled"
+    db.commit()
+    return MessageResponse(message="取消请求已记录")
+
+
+@router.get("/files/{file_id}")
+def get_managed_file(
+    file_id: UUID, db: Db, user_id: User, download: bool = Query(False),
+) -> FileResponse:
+    record = db.scalar(select(ManagedFileRecord).where(
+        ManagedFileRecord.id == file_id, ManagedFileRecord.owner_id == user_id,
+    ))
+    if not record:
+        raise HTTPException(status_code=404, detail="文件不存在")
+    path = Path(record.storage_path).resolve()
+    try:
+        path.relative_to(get_settings().storage_root.resolve())
+    except ValueError as error:
+        raise HTTPException(status_code=403, detail="文件路径非法") from error
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="文件不存在")
+    return FileResponse(path, media_type=record.mime_type, filename=record.filename if download else None)

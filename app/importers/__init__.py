@@ -1,0 +1,16 @@
+"""导入层：把 TXT、JSON、图片和 ZIP 统一转换为商品草稿。"""
+
+from app.importers.service import (
+    ImportLimits,
+    apply_vision_form_data,
+    import_json,
+    import_loose_files,
+    import_txt,
+    import_zip,
+    import_zips,
+)
+
+__all__ = [
+    "ImportLimits", "apply_vision_form_data", "import_json", "import_loose_files",
+    "import_txt", "import_zip", "import_zips",
+]

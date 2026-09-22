@@ -1,0 +1,453 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query'
+import { useRoute, useRouter } from 'vue-router'
+import { ElMessage, ElMessageBox, type UploadFile } from 'element-plus'
+import { AlertCircle, ArrowLeft, Check, Clipboard, Download, Eye, FileCheck2, LoaderCircle, Play, Plus, RotateCcw, Save, Trash2, Upload, X } from 'lucide-vue-next'
+import { api, type ArtifactPreview, type GeneratedImage, type ImportRecord, type ProductDraft } from '../api/client'
+import { useWorkspaceStore } from '../stores/workspace'
+
+const route = useRoute()
+const router = useRouter()
+const store = useWorkspaceStore()
+const queryClient = useQueryClient()
+const batchId = computed(() => String(route.params.batchId ?? ''))
+const localDraft = ref<ProductDraft | null>(null)
+const uploadFiles = ref<File[]>([])
+const uploadDialog = ref(false)
+const conflictMessage = ref('')
+const retryingProductId = ref('')
+const validationIssues = ref<Array<{ message: string; field?: string | null }>>([])
+const previewVisible = ref(false)
+const previewLoading = ref(false)
+const previewName = ref('')
+const artifactPreview = ref<ArtifactPreview | null>(null)
+const imageTextLanguage = ref<'zh-CN' | 'en'>('en')
+let eventSource: EventSource | null = null
+
+function cloneDraft(product: ProductDraft): ProductDraft {
+  // Vue Query 返回的响应可能被包装为 Proxy，JSON 契约克隆可避免 structuredClone 的 DataCloneError。
+  return JSON.parse(JSON.stringify(product)) as ProductDraft
+}
+
+const batch = useQuery({ queryKey: computed(() => ['batch', batchId.value]), queryFn: () => api.getBatch(batchId.value), refetchInterval: 10000 })
+const artifacts = useQuery({ queryKey: computed(() => ['artifacts', batchId.value]), queryFn: () => api.listArtifacts(batchId.value), enabled: computed(() => store.activeTab === 'results') })
+const blockers = useQuery({ queryKey: computed(() => ['blockers', batchId.value]), queryFn: () => api.listBlockers(batchId.value), enabled: computed(() => store.activeTab === 'results') })
+const generatedImages = useQuery({ queryKey: computed(() => ['generated-images', batchId.value]), queryFn: () => api.listGeneratedImages(batchId.value), enabled: computed(() => store.activeTab === 'results') })
+const importJobs = useQuery({
+  queryKey: computed(() => ['imports', batchId.value]),
+  queryFn: () => api.listImports(batchId.value),
+  refetchInterval: (query) => (query.state.data as ImportRecord[] | undefined)?.some((item) => ['pending', 'parsing'].includes(item.status)) ? 2500 : false,
+})
+const products = computed(() => batch.data.value?.products ?? [])
+const selected = computed(() => products.value.find((item) => item.id === store.selectedProductId) ?? products.value[0])
+const imageSections = computed(() => {
+  const assets = localDraft.value?.assets ?? []
+  const definitions = [
+    { key: 'main', label: '商品主图', roles: ['main'] },
+    { key: 'spec2', label: '规格2（尺寸图，可选且限 1 张）', roles: ['spec_2_image'] },
+    { key: 'sku', label: 'SKU 图片（可选）', roles: ['sku'] },
+    { key: 'generated', label: '商品详情图', roles: ['detail'] },
+    { key: 'reference', label: '风格参考图', roles: ['style_reference'] },
+    { key: 'other', label: '其他', roles: ['other'] },
+  ]
+  return definitions.map((section) => ({ ...section, assets: assets.filter((asset) => section.roles.includes(asset.role)) }))
+})
+
+watch(batchId, () => {
+  store.selectedProductId = ''
+  store.activeTab = 'review'
+}, { immediate: true })
+
+watch(products, (items) => {
+  if (!items.length) return
+  if (!items.some((item) => item.id === store.selectedProductId)) store.selectedProductId = items[0].id
+}, { immediate: true })
+
+watch(() => batch.data.value?.image_text_language, (value) => {
+  if (value === 'zh-CN' || value === 'en') imageTextLanguage.value = value
+}, { immediate: true })
+
+watch(selected, (product) => {
+  localDraft.value = product ? cloneDraft(product) : null
+  conflictMessage.value = ''
+}, { immediate: true })
+
+const save = useMutation({
+  mutationFn: () => api.saveProduct(localDraft.value!),
+  onSuccess: async (product) => {
+    localDraft.value = cloneDraft(product)
+    await queryClient.invalidateQueries({ queryKey: ['batch', batchId.value] })
+    ElMessage.success('草稿已保存')
+  },
+  onError: (error: Error & { status?: number }) => {
+    conflictMessage.value = error.status === 409 ? '服务器版本已更新，请刷新后对照差异再保存。' : error.message
+  },
+})
+
+const upload = useMutation({
+  mutationFn: () => api.uploadFiles(batchId.value, uploadFiles.value),
+  onSuccess: async () => {
+    uploadDialog.value = false
+    uploadFiles.value = []
+    ElMessage.success('文件已提交解析')
+    await importJobs.refetch()
+    await batch.refetch()
+  },
+  onError: (error: Error) => ElMessage.error(error.message || '文件提交失败'),
+})
+
+function onFileChange(file: UploadFile) {
+  if (file.raw && !uploadFiles.value.some((item) => item.name === file.raw!.name && item.size === file.raw!.size)) {
+    uploadFiles.value.push(file.raw)
+  }
+}
+
+function onFileRemove(file: UploadFile) {
+  uploadFiles.value = uploadFiles.value.filter((item) => !(item.name === file.name && item.size === file.size))
+}
+
+function importIsStalled(job: ImportRecord) {
+  return job.status === 'pending' && Date.now() - new Date(job.created_at).getTime() > 60_000
+}
+
+async function removeImport(job: ImportRecord) {
+  const impact = job.status === 'completed' ? '，并删除本次生成且尚未执行的商品草稿' : ''
+  await ElMessageBox.confirm(`确认删除“${job.filename}”${impact}？`, '删除导入文件', {
+    confirmButtonText: '删除', confirmButtonClass: 'el-button--danger', type: 'warning',
+  })
+  try {
+    await api.deleteImport(batchId.value, job.id)
+    await Promise.all([importJobs.refetch(), batch.refetch()])
+    ElMessage.success('导入文件已删除')
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '导入文件删除失败')
+  }
+}
+
+const statusLabel: Record<string, string> = {
+  draft: '待补充', ready: '待执行', queued: '排队中', collecting: '采集候选', ranking: '筛选排序',
+  generating_copy: '生成文案', generating_images: '生成图片', uploading_assets: '上传图片', exporting: '生成表格',
+  running: '执行中', completed: '已完成', completed_with_blockers: '已完成但仍有阻塞项', failed: '失败', cancelled: '已取消',
+}
+const importStatusLabel: Record<string, string> = { pending: '等待解析', parsing: '解析与识图中', completed: '解析完成', failed: '解析失败' }
+const sourceLabel: Record<string, string> = { manual: '人工填写', structured_file: '结构化文件', txt: '文本解析', llm: '模型生成', vision: '图片识别', default: '未填写' }
+const assetRoleLabel: Record<string, string> = {
+  main: '商品主图', detail: '商品详情图', style_reference: '风格参考图', sku: 'SKU 图',
+  spec_2_image: '规格2（尺寸图）', other: '其他',
+}
+const artifactKindLabel: Record<string, string> = {
+  batch_full_draft: '主结果', optimized_copy: '优化文案',
+}
+const assetRoleOptions = Object.entries(assetRoleLabel).map(([value, label]) => ({ value, label }))
+
+function setAssetRole(assetId: string, role: string) {
+  if (!localDraft.value) return
+  if (role === 'main') {
+    localDraft.value.assets.forEach((asset) => {
+      if (asset.id !== assetId && asset.role === 'main') asset.role = 'other'
+    })
+  }
+  if (role === 'spec_2_image') {
+    localDraft.value.assets.forEach((asset) => {
+      if (asset.id !== assetId && asset.role === 'spec_2_image') asset.role = 'other'
+    })
+  }
+  const target = localDraft.value.assets.find((asset) => asset.id === assetId)
+  if (target) target.role = role
+}
+
+function markManual(field: { source: string; confirmed: boolean }) {
+  field.source = 'manual'
+  field.confirmed = true
+}
+
+async function openArtifactPreview(artifact: { id: string; filename: string }) {
+  previewName.value = artifact.filename
+  previewVisible.value = true
+  previewLoading.value = true
+  artifactPreview.value = null
+  try {
+    artifactPreview.value = await api.previewArtifact(artifact.id)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '产物预览失败')
+    previewVisible.value = false
+  } finally {
+    previewLoading.value = false
+  }
+}
+
+function addSku() {
+  if (!localDraft.value) return
+  const template = JSON.parse(JSON.stringify(localDraft.value.skus[0])) as ProductDraft['skus'][number]
+  template.id = crypto.randomUUID()
+  Object.values(template).forEach((field) => {
+    if (field && typeof field === 'object' && 'value' in field) field.value = null
+  })
+  localDraft.value.skus.push(template)
+}
+
+async function removeSku(index: number) {
+  if (!localDraft.value || localDraft.value.skus.length === 1) return
+  const sku = localDraft.value.skus[index]
+  const linked = localDraft.value.assets.filter((asset) => asset.sku_id === sku.id)
+  if (linked.length) {
+    await ElMessageBox.confirm(`有 ${linked.length} 张图片关联此 SKU，删除后将改为全部 SKU 共用。`, '删除 SKU', {
+      confirmButtonText: '删除并转为公共图片', type: 'warning',
+    })
+    linked.forEach((asset) => { asset.sku_id = null })
+  }
+  localDraft.value.skus.splice(index, 1)
+}
+
+async function confirmAndRun() {
+  if (localDraft.value) await save.mutateAsync()
+  const validation = await api.validateBatch(batchId.value)
+  validationIssues.value = validation.issues
+  if (!validation.valid) {
+    ElMessage.error(`存在 ${validation.issues.length} 个阻塞项，请先修正`)
+    return
+  }
+  for (const product of products.value.filter((item) => item.status === 'draft')) await api.confirmProduct(product.id)
+  await api.runBatch(batchId.value, imageTextLanguage.value)
+  store.activeTab = 'progress'
+  connectEvents()
+}
+
+function connectEvents() {
+  eventSource?.close()
+  eventSource = new EventSource(`/api/v1/batches/${batchId.value}/events`)
+  eventSource.addEventListener('batch', async () => {
+    await queryClient.invalidateQueries({ queryKey: ['batch', batchId.value] })
+  })
+  eventSource.onerror = async () => {
+    eventSource?.close()
+    await batch.refetch()
+    window.setTimeout(connectEvents, 2500)
+  }
+}
+
+async function cancelBatch() {
+  await ElMessageBox.confirm('取消后只会阻止未开始阶段，正在执行的调用将在安全点结束。', '取消批次')
+  await api.cancelBatch(batchId.value)
+  await batch.refetch()
+}
+
+// 重试后立即刷新批次，让进度表和按钮状态与服务端快照保持一致。
+async function retryProduct(productId: string) {
+  retryingProductId.value = productId
+  try {
+    await api.retryProduct(productId)
+    await queryClient.invalidateQueries({ queryKey: ['batch', batchId.value] })
+    ElMessage.success('商品已重新入队')
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '重试失败')
+  } finally {
+    retryingProductId.value = ''
+  }
+}
+
+async function copyGeneratedUrl(image: GeneratedImage) {
+  const value = image.copy_url.startsWith('http') ? image.copy_url : new URL(image.copy_url, window.location.origin).href
+  try {
+    await navigator.clipboard.writeText(value)
+    ElMessage.success(image.address_type === 'public' ? '公网 URL 已复制' : '本地鉴权地址已复制')
+  } catch {
+    ElMessage.error('复制失败')
+  }
+}
+
+onBeforeUnmount(() => eventSource?.close())
+</script>
+
+<template>
+  <section class="page workspace-page">
+    <header class="page-header compact">
+      <div class="title-row">
+        <el-button :icon="ArrowLeft" circle title="返回批次列表" @click="router.push('/')" />
+        <div><h1>{{ batch.data.value?.name ?? '批次' }}</h1><p>{{ products.length }} 个商品 · {{ batch.data.value?.sku_count ?? 0 }} 个 SKU 行 · Amazon 美国站</p></div>
+      </div>
+      <div class="header-actions">
+        <el-segmented v-model="imageTextLanguage" :disabled="['queued','running','completed','completed_with_blockers'].includes(batch.data.value?.status ?? '')" :options="[{ label: '中文图', value: 'zh-CN' }, { label: 'English', value: 'en' }]" />
+        <el-button :icon="Upload" @click="uploadDialog = true">导入文件</el-button>
+        <el-button :icon="Save" :loading="save.isPending.value" :disabled="!localDraft" @click="save.mutate()">保存草稿</el-button>
+        <el-button type="primary" :icon="Play" :disabled="!products.length" @click="confirmAndRun">确认并运行</el-button>
+      </div>
+    </header>
+
+    <el-tabs v-model="store.activeTab" class="workspace-tabs" @tab-change="(name: string | number) => name === 'progress' && connectEvents()">
+      <el-tab-pane label="批次审核" name="review">
+        <el-alert v-if="validationIssues.length" :title="`还有 ${validationIssues.length} 个运行阻塞项`" type="warning" show-icon @close="validationIssues = []">
+          <template #default><div class="validation-list"><span v-for="issue in validationIssues" :key="`${issue.field}-${issue.message}`">{{ issue.message }}</span></div></template>
+        </el-alert>
+        <section v-if="importJobs.data.value?.length" class="import-monitor">
+          <div class="section-heading"><div><h2>文件解析</h2><p>解析、识图和缺失字段会持续更新</p></div><el-tag effect="plain">{{ importJobs.data.value.length }} 项</el-tag></div>
+          <div class="import-job-list">
+            <article v-for="job in importJobs.data.value" :key="job.id" class="import-job" :class="`is-${job.status}`">
+              <component :is="job.status === 'failed' ? AlertCircle : job.status === 'completed' ? FileCheck2 : LoaderCircle" :size="20" :class="{ spinning: ['pending', 'parsing'].includes(job.status) }" />
+              <div class="import-job-main">
+                <div class="import-job-title"><strong>{{ job.filename }}</strong><div class="import-job-actions"><el-tag size="small" :type="job.status === 'failed' ? 'danger' : job.status === 'completed' ? 'success' : 'info'">{{ importStatusLabel[job.status] ?? job.status }}</el-tag><el-button :icon="Trash2" circle size="small" title="删除导入文件" :disabled="job.status === 'parsing'" @click="removeImport(job)" /></div></div>
+                <p v-if="job.status === 'failed'">{{ job.error_message || '文件解析失败，请检查内容后重新上传' }}</p>
+                <template v-else-if="job.status === 'completed'">
+                  <p>识别 {{ job.summary.image_count ?? 0 }} 张图片；已填入 {{ job.summary.detected_fields?.length ?? 0 }} 个字段</p>
+                  <div v-if="job.summary.missing_fields?.length" class="missing-fields"><span>仍需填写</span><el-tag v-for="field in job.summary.missing_fields" :key="field" size="small" type="warning" effect="plain">{{ field }}</el-tag></div>
+                  <el-alert v-if="job.summary.vision?.same_subject === false" title="图片中识别到不同商品主体，请核对图片归属" type="warning" show-icon :closable="false" />
+                  <p v-for="warning in job.summary.vision?.warnings ?? []" :key="warning" class="subtle-warning">{{ warning }}</p>
+                </template>
+                <p v-else-if="importIsStalled(job)" class="error-text">等待超过 1 分钟，后台解析服务可能未运行或队列繁忙。可删除后重试，或检查 worker 服务。</p>
+                <p v-else>文件已安全保存，后台正在提取文字、图片角色和商品主体。</p>
+              </div>
+            </article>
+          </div>
+        </section>
+        <div v-if="products.length" class="review-layout">
+          <aside class="product-list">
+            <div class="list-title"><span>商品</span><el-tag size="small" effect="plain">{{ products.length }}</el-tag></div>
+            <button v-for="(product, index) in products" :key="product.id" class="product-item" :class="{ active: product.id === store.selectedProductId }" @click="store.selectedProductId = product.id">
+              <span class="product-index">{{ index + 1 }}</span>
+              <span><strong>{{ product.spu.value || product.title.value || `未命名商品 ${index + 1}` }}</strong><small>{{ product.skus.length }} 个 SKU · {{ statusLabel[product.status] ?? product.status }}</small></span>
+            </button>
+          </aside>
+
+          <main v-if="localDraft" class="editor">
+            <el-alert v-if="conflictMessage" :title="conflictMessage" type="warning" show-icon :closable="false" />
+            <section class="form-section">
+              <h2>基础信息</h2>
+              <el-form label-position="top" class="form-grid">
+                <el-form-item label="商品标题" required><el-input v-model="localDraft.title.value" minlength="30" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.title)" /><small class="field-source">30-150 characters, English only · {{ sourceLabel[localDraft.title.source] }}</small></el-form-item>
+                <el-form-item label="SPU（商品组编码）" required><el-input v-model="localDraft.spu.value" @update:model-value="markManual(localDraft.spu)" /></el-form-item>
+                <el-form-item label="平台类目 ID" required><el-input v-model="localDraft.category_id.value" inputmode="numeric" @update:model-value="markManual(localDraft.category_id)" /><small class="field-source">1-99999 的纯数字</small></el-form-item>
+                <el-form-item label="品牌 ID" required><el-input v-model="localDraft.brand_id.value" inputmode="numeric" @update:model-value="markManual(localDraft.brand_id)" /><small class="field-source">0-999999 的纯数字</small></el-form-item>
+                <el-form-item label="重量（kg）" required><el-input-number v-model="localDraft.weight.value" :min="0" :precision="3" controls-position="right" @update:model-value="markManual(localDraft.weight)" /></el-form-item>
+                <el-form-item label="包装长度（mm）" required><el-input-number v-model="localDraft.package_length.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.package_length)" /></el-form-item>
+                <el-form-item label="包装宽度（mm）" required><el-input-number v-model="localDraft.package_width.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.package_width)" /></el-form-item>
+                <el-form-item label="包装高度（mm）" required><el-input-number v-model="localDraft.package_height.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.package_height)" /></el-form-item>
+                <el-form-item label="尺码模板 ID"><el-input v-model="localDraft.size_template_id.value" inputmode="numeric" @update:model-value="markManual(localDraft.size_template_id)" /><small class="field-source">非必填；填写时仅限 0-999999</small></el-form-item>
+                <el-form-item label="物流标签（空白默认为 1）"><el-input-number v-model="localDraft.dangerous_goods_code.value" :min="0" controls-position="right" @update:model-value="markManual(localDraft.dangerous_goods_code)" /></el-form-item>
+              </el-form>
+            </section>
+
+            <section class="form-section">
+              <h2>Listing</h2>
+              <el-form label-position="top">
+                <el-form-item label="英文标题" required><el-input v-model="localDraft.listing.english_title.value" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.listing.english_title)" /></el-form-item>
+                <el-form-item v-for="(bullet, index) in localDraft.listing.bullet_points" :key="index" :label="`五点描述 ${index + 1}`">
+                  <el-input v-model="bullet.value" type="textarea" :rows="2" maxlength="500" show-word-limit />
+                </el-form-item>
+                <el-form-item label="产品描述"><el-input v-model="localDraft.listing.description.value" type="textarea" :rows="4" /></el-form-item>
+                <el-form-item label="搜索词"><el-input v-model="localDraft.listing.search_terms.value" /></el-form-item>
+              </el-form>
+            </section>
+
+            <section class="form-section">
+              <div class="section-heading"><h2>SKU</h2><el-button :icon="Plus" @click="addSku">新增变体</el-button></div>
+              <div class="sku-editor-list">
+                <article v-for="(sku, index) in localDraft.skus" :key="sku.id" class="sku-editor-row">
+                  <div class="sku-row-heading"><strong>变体 {{ index + 1 }}</strong><el-button :icon="X" circle title="删除 SKU" :disabled="localDraft.skus.length === 1" @click="removeSku(index)" /></div>
+                  <el-form label-position="top" class="form-grid sku-form-grid">
+                    <el-form-item label="SKU 编码" required><el-input v-model="sku.sku.value" maxlength="150" show-word-limit @update:model-value="markManual(sku.sku)" /></el-form-item>
+                    <el-form-item label="规格 1" required><el-input v-model="sku.spec_1.value" placeholder="color:Black" @update:model-value="markManual(sku.spec_1)" /></el-form-item>
+                    <el-form-item label="规格 2" required><el-input v-model="sku.spec_2.value" placeholder="size:L" @update:model-value="markManual(sku.spec_2)" /></el-form-item>
+                    <el-form-item label="规格 3"><el-input v-model="sku.spec_3.value" @update:model-value="markManual(sku.spec_3)" /></el-form-item>
+                    <el-form-item label="售价" required><el-input-number v-model="sku.price.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(sku.price)" /></el-form-item>
+                    <el-form-item label="库存" required><el-input-number v-model="sku.stock.value" :min="0" :max="99999" :precision="0" controls-position="right" @update:model-value="markManual(sku.stock)" /></el-form-item>
+                  </el-form>
+                </article>
+              </div>
+            </section>
+
+            <section class="form-section">
+              <h2>图片资产</h2>
+              <div v-if="localDraft.assets.length" class="asset-sections">
+                <section v-for="section in imageSections" :key="section.key" class="asset-section">
+                  <div class="asset-section-heading"><strong>{{ section.label }}</strong><el-tag size="small" effect="plain">{{ section.assets.length }} 张</el-tag></div>
+                  <div v-if="section.assets.length" class="asset-grid">
+                    <div v-for="asset in section.assets" :key="asset.id" class="asset-item">
+                      <img :src="`/api/v1/assets/${asset.id}/preview`" :alt="asset.filename" />
+                      <div class="asset-meta">
+                        <el-select :model-value="asset.role" size="small" @change="(role: string) => setAssetRole(asset.id, role)"><el-option v-for="option in assetRoleOptions" :key="option.value" :label="option.label" :value="option.value" /></el-select><span>{{ asset.width }} × {{ asset.height }}</span><small>{{ asset.filename }}</small>
+                        <div class="asset-controls"><el-select v-model="asset.sku_id" size="small" clearable filterable placeholder="全部 SKU 共用"><el-option v-for="(sku, index) in localDraft.skus" :key="sku.id" :label="sku.sku.value || `变体 ${index + 1}`" :value="sku.id" /></el-select></div>
+                      </div>
+                    </div>
+                  </div>
+                  <p v-else class="asset-empty">暂无图片</p>
+                </section>
+              </div>
+              <el-empty v-else description="尚未导入图片" :image-size="72" />
+            </section>
+          </main>
+        </div>
+        <el-empty v-else description="导入 TXT、JSON 或 ZIP，或手工添加商品"><el-button type="primary" :icon="Upload" @click="uploadDialog = true">导入文件</el-button></el-empty>
+      </el-tab-pane>
+
+      <el-tab-pane label="执行进度" name="progress">
+        <div class="progress-summary">
+          <div><span>已完成商品</span><strong>{{ products.filter((p) => p.status.startsWith('completed')).length }} / {{ products.length }}</strong></div>
+          <div><span>SKU 行数</span><strong>{{ batch.data.value?.sku_count ?? 0 }}</strong></div>
+          <div><span>批次状态</span><strong>{{ statusLabel[batch.data.value?.status ?? ''] ?? '-' }}</strong></div>
+          <el-button type="danger" plain @click="cancelBatch">取消批次</el-button>
+        </div>
+        <el-table :data="products" class="data-table">
+          <el-table-column label="商品"><template #default="scope">{{ scope.row.spu.value || scope.row.title.value || `未命名商品 ${scope.$index + 1}` }}</template></el-table-column>
+          <el-table-column label="当前阶段" min-width="180"><template #default="scope"><el-tag effect="plain">{{ statusLabel[scope.row.status] ?? scope.row.status }}</el-tag></template></el-table-column>
+          <el-table-column label="执行信息" min-width="260"><template #default="scope"><span :class="{ 'error-text': scope.row.last_error }">{{ scope.row.last_error || '暂无异常' }}</span></template></el-table-column>
+          <el-table-column label="SKU" width="100"><template #default="scope">{{ scope.row.skus.length }}</template></el-table-column>
+          <el-table-column width="90" align="right"><template #default="scope"><el-button :icon="RotateCcw" circle title="重试商品" :loading="retryingProductId === scope.row.id" :disabled="!['failed','completed_with_blockers'].includes(scope.row.status)" @click="retryProduct(scope.row.id)" /></template></el-table-column>
+        </el-table>
+      </el-tab-pane>
+
+      <el-tab-pane label="结果中心" name="results">
+        <div class="metric-strip">
+          <div><span>商品/SPU</span><strong>{{ products.length }}</strong></div>
+          <div><span>SKU 行</span><strong>{{ batch.data.value?.sku_count ?? 0 }}</strong></div>
+          <div><span>阻塞项</span><strong>{{ blockers.data.value?.length ?? 0 }}</strong></div>
+        </div>
+        <section class="result-actions">
+          <a class="el-button el-button--primary" :href="`/api/v1/batches/${batchId}/result.xlsx`"><Download :size="16" />下载批量导入结果</a>
+          <a class="el-button" :href="`/api/v1/batches/${batchId}/validated-result.xlsx`"><FileCheck2 :size="16" />下载仅通过校验的数据</a>
+        </section>
+        <section v-if="generatedImages.data.value?.length" class="batch-image-results">
+          <article v-for="image in generatedImages.data.value" :key="image.id" class="batch-image-item">
+            <img :src="image.preview_url" :alt="image.filename" />
+            <div><strong>{{ image.slot }}</strong><small>{{ image.address_type === 'public' ? '公网 HTTPS' : '本地鉴权地址' }}</small></div>
+            <div class="table-actions"><el-button :icon="Eye" circle title="预览图片" tag="a" target="_blank" :href="image.preview_url" /><el-button :icon="Clipboard" circle title="复制 URL" @click="copyGeneratedUrl(image)" /><el-button :icon="Download" circle title="下载原图" tag="a" :href="image.download_url" /></div>
+          </article>
+        </section>
+        <el-table v-if="blockers.data.value?.length" :data="blockers.data.value" class="data-table blocker-table">
+          <el-table-column prop="message" label="阻塞原因" min-width="260" />
+          <el-table-column prop="sku" label="SKU" min-width="130" />
+          <el-table-column prop="field" label="字段" min-width="140" />
+          <el-table-column prop="excel_row" label="Excel 行" width="100" />
+        </el-table>
+        <el-table :data="artifacts.data.value ?? []" class="data-table" empty-text="流水线完成后将在这里显示产物">
+          <el-table-column prop="filename" label="文件" min-width="260" />
+          <el-table-column label="类型" min-width="180"><template #default="scope">{{ artifactKindLabel[scope.row.kind] ?? '流水线产物' }}</template></el-table-column>
+          <el-table-column width="110" align="right"><template #default="scope"><div class="table-actions"><el-button :icon="Eye" circle title="在线预览" @click="openArtifactPreview(scope.row)" /><el-button :icon="Download" circle title="下载" tag="a" :href="`/api/v1/artifacts/${scope.row.id}/download`" /></div></template></el-table-column>
+        </el-table>
+      </el-tab-pane>
+    </el-tabs>
+
+    <el-dialog v-model="uploadDialog" title="导入商品" width="620px">
+      <el-upload drag multiple :auto-upload="false" accept=".zip,.txt,.json,.jpg,.jpeg,.png,.webp" :on-change="onFileChange" :on-remove="onFileRemove">
+        <el-icon class="el-icon--upload"><Upload /></el-icon>
+        <div class="el-upload__text">拖入图片、TXT、JSON、单 ZIP 或多个 ZIP</div>
+        <template #tip><div class="el-upload__tip">同次散装图片/TXT/JSON 合并为一个商品并识别主体；每个 ZIP 独立形成一个商品</div></template>
+      </el-upload>
+      <template #footer>
+        <el-button @click="uploadDialog = false">取消</el-button>
+        <el-button type="primary" :icon="Check" :disabled="!uploadFiles.length" :loading="upload.isPending.value" @click="upload.mutate()">开始解析</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="previewVisible" :title="`在线预览 · ${previewName}`" width="min(1100px, 94vw)" class="preview-dialog">
+      <div v-loading="previewLoading" class="artifact-preview">
+        <template v-if="artifactPreview?.type === 'table'">
+          <el-alert v-if="artifactPreview.truncated" title="为保证页面流畅，仅显示前 52 行、30 列" type="info" :closable="false" />
+          <div class="preview-table-wrap"><table class="preview-table"><tbody><tr v-for="(row, rowIndex) in artifactPreview.rows" :key="rowIndex"><td v-for="(cell, cellIndex) in row" :key="cellIndex">{{ cell }}</td></tr></tbody></table></div>
+        </template>
+        <pre v-else-if="artifactPreview?.type === 'json'">{{ JSON.stringify(artifactPreview.value, null, 2) }}</pre>
+        <pre v-else-if="artifactPreview?.type === 'text'">{{ artifactPreview.value }}</pre>
+      </div>
+    </el-dialog>
+  </section>
+</template>

@@ -1,0 +1,291 @@
+"""网页工作台的唯一业务契约。
+
+该模块不依赖数据库或 Web 框架，因此 importer、worker 和 API 可以共享同一套
+校验规则。任何输入格式都必须先转换成 ``ProductDraft``，再进入后续流水线。
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from enum import StrEnum
+from typing import Any, Generic, TypeVar
+from uuid import UUID, uuid4
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+def utc_now() -> datetime:
+    """统一生成带时区时间，避免数据库和前端对本地时区产生歧义。"""
+
+    return datetime.now(timezone.utc)
+
+
+class BatchStatus(StrEnum):
+    DRAFT = "draft"
+    PARSING = "parsing"
+    READY = "ready"
+    QUEUED = "queued"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    COMPLETED_WITH_BLOCKERS = "completed_with_blockers"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class ProductStatus(StrEnum):
+    DRAFT = "draft"
+    READY = "ready"
+    QUEUED = "queued"
+    COLLECTING = "collecting"
+    RANKING = "ranking"
+    GENERATING_COPY = "generating_copy"
+    GENERATING_IMAGES = "generating_images"
+    UPLOADING_ASSETS = "uploading_assets"
+    EXPORTING = "exporting"
+    COMPLETED = "completed"
+    COMPLETED_WITH_BLOCKERS = "completed_with_blockers"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class FieldSource(StrEnum):
+    MANUAL = "manual"
+    STRUCTURED_FILE = "structured_file"
+    TXT = "txt"
+    LLM = "llm"
+    VISION = "vision"
+    DEFAULT = "default"
+
+
+class ImageTextLanguage(StrEnum):
+    """生成图片中可见文案的受控语言。"""
+
+    ZH_CN = "zh-CN"
+    EN = "en"
+
+
+class AssetRole(StrEnum):
+    MAIN = "main"
+    DETAIL = "detail"
+    SPEC_2_IMAGE = "spec_2_image"
+    STYLE_REFERENCE = "style_reference"
+    OTHER = "other"
+    SKU = "sku"
+    # 旧角色只用于读取历史快照；模型序列化后统一收敛到六种角色。
+    CUTOUT = "other"
+    FRONT = "other"
+    SIDE = "other"
+    BACK = "other"
+    ANGLE = "other"
+    PACKAGE = "other"
+    FEATURE = "detail"
+    SCENE = "detail"
+
+
+class IssueLevel(StrEnum):
+    INFO = "info"
+    WARNING = "warning"
+    ERROR = "error"
+
+
+class StepName(StrEnum):
+    VALIDATE_INPUT = "validate_input"
+    COLLECT_CANDIDATES = "collect_candidates"
+    RANK_CANDIDATES = "rank_candidates"
+    GENERATE_COPY = "generate_copy"
+    GENERATE_IMAGES = "generate_images"
+    UPLOAD_ASSETS = "upload_assets"
+    EXPORT_PRODUCT = "export_product"
+
+
+class StepStatus(StrEnum):
+    PENDING = "pending"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+    CANCELLED = "cancelled"
+
+
+T = TypeVar("T")
+
+
+class SourceField(BaseModel, Generic[T]):
+    """携带字段值及证据链，防止自动结果静默覆盖人工输入。"""
+
+    value: T | None = None
+    source: FieldSource = FieldSource.DEFAULT
+    source_file: str | None = None
+    confidence: float = Field(default=1.0, ge=0, le=1)
+    confirmed: bool = False
+    warnings: list[str] = Field(default_factory=list)
+
+
+class InputAsset(BaseModel):
+    id: UUID = Field(default_factory=uuid4)
+    role: AssetRole = AssetRole.OTHER
+    path: str
+    filename: str
+    mime_type: str
+    width: int = Field(gt=0)
+    height: int = Field(gt=0)
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    sku_id: UUID | None = None
+    position: int = Field(default=0, ge=0)
+    processing_requirements: list[str] = Field(default_factory=list)
+    valid: bool = True
+    warnings: list[str] = Field(default_factory=list)
+
+    @field_validator("role", mode="before")
+    @classmethod
+    def normalize_legacy_role(cls, value: Any) -> Any:
+        """把历史图片角色迁移到网页公开的六种稳定角色。"""
+
+        raw = value.value if isinstance(value, AssetRole) else str(value or "other")
+        if raw in {"feature", "scene"}:
+            return AssetRole.DETAIL
+        if raw in {"cutout", "front", "side", "back", "angle", "package"}:
+            return AssetRole.OTHER
+        return raw
+
+
+class SkuDraft(BaseModel):
+    """一个 SKU 对应最终 Excel 一行；空 SKU 仍只保留一行草稿。"""
+
+    id: UUID = Field(default_factory=uuid4)
+    sku: SourceField[str] = Field(default_factory=SourceField[str])
+    spec_1: SourceField[str] = Field(default_factory=SourceField[str])
+    spec_2: SourceField[str] = Field(default_factory=SourceField[str])
+    spec_3: SourceField[str] = Field(default_factory=SourceField[str])
+    spec_image: SourceField[str] = Field(default_factory=SourceField[str])
+    price: SourceField[float] = Field(default_factory=SourceField[float])
+    stock: SourceField[int] = Field(default_factory=SourceField[int])
+    image: SourceField[str] = Field(default_factory=SourceField[str])
+
+
+class ListingDraft(BaseModel):
+    english_title: SourceField[str] = Field(default_factory=SourceField[str])
+    bullet_points: list[SourceField[str]] = Field(
+        default_factory=lambda: [SourceField[str]() for _ in range(5)], min_length=5, max_length=5
+    )
+    description: SourceField[str] = Field(default_factory=SourceField[str])
+    search_terms: SourceField[str] = Field(default_factory=SourceField[str])
+    raw_text: str = ""
+    source_lines: dict[str, list[int]] = Field(default_factory=dict)
+
+
+class ProductDraft(BaseModel):
+    """商品/SPU 级标准输入；所有导入方式必须生成此结构。"""
+
+    model_config = ConfigDict(validate_assignment=True)
+
+    id: UUID = Field(default_factory=uuid4)
+    batch_id: UUID | None = None
+    version: int = Field(default=1, ge=1)
+    status: ProductStatus = ProductStatus.DRAFT
+    title: SourceField[str] = Field(default_factory=SourceField[str])
+    core_keyword: SourceField[str] = Field(default_factory=SourceField[str])
+    spu: SourceField[str] = Field(default_factory=SourceField[str])
+    category_id: SourceField[str] = Field(default_factory=SourceField[str])
+    brand_id: SourceField[str] = Field(default_factory=SourceField[str])
+    dangerous_goods_code: SourceField[int] = Field(default_factory=SourceField[int])
+    weight: SourceField[float] = Field(default_factory=SourceField[float])
+    package_length: SourceField[float] = Field(default_factory=SourceField[float])
+    package_width: SourceField[float] = Field(default_factory=SourceField[float])
+    package_height: SourceField[float] = Field(default_factory=SourceField[float])
+    size_template_id: SourceField[str] = Field(default_factory=SourceField[str])
+    listing: ListingDraft = Field(default_factory=ListingDraft)
+    # 视觉模型从商品 TXT 提取的通用表单字段，保留原始结构供审计和导出适配。
+    form_data: dict[str, Any] = Field(default_factory=dict)
+    assets: list[InputAsset] = Field(default_factory=list)
+    skus: list[SkuDraft] = Field(default_factory=lambda: [SkuDraft()])
+    conflicts: list[str] = Field(default_factory=list)
+    last_error: str | None = None
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+    measurement_schema_version: str = "mm-v1"
+
+    @field_validator("skus")
+    @classmethod
+    def require_one_draft_row(cls, value: list[SkuDraft]) -> list[SkuDraft]:
+        if not value:
+            return [SkuDraft()]
+        return value
+
+    @model_validator(mode="after")
+    def require_one_spec_2_image(self) -> "ProductDraft":
+        """每个商品只允许一张尺寸图，避免 Excel 单图字段发生静默覆盖。"""
+
+        count = sum(asset.role == AssetRole.SPEC_2_IMAGE for asset in self.assets)
+        if count > 1:
+            raise ValueError("每个商品只能选择一张规格2（尺寸图）")
+        return self
+
+
+class ValidationIssue(BaseModel):
+    level: IssueLevel
+    code: str
+    message: str
+    product_id: UUID | None = None
+    spu: str | None = None
+    sku: str | None = None
+    field: str | None = None
+    excel_row: int | None = None
+
+
+class Artifact(BaseModel):
+    id: UUID = Field(default_factory=uuid4)
+    batch_id: UUID | None = None
+    product_id: UUID | None = None
+    kind: str
+    path: str
+    sha256: str | None = None
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class PipelineStep(BaseModel):
+    id: UUID = Field(default_factory=uuid4)
+    product_id: UUID
+    name: StepName
+    status: StepStatus = StepStatus.PENDING
+    attempt: int = 0
+    idempotency_key: str
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+
+
+class Batch(BaseModel):
+    id: UUID = Field(default_factory=uuid4)
+    name: str = Field(min_length=1, max_length=120)
+    status: BatchStatus = BatchStatus.DRAFT
+    products: list[ProductDraft] = Field(default_factory=list, max_length=20)
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+    @model_validator(mode="after")
+    def bind_products(self) -> "Batch":
+        for product in self.products:
+            product.batch_id = self.id
+        return self
+
+    @property
+    def product_count(self) -> int:
+        return len(self.products)
+
+    @property
+    def sku_count(self) -> int:
+        return sum(len(product.skus) for product in self.products)
+
+
+class StageResult(BaseModel):
+    """流水线阶段的结构化返回值，调用方不需要解析控制台文本。"""
+
+    step: StepName
+    status: StepStatus
+    idempotency_key: str
+    reused: bool = False
+    data: dict[str, Any] = Field(default_factory=dict)
+    artifacts: list[Artifact] = Field(default_factory=list)
+    issues: list[ValidationIssue] = Field(default_factory=list)

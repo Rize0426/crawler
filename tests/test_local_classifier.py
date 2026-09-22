@@ -1,0 +1,243 @@
+"""验证批次本地分类与单图视觉 API 的边界和字段契约。"""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+import json
+from contextlib import nullcontext
+from pathlib import Path
+from unittest.mock import patch
+
+from PIL import Image
+
+import app.importers.vision as vision_module
+from app.importers.vision import analyze_product_images, describe_single_product_image
+
+
+class LocalClassifierTests(unittest.TestCase):
+    """验证图片角色分类、语言路由及视觉模型回退。"""
+
+    def test_dimension_image_comes_from_local_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "商品尺寸图.png"
+            Image.new("RGB", (320, 240), "white").save(path)
+            result = analyze_product_images([path], {"AIHUB_API_KEY": "must-not-be-read"})
+        self.assertEqual(result["provider"], "local_rules")
+        self.assertEqual(result["images"][0]["role"], "spec_2_image")
+        self.assertTrue(result["images"][0]["is_dimension_image"])
+
+    def test_single_image_description_uses_chinese_route(self) -> None:
+        """单图视觉描述使用图片 API，并按中文路由返回淘宝检索字段。"""
+        response = {
+            "output_text": json.dumps({
+                "product_title_zh": "白色保温旅行杯",
+                "search_keyword_zh": "白色保温旅行杯",
+                "product_description_zh": "白色带盖保温旅行杯",
+                "exact_search_queries_zh": ["白色保温旅行杯"],
+                "reference_search_queries_zh": ["保温水杯"],
+                "must_have_terms_zh": ["保温", "旅行杯"],
+                "hard_exclusions_zh": ["儿童奶瓶"],
+            }, ensure_ascii=False),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "main.jpg"
+            Image.new("RGB", (320, 240), "white").save(path)
+            with patch.object(vision_module, "http_json", return_value=response) as request, patch.object(
+                vision_module, "vision_request_slot", return_value=nullcontext()
+            ):
+                result = describe_single_product_image(
+                    path,
+                    {"AIHUB_IMAGE_BASE_URL": "https://images.example/v1", "AIHUB_IMAGE_API_KEY": "image-key"},
+                    "zh-CN",
+                )
+        self.assertEqual(result["provider"], "image_api")
+        self.assertEqual(result["image_text_language"], "zh-CN")
+        self.assertEqual(result["product_title_zh"], "白色保温旅行杯")
+        payload = request.call_args.kwargs["payload"]
+        self.assertEqual(payload["model"], "gpt-5.6-sol")
+        prompt = payload["input"][0]["content"][0]["text"]
+        self.assertIn("product_title_zh", prompt)
+        self.assertIn("主体品类", prompt)
+        self.assertIn("清楚可见", prompt)
+        self.assertIn("中性品类", prompt)
+        self.assertNotIn("炮台", prompt)
+        self.assertNotIn("机械昆虫", prompt)
+
+    def test_single_image_description_falls_back_to_gpt_5_5(self) -> None:
+        """主视觉模型失败后严格按配置顺序尝试 gpt-5.5。"""
+        response = {
+            "output_text": json.dumps({
+                "product_title_en": "Insulated travel bottle",
+                "search_keyword_en": "insulated travel bottle",
+                "product_description_en": "A lidded insulated travel bottle",
+                "exact_search_queries_en": ["insulated travel bottle"],
+                "reference_search_queries_en": ["travel water bottle"],
+                "must_have_terms_en": ["insulated", "bottle"],
+                "hard_exclusions_en": ["baby bottle"],
+            }),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "main.jpg"
+            Image.new("RGB", (320, 240), "white").save(path)
+            with patch.object(vision_module, "http_json", side_effect=[RuntimeError("gpt-5.6-sol down"), response]) as request, patch.object(
+                vision_module, "vision_request_slot", return_value=nullcontext()
+            ):
+                result = describe_single_product_image(
+                    path,
+                    {"AIHUB_IMAGE_BASE_URL": "https://images.example/v1", "AIHUB_IMAGE_API_KEY": "image-key"},
+                )
+        self.assertEqual(result["model"], "gpt-5.5")
+        self.assertEqual([call.kwargs["payload"]["model"] for call in request.call_args_list], ["gpt-5.6-sol", "gpt-5.5"])
+
+    def test_multi_image_analysis_extracts_groups_and_form_data(self) -> None:
+        """多图视觉响应应归一化图片分组、风格图排除和 TXT 表单字段。"""
+
+        response = {
+            "output_text": json.dumps({
+                "main_image": 1,
+                "size_chart_images": [2],
+                "detail_images": [3],
+                "style_reference_images": [4],
+                "images": [
+                    {"file": 1, "role": "main_image", "white_background": True, "front_view": True, "confidence": 0.98},
+                    {"file": 2, "role": "size_chart_images", "confidence": 0.92},
+                    {"file": 3, "role": "detail_images", "confidence": 0.9},
+                    {"file": 4, "role": "excluded_style_references", "confidence": 0.88},
+                ],
+                "form_data": {"商品名称": "测试水杯", "材质": "不锈钢", "卖点": ["防漏"]},
+            }, ensure_ascii=False),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = [
+                root / "main.jpg", root / "size.png", root / "detail.jpg", root / "style-reference.jpg",
+            ]
+            for path in paths:
+                Image.new("RGB", (320, 240), "white").save(path)
+            with patch.object(vision_module, "http_json", return_value=response) as request, patch.object(
+                vision_module, "vision_request_slot", return_value=nullcontext()
+            ):
+                result = analyze_product_images(
+                    paths,
+                    {"AIHUB_IMAGE_BASE_URL": "https://images.example/v1", "AIHUB_IMAGE_API_KEY": "image-key"},
+                    txt_content="商品名称：TXT 商品\n材质：塑料\n",
+                )
+        self.assertEqual(result["provider"], "image_api")
+        self.assertEqual(Path(result["main_image"]).name, "main.jpg")
+        self.assertEqual([Path(item).name for item in result["size_chart_images"]], ["size.png"])
+        self.assertEqual([Path(item).name for item in result["detail_images"]], ["detail.jpg"])
+        self.assertEqual([Path(item).name for item in result["style_reference_images"]], ["style-reference.jpg"])
+        self.assertEqual(result["form_data"]["product_name"], "测试水杯")
+        self.assertEqual(result["form_data"]["material"], "不锈钢")
+        self.assertEqual(result["form_data"]["selling_points"], ["防漏"])
+        payload = request.call_args.kwargs["payload"]
+        self.assertEqual(payload["model"], "gpt-5.6-sol")
+        self.assertEqual(len(payload["input"][0]["content"]), 5)
+
+    def test_multi_image_analysis_falls_back_to_local_roles(self) -> None:
+        """主备视觉请求失败时应保留 TXT 字段并排除文件名标记的风格图。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            main = root / "暗色商品.jpg"
+            style = root / "style-reference.jpg"
+            size = root / "商品尺寸图.png"
+            Image.new("RGB", (320, 240), "black").save(main)
+            Image.new("RGB", (320, 240), "gray").save(style)
+            Image.new("RGB", (320, 240), "white").save(size)
+            with patch.object(vision_module, "http_json", side_effect=RuntimeError("upstream down")), patch.object(
+                vision_module, "vision_request_slot", return_value=nullcontext()
+            ):
+                result = analyze_product_images(
+                    [main, style, size],
+                    {"AIHUB_IMAGE_BASE_URL": "https://images.example/v1", "AIHUB_IMAGE_API_KEY": "image-key", "AIHUB_VISION_RETRIES": "0"},
+                    txt_content="商品名称：降级商品\n卖点1：防漏\n",
+                )
+        self.assertEqual(result["provider"], "local_rules")
+        self.assertEqual(Path(result["main_image"]).name, "暗色商品.jpg")
+        self.assertEqual([Path(item).name for item in result["excluded_style_references"]], ["style-reference.jpg"])
+        self.assertNotIn(str(style.resolve()), result["detail_images"])
+        self.assertEqual(result["form_data"]["product_name"], "降级商品")
+        self.assertEqual(result["form_data"]["selling_points"], ["防漏"])
+
+    def test_catalog_analysis_sends_all_images_and_txt_to_primary_model(self) -> None:
+        """目录视觉解析一次提交全部图片与 TXT，并返回表单和图片分组。"""
+        response = {
+            "output_text": json.dumps({
+                "same_subject": True,
+                "images": [
+                    {"file": "main.jpg", "role": "main", "white_background": True, "front_view": True, "confidence": 0.96},
+                    {"file": "size.png", "role": "size_chart", "confidence": 0.94},
+                    {"file": "detail.jpg", "role": "detail", "confidence": 0.9},
+                    {"file": "reference.jpg", "role": "style_reference", "confidence": 0.9},
+                ],
+                "form_data": {
+                    "product_name": "保温旅行杯",
+                    "category": "水杯",
+                    "material": "不锈钢",
+                    "selling_points": ["密封防漏"],
+                },
+                "warnings": [],
+            }, ensure_ascii=False),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = []
+            for name in ("main.jpg", "size.png", "detail.jpg", "reference.jpg"):
+                path = root / name
+                Image.new("RGB", (320, 240), "white").save(path)
+                paths.append(path)
+            with patch.object(vision_module, "http_json", return_value=response) as request, patch.object(
+                vision_module, "vision_request_slot", return_value=nullcontext()
+            ):
+                result = analyze_product_images(
+                    paths,
+                    {
+                        "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
+                        "AIHUB_IMAGE_API_KEY": "image-key",
+                        "AIHUB_VISION_PRIMARY_MODEL": "gpt-5.6-sol",
+                        "AIHUB_VISION_FALLBACK_MODEL": "gpt-5.5",
+                    },
+                    txt_content="商品名称：保温旅行杯\n材质：不锈钢\n1. 密封防漏",
+                )
+        self.assertEqual(result["provider"], "image_api")
+        self.assertEqual(result["main_image"], str(paths[0].resolve()))
+        self.assertEqual(result["size_chart_images"], [str(paths[1].resolve())])
+        self.assertEqual(result["detail_images"], [str(paths[2].resolve())])
+        self.assertEqual(result["excluded_style_references"], [str(paths[3].resolve())])
+        self.assertEqual(result["form_data"]["material"], "不锈钢")
+        payload = request.call_args.kwargs["payload"]
+        self.assertEqual(payload["model"], "gpt-5.6-sol")
+        self.assertEqual(len(payload["input"][0]["content"]), 5)
+        self.assertIn("商品名称：保温旅行杯", payload["input"][0]["content"][0]["text"])
+
+    def test_catalog_analysis_retries_invalid_json_then_uses_fallback(self) -> None:
+        """模型返回坏 JSON 时有限重试，最终仍返回本地可审计降级结果。"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "product.jpg"
+            Image.new("RGB", (320, 240), "white").save(path)
+            with patch.object(vision_module, "http_json", side_effect=[
+                {"output_text": "not-json"},
+                {"output_text": "still-not-json"},
+                {"output_text": "nope"},
+                {"output_text": "nope"},
+            ]) as request, patch.object(vision_module, "vision_request_slot", return_value=nullcontext()):
+                result = analyze_product_images(
+                    [path],
+                    {
+                        "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
+                        "AIHUB_IMAGE_API_KEY": "image-key",
+                        "AIHUB_VISION_PRIMARY_MODEL": "gpt-5.6-sol",
+                        "AIHUB_VISION_FALLBACK_MODEL": "gpt-5.5",
+                        "AIHUB_VISION_RETRIES": "1",
+                    },
+                )
+        self.assertEqual(result["provider"], "local_rules")
+        self.assertEqual(len(request.call_args_list), 4)
+        self.assertTrue(result["attempts"])
+        self.assertTrue(any("视觉 API" in warning for warning in result["warnings"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

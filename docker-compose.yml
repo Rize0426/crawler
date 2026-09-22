@@ -1,0 +1,131 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-crawler}
+      POSTGRES_USER: ${POSTGRES_USER:-crawler}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-crawler}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-crawler} -d ${POSTGRES_DB:-crawler}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    ports:
+      - "5432:5432"
+
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    ports:
+      - "6379:6379"
+
+  api:
+    build: .
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-crawler}:${POSTGRES_PASSWORD:-crawler}@postgres:5432/${POSTGRES_DB:-crawler}
+      REDIS_URL: redis://redis:6379/0
+      STORAGE_ROOT: /data/storage
+      APP_ENV: ${APP_ENV:-development}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
+      AIHUB_BASE_URL: ${AIHUB_BASE_URL:-}
+      AIHUB_API_KEY: ${AIHUB_API_KEY:-}
+      AIHUB_TEXT_MODEL: ${AIHUB_TEXT_MODEL:-}
+      AIHUB_IMAGE_BASE_URL: ${AIHUB_IMAGE_BASE_URL:-}
+      AIHUB_IMAGE_API_KEY: ${AIHUB_IMAGE_API_KEY:-}
+      AIHUB_IMAGE_MODEL: ${AIHUB_IMAGE_MODEL:-}
+      AIHUB_VISION_PRIMARY_MODEL: ${AIHUB_VISION_PRIMARY_MODEL:-gpt-5.6-sol}
+      AIHUB_VISION_FALLBACK_MODEL: ${AIHUB_VISION_FALLBACK_MODEL:-gpt-5.5}
+      AMAZON_ES_URL: ${AMAZON_ES_URL:-}
+      OSS_ACCESS_KEY_ID: ${OSS_ACCESS_KEY_ID:-}
+      OSS_ACCESS_KEY_SECRET: ${OSS_ACCESS_KEY_SECRET:-}
+      OSS_BUCKET_NAME: ${OSS_BUCKET_NAME:-}
+      OSS_ENDPOINT: ${OSS_ENDPOINT:-}
+      OSS_OBJECT_PREFIX: ${OSS_OBJECT_PREFIX:-products}
+    command: sh -c "alembic -c alembic.ini upgrade head && uvicorn app.api.main:app --host 0.0.0.0 --port 8000"
+    volumes:
+      - task_storage:/data/storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    ports:
+      - "8000:8000"
+
+  worker:
+    build: .
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-crawler}:${POSTGRES_PASSWORD:-crawler}@postgres:5432/${POSTGRES_DB:-crawler}
+      REDIS_URL: redis://redis:6379/0
+      STORAGE_ROOT: /data/storage
+      APP_ENV: ${APP_ENV:-development}
+      AIHUB_BASE_URL: ${AIHUB_BASE_URL:-}
+      AIHUB_API_KEY: ${AIHUB_API_KEY:-}
+      AIHUB_TEXT_MODEL: ${AIHUB_TEXT_MODEL:-}
+      AIHUB_IMAGE_BASE_URL: ${AIHUB_IMAGE_BASE_URL:-}
+      AIHUB_IMAGE_API_KEY: ${AIHUB_IMAGE_API_KEY:-}
+      AIHUB_IMAGE_MODEL: ${AIHUB_IMAGE_MODEL:-}
+      AIHUB_VISION_PRIMARY_MODEL: ${AIHUB_VISION_PRIMARY_MODEL:-gpt-5.6-sol}
+      AIHUB_VISION_FALLBACK_MODEL: ${AIHUB_VISION_FALLBACK_MODEL:-gpt-5.5}
+      AMAZON_ES_URL: ${AMAZON_ES_URL:-}
+      # 留空时继续匿名采集；启用登录态时填容器内的只读 state 文件路径。
+      TAOBAO_STORAGE_STATE: ${TAOBAO_STORAGE_STATE:-}
+      OSS_ACCESS_KEY_ID: ${OSS_ACCESS_KEY_ID:-}
+      OSS_ACCESS_KEY_SECRET: ${OSS_ACCESS_KEY_SECRET:-}
+      OSS_BUCKET_NAME: ${OSS_BUCKET_NAME:-}
+      OSS_ENDPOINT: ${OSS_ENDPOINT:-}
+      OSS_OBJECT_PREFIX: ${OSS_OBJECT_PREFIX:-products}
+    command: dramatiq app.worker.actors --processes 1 --threads ${WORKER_CONCURRENCY:-2}
+    volumes:
+      - task_storage:/data/storage
+      - ${TAOBAO_AUTH_DIR_HOST:-./storage/taobao-auth}:/data/taobao-auth:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  frontend:
+    build: ./frontend
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost/"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    ports:
+      - "5173:80"
+
+  reverse-proxy:
+    image: nginx:1.27-alpine
+    profiles: ["production"]
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      frontend:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    ports:
+      - "80:80"
+
+volumes:
+  postgres_data:
+  redis_data:
+  task_storage:

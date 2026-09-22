@@ -1,0 +1,371 @@
+"""Collect public Amazon US search and product detail data with local Chrome."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import time
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import quote_plus
+
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import sync_playwright
+
+
+ROOT = Path(__file__).resolve().parent
+
+
+def find_chrome() -> str | None:
+    """Find Chrome without assuming a specific drive, user, or installation layout."""
+
+    configured = os.environ.get("AMAZON_CHROME_PATH", "").strip().strip('"')
+    candidates = [Path(configured)] if configured else []
+    for variable in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+        base = os.environ.get(variable, "")
+        if base:
+            candidates.append(Path(base) / "Google/Chrome/Application/chrome.exe")
+    discovered = shutil.which("chrome") or shutil.which("chrome.exe")
+    if discovered:
+        candidates.append(Path(discovered))
+    return next((str(path) for path in candidates if path and path.is_file()), None)
+
+
+def clean_text(value: str) -> str:
+    return re.sub(r"\s+", " ", value or "").strip()
+
+
+def compact_number(value: str) -> int:
+    match = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*([KMB]?)", (value or "").replace(",", ""), re.I)
+    if not match:
+        return 0
+    return int(float(match.group(1)) * {"": 1, "K": 1_000, "M": 1_000_000, "B": 1_000_000_000}[match.group(2).upper()])
+
+
+def parse_search_page(page, query: str, page_number: int) -> list[dict]:
+    cards = page.locator("div[data-asin]:has(h2)").evaluate_all(
+        """elements => elements.map(card => ({
+            asin: card.getAttribute('data-asin') || '',
+            title: card.querySelector('h2')?.textContent || '',
+            href: card.querySelector('h2')?.closest('a')?.getAttribute('href') || '',
+            text: card.innerText || '',
+            image: card.querySelector('img')?.getAttribute('src') || '',
+            sponsored: /Sponsored/i.test(card.innerText || '')
+        }))"""
+    )
+    products = []
+    for index, card in enumerate(cards):
+        asin = card["asin"].strip()
+        title = clean_text(card["title"])
+        if len(asin) != 10 or not title:
+            continue
+        text = clean_text(card["text"])
+        rating = re.search(r"([0-5](?:\.\d)?)\s*(?:out of 5 stars|颗星)", text, re.I)
+        reviews = re.search(r"(?:stars\s*\(|\()([0-9,.KMB]+)\)?", text, re.I)
+        bought = re.search(r"([0-9,.]+\s*[KMB]?\+?)\s*(?:bought|顾客购买|人购买|购买)", text, re.I)
+        pricing = re.search(r"(\$[0-9,.]+|JP¥[0-9,.]+)", text)
+        standard_url = f"https://www.amazon.com/dp/{asin}?language=en_US"
+        products.append(
+            {
+                "id": asin, "parent_asin": "", "title": title,
+                "url": standard_url,
+                "brand": "", "bought": bought.group(1) if bought else "",
+                "rating": float(rating.group(1)) if rating else 0,
+                "commentCount": compact_number(reviews.group(1)) if reviews else 0,
+                "pricing": pricing.group(1) if pricing else "",
+                "availability": "", "bsr": "", "categories": [], "bullet_points": [],
+                "description": "", "aplus_text": "", "attributes": {}, "variants": [],
+                "summary": text[:1500],
+                "designExtension": {"design_pictures": [card["image"]] if card["image"] else []},
+                "sponsored": bool(card["sponsored"]),
+                "discoveries": [{"query": query, "page": page_number, "position": index + 1}],
+                "detail_status": "not_attempted", "scraped_at": datetime.now().astimezone().isoformat(),
+            }
+        )
+    return products
+
+
+def merge_candidate(existing: dict, incoming: dict) -> None:
+    existing["discoveries"].extend(incoming["discoveries"])
+    existing["sponsored"] = existing["sponsored"] or incoming["sponsored"]
+
+
+def detail_snapshot(page) -> dict:
+    return page.evaluate(
+        r"""() => {
+          const cleanNodeText = node => {
+            if (!node) return '';
+            const clone = node.cloneNode(true);
+            clone.querySelectorAll('script, style, noscript, .a-modal, [class*="modal"], [id*="modal"], #pricingFeedback_modal-content').forEach(el => el.remove());
+            return clone.textContent?.replace(/\s+/g, ' ').trim() || '';
+          };
+          const text = selector => cleanNodeText(document.querySelector(selector));
+          const texts = selector => [...document.querySelectorAll(selector)].map(el => cleanNodeText(el)).filter(Boolean);
+          const firstTexts = selectors => {
+            for (const selector of selectors) {
+              const values = texts(selector);
+              if (values.length) return values;
+            }
+            return [];
+          };
+          const landing = document.querySelector('#landingImage');
+          let dynamicImages = [];
+          try { dynamicImages = Object.keys(JSON.parse(landing?.getAttribute('data-a-dynamic-image') || '{}')); } catch (_) {}
+          const thumbs = [...document.querySelectorAll('#altImages img')].map(e => e.src).filter(Boolean);
+          const variantNodes = [...document.querySelectorAll('#twister_feature_div [data-defaultasin], #twister_feature_div [data-asin]')];
+          
+          // BSR direct detection
+          let directBsr = cleanNodeText(document.querySelector('#SalesRank'));
+          if (!directBsr) {
+            for (const el of document.querySelectorAll('#productDetails tr, #prodDetails tr, #detailBullets_feature_div li')) {
+              const t = cleanNodeText(el);
+              if (t.includes('Best Sellers Rank')) {
+                directBsr = t;
+                break;
+              }
+            }
+          }
+
+          const rawBullets = firstTexts([
+            '#feature-bullets ul li span.a-list-item',
+            '#feature-bullets li span.a-list-item',
+            '#productFactsDesktopExpander h3.product-facts-title + ul li span.a-list-item',
+            '#productFactsDesktopExpander ul li span.a-list-item',
+            '#productFactsDesktop_feature_div ul li span.a-list-item',
+            '#featurebullets_feature_div li span.a-list-item'
+          ]);
+          const bullets = rawBullets.filter(b => !/^(about this item|see more|read more|read less)$/i.test(b.trim()));
+
+          return {
+            title: text('#productTitle'),
+            byline: text('#bylineInfo'),
+            bullets: bullets,
+            description: text('#productDescription') || text('#productDescription_feature_div'),
+            aplus: text('#aplus') || text('#aplus_feature_div') || text('#dpx-aplus-product-description_feature_div'),
+            price: text('.a-price .a-offscreen') || text('#priceblock_ourprice') || text('#priceblock_dealprice'),
+            rating: document.querySelector('#acrPopover')?.getAttribute('title') || text('#acrPopover'),
+            reviews: text('#acrCustomerReviewText'),
+            bought: text('#social-proofing-faceout-title-tk_bought') || text('#socialProofingAsinFaceout_feature_div'),
+            availability: text('#availability > span') || text('#availability .a-color-success') || text('#availability .a-color-price'),
+            categories: firstTexts([
+              '#wayfinding-breadcrumbs_feature_div li a',
+              '#wayfinding-breadcrumbs_container li a'
+            ]),
+            images: [...new Set([landing?.getAttribute('data-old-hires'), landing?.src, ...dynamicImages, ...thumbs].filter(Boolean))],
+            detailsText: [text('#detailBullets_feature_div'), text('#productDetails'), text('#prodDetails'), text('#productDetails_detailBullets_sections1'), text('#productDetails_techSpec_section_1')].filter(Boolean).join(' '),
+            directBsr: directBsr,
+            attributes: [...document.querySelectorAll('#productFactsDesktopExpander .product-facts-detail, #productDetails tr, #prodDetails tr, #detailBullets_feature_div li')].map(row => {
+              const label = cleanNodeText(row.querySelector('th, .a-col-left, .a-text-bold'))?.replace(/[:\s]+$/g, '').trim() || '';
+              const value = cleanNodeText(row.querySelector('td, .a-col-right')) || '';
+              return {label, value};
+            }).filter(item => item.label && item.value && !item.value.includes('function(') && !item.value.includes('var ')),
+            variants: variantNodes.map(e => ({asin: e.getAttribute('data-defaultasin') || e.getAttribute('data-asin') || '', label: e.getAttribute('title') || cleanNodeText(e)})).filter(v => v.asin),
+            html: document.documentElement.outerHTML
+          };
+        }"""
+    )
+
+
+def enrich_detail(page, product: dict, issues: list[dict], snapshot_dir: Path | None) -> bool:
+    asin = product["id"]
+    product["detail_status"] = "attempted"
+    if not product.get("url"):
+        product["detail_status"] = "missing_url"
+        issues.append({"stage": "detail", "asin": asin, "issue": "missing_url"})
+        return False
+    try:
+        page.goto(product["url"], wait_until="domcontentloaded", timeout=45000)
+        if "captcha" in page.url.lower() or "robot" in page.title().lower():
+            product["detail_status"] = "captcha_or_robot_page"
+            issues.append({"stage": "detail", "asin": asin, "issue": "captcha_or_robot_page"})
+            return False
+        data = detail_snapshot(page)
+        html = data.pop("html", "")
+        if snapshot_dir:
+            snapshot_dir.mkdir(parents=True, exist_ok=True)
+            (snapshot_dir / f"{asin}.html").write_text(html, encoding="utf-8")
+        product["title"] = clean_text(data["title"]) or product["title"]
+        product["brand"] = re.sub(r"^(Visit the |Brand: |Store: )| Store$", "", clean_text(data["byline"]), flags=re.I)
+        product["bullet_points"] = [clean_text(value) for value in data["bullets"] if clean_text(value)]
+        product["description"] = clean_text(data["description"])
+        product["aplus_text"] = clean_text(data["aplus"])
+        product["summary"] = "\n".join(product["bullet_points"]) or product["summary"]
+        product["pricing"] = clean_text(data["price"]) or product["pricing"]
+        rating = re.search(r"([0-5](?:\.\d)?)", data["rating"] or "")
+        reviews = re.search(r"([0-9,.KMB]+)", data["reviews"] or "", re.I)
+        if rating:
+            product["rating"] = float(rating.group(1))
+        if reviews:
+            product["commentCount"] = compact_number(reviews.group(1))
+        product["bought"] = clean_text(data["bought"]) or product["bought"]
+        product["availability"] = clean_text(data["availability"])
+        product["categories"] = [clean_text(value) for value in data["categories"]]
+        product["variants"] = list({item["asin"]: item for item in data["variants"]}.values())
+        if data["images"]:
+            product["designExtension"] = {"design_pictures": data["images"][:12]}
+        details_text = clean_text(data["detailsText"])
+        product["attributes"] = {
+            clean_text(item["label"]): clean_text(item["value"])
+            for item in data["attributes"]
+            if clean_text(item["label"]) and clean_text(item["value"])
+        }
+        product["attributes"]["details_text"] = details_text
+        bsr = re.search(r"Best Sellers Rank\s*#?\s*([0-9,]+)[^#]*(?:in\s+)?([^#]+?)(?=#|$)", details_text, re.I)
+        if bsr:
+            product["bsr"] = clean_text(bsr.group(0))
+        elif data.get("directBsr"):
+            product["bsr"] = clean_text(data["directBsr"])
+        else:
+            product["bsr"] = ""
+        parent = re.search(r'"parentAsin"\s*:\s*"([A-Z0-9]{10})"', html)
+        product["parent_asin"] = parent.group(1) if parent else ""
+        product["detail_status"] = "success"
+        required = ["title", "url", "brand", "bullet_points", "pricing", "rating", "commentCount", "categories"]
+        missing = [field for field in required if not product.get(field)]
+        if missing:
+            issues.append({"stage": "detail_quality", "asin": asin, "issue": "missing_fields", "fields": missing})
+        return True
+    except PlaywrightTimeoutError:
+        product["detail_status"] = "timeout"
+        issues.append({"stage": "detail", "asin": asin, "issue": "timeout"})
+    except Exception as error:
+        product["detail_status"] = "error"
+        issues.append({"stage": "detail", "asin": asin, "issue": str(error)[:500]})
+    return False
+
+
+def completeness(products: list[dict], attempted: list[dict]) -> dict:
+    fields = ["title", "url", "brand", "bullet_points", "description", "aplus_text", "pricing", "rating", "commentCount", "bought", "availability", "bsr", "categories", "designExtension"]
+    base = attempted or products
+    values = {}
+    for field in fields:
+        present = sum(bool(item.get(field)) for item in base)
+        values[field] = {"present": present, "rate": round(present / len(base), 4) if base else 0}
+    return {"population": "detail_attempted" if attempted else "all_search_results", "records": len(base), "fields": values}
+
+
+def collect_amazon(
+    *,
+    queries: list[str],
+    pages: int,
+    details: int,
+    headed: bool,
+    save_html: bool,
+    delay_ms: int,
+    products: list[dict] | None = None,
+) -> tuple[list[dict], dict]:
+    """Collect search results or enrich a caller-provided candidate list."""
+
+    products_by_asin: dict[str, dict] = {
+        str(item.get("id") or ""): item
+        for item in (products or [])
+        if str(item.get("id") or "")
+    }
+    issues: list[dict] = []
+    started = datetime.now().astimezone()
+    chrome_path = find_chrome()
+    with sync_playwright() as playwright:
+        launch_options = {"headless": not headed}
+        if chrome_path:
+            launch_options["executable_path"] = chrome_path
+        browser = playwright.chromium.launch(**launch_options)
+        context = browser.new_context(
+            locale="en-US",
+            extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        )
+        page = context.new_page()
+        if products is None:
+            for query in queries:
+                for page_number in range(1, pages + 1):
+                    url = "https://www.amazon.com/s?k=" + quote_plus(query) + (f"&page={page_number}" if page_number > 1 else "")
+                    try:
+                        page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                        if "captcha" in page.url.lower() or "robot" in page.title().lower():
+                            issues.append({"stage": "search", "query": query, "page": page_number, "issue": "captcha_or_robot_page"})
+                            continue
+                        found = parse_search_page(page, query, page_number)
+                        if not found:
+                            issues.append({"stage": "search", "query": query, "page": page_number, "issue": "no_products"})
+                        for item in found:
+                            if item["id"] in products_by_asin:
+                                merge_candidate(products_by_asin[item["id"]], item)
+                            else:
+                                products_by_asin[item["id"]] = item
+                    except Exception as error:
+                        issues.append({"stage": "search", "query": query, "page": page_number, "issue": str(error)[:500]})
+                    time.sleep(delay_ms / 1000)
+        collected = list(products_by_asin.values())
+        detail_page = context.new_page()
+        snapshots = ROOT / "output/browser-capture/html" if save_html else None
+        detail_targets = collected[: min(details, len(collected))]
+        detail_succeeded = 0
+        for product in detail_targets:
+            detail_succeeded += int(enrich_detail(detail_page, product, issues, snapshots))
+            time.sleep(delay_ms / 1000)
+        browser.close()
+    attempted = [item for item in collected if item.get("detail_status") != "not_attempted"]
+    audit = {
+        "started_at": started.isoformat(),
+        "finished_at": datetime.now().astimezone().isoformat(),
+        "mode": "detail_enrichment" if products is not None else "search",
+        "queries": queries,
+        "search_products": len(collected),
+        "detail_requested": details,
+        "detail_attempted": len(attempted),
+        "detail_succeeded": detail_succeeded,
+        "issue_count": len(issues),
+        "completeness": completeness(collected, attempted),
+        "issues": issues,
+    }
+    return collected, audit
+
+
+def main() -> int:
+    """Parse CLI options and run search or detail enrichment without product defaults."""
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--out", default="output/browser-capture/raw_browser_products.json")
+    parser.add_argument("--issues", default="output/browser-capture/browser_issues.json")
+    parser.add_argument("--pages", type=int, default=1)
+    parser.add_argument("--details", type=int, default=10)
+    parser.add_argument("--query", action="append", dest="queries")
+    parser.add_argument("--products-in", default="", help="Skip search and enrich products from this JSON array")
+    parser.add_argument("--headed", action="store_true")
+    parser.add_argument("--save-html", action="store_true")
+    parser.add_argument("--delay-ms", type=int, default=500)
+    args = parser.parse_args()
+    source_products = None
+    if args.products_in:
+        source_path = Path(args.products_in)
+        if not source_path.is_absolute():
+            source_path = ROOT / source_path
+        source_products = json.loads(source_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(source_products, list):
+            raise SystemExit("--products-in must contain a JSON array")
+    if source_products is None and not args.queries:
+        parser.error("at least one --query is required when --products-in is not used")
+    products, audit = collect_amazon(
+        queries=args.queries or [],
+        pages=max(args.pages, 1),
+        details=max(args.details, 0),
+        headed=args.headed,
+        save_html=args.save_html,
+        delay_ms=max(args.delay_ms, 0),
+        products=source_products,
+    )
+    out = ROOT / args.out
+    issue_path = ROOT / args.issues
+    out.parent.mkdir(parents=True, exist_ok=True)
+    issue_path.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(products, ensure_ascii=False, indent=2), encoding="utf-8")
+    issue_path.write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps({"products": len(products), "detail_attempted": audit["detail_attempted"], "detail_succeeded": audit["detail_succeeded"], "issues": audit["issue_count"], "out": str(out.resolve()), "issues_file": str(issue_path.resolve())}, ensure_ascii=False))
+    return 0 if products else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

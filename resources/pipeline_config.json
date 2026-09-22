@@ -1,0 +1,20 @@
+{
+  "inputs": {
+    "seed_listing": "initial-samples/Amazon_Listing_Copy_CN_EN.txt",
+    "asset_guide": "initial-samples/Asset_Usage_Guide.txt",
+    "image_prompt": "image_prompt_template.txt",
+    "image_prompts": {
+      "en": "image_prompt_template.txt",
+      "zh-CN": "image_prompt_template_Chinese.txt"
+    },
+    "image_modules": "image_modules.json",
+    "seed_image": "initial-samples/图片1.jpg",
+    "reference_images_dir": "initial-sample-reference-images",
+    "import_template": "批量导入模板.xlsx",
+    "import_mapping": "import_mapping.json",
+    "product_facts": "product_facts.json"
+  },
+  "amazon": {
+    "es_env": "AMAZON_ES_URL"
+  }
+}

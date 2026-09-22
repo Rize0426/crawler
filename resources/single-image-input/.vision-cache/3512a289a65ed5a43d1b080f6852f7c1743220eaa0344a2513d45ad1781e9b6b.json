@@ -1,0 +1,77 @@
+{
+  "product_title_en": "Educational Gear and Orbit Mechanism Model",
+  "search_keyword_en": "gear orbit model",
+  "product_description_en": "A tabletop mechanical model on a dark blue base, featuring interlocking orange and teal gears, cream circular tracks, a teal arm, and printed angle and distance markings. The parts appear to be rigid molded components. It is likely intended for hands-on demonstration of gear motion and orbital paths.",
+  "product_category_en": "Educational mechanical demonstration model",
+  "category_hypotheses_en": [
+    "Educational gear mechanism model",
+    "Orbital motion demonstration model",
+    "Mechanical engineering teaching aid",
+    "Tabletop kinetic model"
+  ],
+  "use_case_en": "Demonstrating mechanical motion and gear relationships.",
+  "material_or_process_en": "Rigid, plastic-like components with printed markings; exact material is not identifiable from the image.",
+  "exact_search_queries_en": [
+    "educational gear orbit model",
+    "tabletop orbital gear mechanism model",
+    "mechanical gear motion teaching model",
+    "interlocking gear demonstration model"
+  ],
+  "reference_search_queries_en": [
+    "educational gear models",
+    "orbital motion teaching aids",
+    "mechanical movement demonstration kits",
+    "kinetic gear desk models",
+    "planetary gear teaching models"
+  ],
+  "search_queries_en": [
+    "educational gear orbit model",
+    "tabletop orbital gear mechanism model",
+    "mechanical gear motion teaching model",
+    "interlocking gear demonstration model",
+    "educational gear models",
+    "orbital motion teaching aids",
+    "mechanical movement demonstration kits",
+    "kinetic gear desk models",
+    "planetary gear teaching models"
+  ],
+  "must_have_terms_en": [
+    "gear",
+    "mechanical model"
+  ],
+  "optional_terms_en": [
+    "orbit",
+    "educational",
+    "tabletop",
+    "interlocking",
+    "angle markings"
+  ],
+  "hard_exclusions_en": [
+    "clothing",
+    "food",
+    "cosmetics"
+  ],
+  "negative_keywords_en": [
+    "wall clock",
+    "gearbox replacement part",
+    "jewelry",
+    "printed poster"
+  ],
+  "visible_facts": [
+    "The object sits on a dark blue rectangular base.",
+    "An orange toothed wheel and a larger teal toothed wheel are visible.",
+    "Two cream circular components and a teal arm are visible.",
+    "The base has printed labels and angle markings."
+  ],
+  "uncertainties": [
+    "The exact material cannot be confirmed from the image.",
+    "It is unclear which components move or whether the depicted mechanism is functional.",
+    "The precise mechanical concept being demonstrated is not confirmed."
+  ],
+  "confidence": 0.74,
+  "model": "gpt-5.6-sol",
+  "channel": "primary",
+  "input_file": "D:\\cmy\\crawler\\resources\\单图生图输入\\微信图片_20260917131832_1_1.jpg",
+  "cache_hit": false,
+  "vision_schema_version": 2
+}

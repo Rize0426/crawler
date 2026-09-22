@@ -1,0 +1,200 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { ElMessage, type UploadFile } from 'element-plus'
+import { Clipboard, Download, ImagePlus, LoaderCircle, Play, RotateCcw, Square, Upload } from 'lucide-vue-next'
+import { api, type ManagedFile, type SingleImageJob } from '../api/client'
+
+const selectedFile = ref<File | null>(null)
+const localPreview = ref('')
+const imageTextLanguage = ref<'zh-CN' | 'en'>('en')
+const uploadToOss = ref(false)
+const job = ref<SingleImageJob | null>(null)
+const submitting = ref(false)
+const retryingSlot = ref('')
+let events: EventSource | null = null
+let pollTimer = 0
+
+const terminal = computed(() => ['completed', 'partial', 'failed', 'cancelled'].includes(job.value?.status ?? ''))
+const progress = computed(() => Number(job.value?.stage_snapshot.progress ?? (terminal.value ? 100 : 0)))
+const statusLabel: Record<string, string> = {
+  queued: '排队中', recognizing: '识别商品', waiting_rate_limit: '等待视觉服务', collecting: '采集参考素材',
+  selecting_references: '筛选参考图', generating: '生成图片', uploading: '上传 OSS',
+  completed: '已完成', partial: '部分完成', failed: '失败', cancelled: '已取消',
+}
+const slotLabels: Record<string, string> = {
+  '01_lifestyle_atmosphere': '生活方式', '02_detail_closeup': '细节特写',
+  '03_features_function': '卖点功能', '04_dimensions_specs': '尺寸规格',
+}
+const slots = Object.keys(slotLabels)
+const inputFile = computed(() => job.value?.files.find((item) => item.kind === 'input'))
+const referenceFiles = computed(() => job.value?.files.filter((item) => item.kind === 'reference') ?? [])
+
+function onFileChange(file: UploadFile) {
+  if (!file.raw) return
+  if (localPreview.value) URL.revokeObjectURL(localPreview.value)
+  selectedFile.value = file.raw
+  localPreview.value = URL.createObjectURL(file.raw)
+}
+
+function fileFor(slot: string): ManagedFile | undefined {
+  return job.value?.files.find((item) => item.kind === 'generated' && item.slot === slot)
+}
+
+function resultFor(slot: string) {
+  return job.value?.result.images?.find((item) => item.slot === slot)
+}
+
+function connectEvents(id: string) {
+  events?.close()
+  window.clearInterval(pollTimer)
+  events = new EventSource(`/api/v1/single-image-jobs/${id}/events`)
+  events.addEventListener('job', (event) => {
+    job.value = JSON.parse((event as MessageEvent).data) as SingleImageJob
+  })
+  events.onerror = () => {
+    events?.close()
+    pollTimer = window.setInterval(async () => {
+      try {
+        job.value = await api.getSingleImageJob(id)
+        if (terminal.value) window.clearInterval(pollTimer)
+      } catch {
+        window.clearInterval(pollTimer)
+      }
+    }, 3000)
+  }
+}
+
+async function start() {
+  if (!selectedFile.value) return
+  submitting.value = true
+  try {
+    job.value = await api.createSingleImageJob(selectedFile.value, imageTextLanguage.value, uploadToOss.value)
+    localStorage.setItem('single-image-job-id', job.value.id)
+    connectEvents(job.value.id)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '任务提交失败')
+  } finally {
+    submitting.value = false
+  }
+}
+
+async function retry(slot?: string) {
+  if (!job.value) return
+  retryingSlot.value = slot ?? '*'
+  try {
+    await api.retrySingleImageJob(job.value.id, slot)
+    job.value = await api.getSingleImageJob(job.value.id)
+    connectEvents(job.value.id)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '重试失败')
+  } finally {
+    retryingSlot.value = ''
+  }
+}
+
+async function cancel() {
+  if (!job.value) return
+  try {
+    await api.cancelSingleImageJob(job.value.id)
+    job.value = await api.getSingleImageJob(job.value.id)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '取消失败')
+  }
+}
+
+async function copyUrl(file: ManagedFile) {
+  const value = file.public_verified && file.public_url ? file.public_url : new URL(file.url, window.location.origin).href
+  try {
+    await navigator.clipboard.writeText(value)
+    ElMessage.success(file.public_verified ? '公网 URL 已复制' : '本地鉴权地址已复制')
+  } catch {
+    ElMessage.error('复制失败')
+  }
+}
+
+function reset() {
+  events?.close()
+  window.clearInterval(pollTimer)
+  job.value = null
+  selectedFile.value = null
+  if (localPreview.value) URL.revokeObjectURL(localPreview.value)
+  localPreview.value = ''
+  localStorage.removeItem('single-image-job-id')
+}
+
+onMounted(async () => {
+  const id = localStorage.getItem('single-image-job-id')
+  if (!id) return
+  try {
+    job.value = await api.getSingleImageJob(id)
+    if (!terminal.value) connectEvents(id)
+  } catch {
+    localStorage.removeItem('single-image-job-id')
+  }
+})
+
+onBeforeUnmount(() => {
+  events?.close()
+  window.clearInterval(pollTimer)
+  if (localPreview.value) URL.revokeObjectURL(localPreview.value)
+})
+</script>
+
+<template>
+  <section class="page single-image-page">
+    <header class="page-header compact">
+      <div><h1>单图生图</h1><p v-if="job">{{ statusLabel[job.status] ?? job.status }} · {{ job.image_text_language === 'zh-CN' ? '中文' : 'English' }}</p></div>
+      <el-button v-if="job && terminal" :icon="ImagePlus" @click="reset">新建任务</el-button>
+    </header>
+
+    <div v-if="!job" class="single-submit-layout">
+      <section class="upload-surface">
+        <el-upload drag :auto-upload="false" :show-file-list="false" :limit="1" accept=".jpg,.jpeg,.png,.webp" :on-change="onFileChange">
+          <img v-if="localPreview" :src="localPreview" alt="待生成商品图" />
+          <div v-else class="upload-placeholder"><Upload :size="30" /><strong>商品主图</strong><span>JPG · PNG · WebP</span></div>
+        </el-upload>
+      </section>
+      <aside class="generation-controls">
+        <div class="control-group"><label>图片文案语言</label><el-segmented v-model="imageTextLanguage" :options="[{ label: '中文', value: 'zh-CN' }, { label: 'English', value: 'en' }]" /></div>
+        <div class="control-line"><span><strong>上传 OSS</strong><small>{{ uploadToOss ? '公网 HTTPS' : '本地鉴权地址' }}</small></span><el-switch v-model="uploadToOss" /></div>
+        <el-button type="primary" size="large" :icon="Play" :disabled="!selectedFile" :loading="submitting" @click="start">开始生成</el-button>
+      </aside>
+    </div>
+
+    <template v-else>
+      <section class="job-strip">
+        <div><span>当前阶段</span><strong>{{ statusLabel[job.status] ?? job.status }}</strong></div>
+        <div><span>生成结果</span><strong>{{ job.result.images_ok ?? 0 }} / 4</strong></div>
+        <div><span>参考商品</span><strong>{{ job.stage_snapshot.top1?.title || '-' }}</strong></div>
+        <el-button v-if="!terminal" :icon="Square" type="danger" plain @click="cancel">取消</el-button>
+        <el-button v-else-if="job.status === 'failed' || job.status === 'waiting_rate_limit'" :icon="RotateCcw" :loading="retryingSlot === '*'" @click="retry()">重新入队</el-button>
+      </section>
+      <el-progress :percentage="progress" :status="job.status === 'failed' ? 'exception' : job.status === 'completed' ? 'success' : undefined" />
+      <el-alert v-if="job.status === 'waiting_rate_limit'" title="视觉服务限流，任务将自动重试" type="warning" show-icon :closable="false"><template #default>第 {{ job.retry_count }} 次等待 · {{ job.next_retry_at ? new Date(job.next_retry_at).toLocaleString() : '' }}</template></el-alert>
+      <el-alert v-else-if="job.error_message" :title="job.error_message" type="error" show-icon :closable="false" />
+
+      <section v-if="inputFile || referenceFiles.length" class="source-strip">
+        <article v-if="inputFile"><span>商品主图</span><img :src="inputFile.url" alt="商品主图" /></article>
+        <article v-for="(file, index) in referenceFiles" :key="file.id"><span>参考图 {{ index + 1 }}</span><img :src="file.url" :alt="`参考图 ${index + 1}`" /></article>
+      </section>
+
+      <section class="single-results">
+        <article v-for="slot in slots" :key="slot" class="result-item">
+          <header><strong>{{ slotLabels[slot] }}</strong><el-tag v-if="fileFor(slot)" size="small" :type="fileFor(slot)?.public_verified ? 'success' : 'info'">{{ fileFor(slot)?.public_verified ? '公网' : '本地' }}</el-tag></header>
+          <div class="result-media">
+            <img v-if="fileFor(slot)" :src="fileFor(slot)!.url" :alt="slotLabels[slot]" />
+            <div v-else-if="resultFor(slot)?.error" class="result-error"><span>{{ resultFor(slot)?.error }}</span></div>
+            <div v-else class="result-pending"><LoaderCircle :size="24" :class="{ spinning: !terminal }" /></div>
+          </div>
+          <footer>
+            <template v-if="fileFor(slot)">
+              <el-button :icon="Clipboard" circle title="复制 URL" @click="copyUrl(fileFor(slot)!)" />
+              <el-button :icon="Download" circle title="下载原图" tag="a" :href="`${fileFor(slot)!.url}?download=true`" />
+            </template>
+            <el-button v-if="terminal" :icon="RotateCcw" circle title="重试此图片" :loading="retryingSlot === slot" @click="retry(slot)" />
+          </footer>
+        </article>
+      </section>
+    </template>
+  </section>
+</template>

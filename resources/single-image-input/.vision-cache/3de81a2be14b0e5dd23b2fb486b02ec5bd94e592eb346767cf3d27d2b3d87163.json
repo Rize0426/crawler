@@ -1,0 +1,43 @@
+{
+  "product_title_en": "Multicolor Star Wand",
+  "search_keyword_en": "star-shaped wand",
+  "product_description_en": "A multicolor handheld wand with a five-pointed star head and a long ridged handle. The star face combines blue, light blue, lavender, and pale yellow areas with a central spiral, small star motifs, and decorative outlines, while the lower handle has a lavender grip section and a small light-blue end detail. The accompanying color legend indicates a four-color printed construction. It appears suitable for pretend play, costume role-play, or decorative display.",
+  "product_category_en": "Handheld star wand costume prop",
+  "use_case_en": "Pretend play, costume role-play, or decorative display",
+  "material_or_process_en": "Multicolor 3D-printed construction; the exact plastic or resin is not specified.",
+  "search_queries_en": [
+    "star wand",
+    "star wands",
+    "star-shaped wand",
+    "star shaped wand",
+    "multicolor 3D-printed star wand",
+    "star wand costume prop"
+  ],
+  "negative_keywords_en": [
+    "light-up wand",
+    "LED magic wand",
+    "bubble wand",
+    "wand pen",
+    "star-shaped hairbrush",
+    "star back scratcher"
+  ],
+  "visible_facts": [
+    "The pictured item is a handheld wand with a five-pointed star head.",
+    "A long narrow handle extends downward from the star.",
+    "Visible color areas include dark blue, lavender purple, light blue, and pale yellow.",
+    "The star face shows a central spiral, small star motifs, and outlined decorative bands.",
+    "The lower handle has a lavender grip section with several horizontal grooves and a small light-blue end detail.",
+    "The accompanying Chinese annotation describes four color zones and refers to the printed result."
+  ],
+  "uncertainties": [
+    "The exact intended classification as a toy, costume prop, or display item is not explicitly stated.",
+    "The exact plastic or resin type cannot be determined from the image.",
+    "Dimensions, weight, and package contents are not shown.",
+    "The image does not establish any light, sound, or other electronic function."
+  ],
+  "confidence": 0.96,
+  "model": "gpt-5.5",
+  "channel": "alternate_fallback",
+  "input_file": "D:\\cmy\\crawler\\resources\\单图生图输入\\图片1.jpg",
+  "cache_hit": false
+}

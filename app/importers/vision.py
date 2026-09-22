@@ -1,0 +1,711 @@
+"""商品图片分类与单图视觉描述入口。
+
+批次导入继续使用本地规则完成图片角色分类；单图生图则复用生图 API，
+按图片文案语言输出对应的检索词与商品描述字段。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from app.config import image_api_connection, load_dotenv, vision_description_models
+from app.domain.contracts import ImageTextLanguage
+from app.generation.images import data_url
+from app.http_client import HttpRequestError, http_json
+from app.product_sources.routing import ProductSourceRoute, source_route_for_language
+from app.product_utils import normalize_product
+from app.vision.contracts import VisionRateLimited
+from app.vision.local_classifier import CLASSIFIER_VERSION, classify_images, select_local_references
+from app.vision.rate_limit import vision_request_slot
+
+
+VISION_SCHEMA_VERSION = 4
+
+# 视觉解析的字段是稳定的内部契约，模型输出的中英文别名会在边界处归一化。
+_FORM_FIELD_ALIASES = {
+    "product_name": ("product_name", "productName", "商品名称", "产品名称", "商品名", "title", "标题", "name"),
+    "category": ("category", "类目", "品类", "分类", "category_name"),
+    "specifications": ("specifications", "specification", "规格", "规格参数", "参数", "尺寸", "specs", "size"),
+    "material": ("material", "材质", "材料"),
+    "selling_points": ("selling_points", "卖点描述", "卖点", "五点", "features", "bullet_points"),
+    "description": ("description", "描述", "商品描述", "product_description"),
+    "core_keyword": ("core_keyword", "核心关键词", "关键词", "search_keyword"),
+    "brand": ("brand", "brand_name", "品牌"),
+    "model": ("model", "model_number", "型号", "款号"),
+    "weight": ("weight", "重量"),
+    "package_dimensions": ("package_dimensions", "包装尺寸", "包裹尺寸"),
+    "sku": ("sku", "SKU", "货号"),
+    "price": ("price", "价格", "售价"),
+    "inventory": ("inventory", "stock", "库存"),
+}
+_ROLE_ALIASES = {
+    "main": "main",
+    "main_image": "main",
+    "white_background": "main",
+    "white_bg": "main",
+    "主图": "main",
+    "白底主图": "main",
+    "size_chart": "spec_2_image",
+    "size_chart_image": "spec_2_image",
+    "size_chart_images": "spec_2_image",
+    "spec_2_image": "spec_2_image",
+    "尺寸图": "spec_2_image",
+    "规格图": "spec_2_image",
+    "detail": "detail",
+    "detail_image": "detail",
+    "detail_images": "detail",
+    "详情图": "detail",
+    "style_reference": "style_reference",
+    "style_reference_image": "style_reference",
+    "style_reference_images": "style_reference",
+    "excluded_style_references": "style_reference",
+    "reference": "style_reference",
+    "风格参考图": "style_reference",
+    "other": "other",
+}
+
+# 文件名中明确写出的参考标记可用于 API 不可用时排除风格图。
+_STYLE_REFERENCE_MARKERS = ("style", "reference", "inspiration", "moodboard", "风格", "参考", "灵感", "竞品")
+_FRONT_VIEW_MARKERS = ("front", "main", "正面", "正视", "主图", "白底", "cutout")
+
+
+def _read_analysis_text(txt_path: Path | str | None, txt_content: str | None) -> str:
+    """读取同一商品目录的 TXT，兼容 UTF-8、UTF-8 BOM 和 GB18030。"""
+
+    if txt_content is not None:
+        return str(txt_content)
+    if txt_path is None:
+        return ""
+    txt_path = Path(txt_path)
+    raw = txt_path.read_bytes()
+    for encoding in ("utf-8-sig", "gb18030"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    raise ValueError(f"TXT_ENCODING_UNSUPPORTED: {txt_path.name}")
+
+
+def _form_data_from_text(text: str) -> dict[str, Any]:
+    """从 TXT 的显式键值行提取保守回填值，不能替代模型事实核验。"""
+
+    if not text.strip():
+        return {}
+    values: dict[str, Any] = {}
+    aliases = {alias.lower(): field for field, names in _FORM_FIELD_ALIASES.items() for alias in names}
+    bullet_values: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        # 兼容“1. ...”“Bullet 1: ...”以及中文“卖点1：...”写法。
+        bullet_match = re.match(r"^(?:(?:bullet|卖点|核心卖点)\s*)?[1-5][.、:：)]\s*(.+)$", line, re.I)
+        if bullet_match:
+            bullet_values.append(bullet_match.group(1).strip())
+            continue
+        match = re.match(r"^([^:：]{1,40})\s*[:：]\s*(.+)$", line)
+        if not match:
+            continue
+        field = aliases.get(match.group(1).strip().lower())
+        if field:
+            value = match.group(2).strip()
+            if value:
+                values[field] = value
+    if bullet_values and "selling_points" not in values:
+        values["selling_points"] = bullet_values
+    return values
+
+
+def _filename_marked_style_reference(path: Path) -> bool:
+    """判断文件名是否包含明确的风格参考标记，供本地降级分类使用。"""
+
+    tokens = re.sub(r"[\W_]+", " ", path.stem.lower(), flags=re.UNICODE)
+    return any(marker in tokens for marker in _STYLE_REFERENCE_MARKERS)
+
+
+def _filename_marked_front_view(path: Path) -> bool:
+    """判断文件名是否明确标注正视或主图，作为无白底图时的次级选择信号。"""
+
+    tokens = re.sub(r"[\W_]+", " ", path.stem.lower(), flags=re.UNICODE)
+    return any(marker in tokens for marker in _FRONT_VIEW_MARKERS)
+
+
+def _analysis_prompt(image_names: list[str], txt_text: str) -> str:
+    """生成多图分类与表单提取提示词；不修改任何生图提示词模板。"""
+
+    names = ", ".join(f"{index + 1}:{name}" for index, name in enumerate(image_names))
+    return (
+        "你是商品目录视觉解析器。请同时分析同一商品目录中的全部图片和商品 TXT 内容，"
+        "只根据图片可见内容与 TXT 明文提取，不要臆造品牌、材质、尺寸、认证、数量或不可见功能。"
+        "图片角色必须从 main_image、size_chart_images、detail_images、excluded_style_references 中选择："
+        "main_image 仅用于纯白背景且无遮挡的商品主图；size_chart_images 用于含测量标尺、尺码参数表、"
+        "cm/inch/Size 或表格的图片；detail_images 为其余商品展示/细节图；excluded_style_references 是风格参考图，"
+        "不得进入最终商品图片列表。若没有纯白主图，请将最接近正视角的图片标记为 main_image，"
+        "并设置 white_background=false、front_view=true；若仍无法判断则按输入顺序选择第一张。"
+        "保持每张输入图片的 file 字段为输入文件名或 1 开始的序号。"
+        "商品表单字段必须放在 form_data 中，键名使用 product_name、category、specifications、"
+        "material、selling_points、description、core_keyword；缺失字段返回空字符串或空数组。"
+        "只返回一个 JSON 对象，不要 Markdown 代码块，结构必须为："
+        '{"same_subject":true,"main_image":1,"size_chart_images":[2],'
+        '"detail_images":[3],"excluded_style_references":[4],'
+        '"images":[{"file":"...","role":"main_image",'
+        '"white_background":true,"front_view":true,"confidence":0.0}],'
+        '"form_data":{"product_name":"","category":"","specifications":"",'
+        '"material":"","selling_points":[],"description":"","core_keyword":""},'
+        '"warnings":[]}。\n'
+        f"输入图片（按序号）：{names}\n"
+        f"商品 TXT 内容：\n{txt_text}"
+    )
+
+
+def _image_entry_for_path(item: Any, paths: list[Path]) -> tuple[Path | None, dict[str, Any]]:
+    """把模型返回的文件名或序号安全映射回本地输入，不接受外部任意路径。"""
+
+    if not isinstance(item, dict):
+        return None, {}
+    raw_file = item.get("file", item.get("path", item.get("image")))
+    candidate: Path | None = None
+    if isinstance(raw_file, int) or (isinstance(raw_file, str) and raw_file.strip().isdigit()):
+        index = int(raw_file) - 1
+        if 0 <= index < len(paths):
+            candidate = paths[index]
+    elif isinstance(raw_file, str) and raw_file.strip():
+        token = Path(raw_file.strip()).name.lower()
+        candidate = next((path for path in paths if path.name.lower() == token), None)
+    if candidate is None and isinstance(item.get("index"), int):
+        index = int(item["index"]) - 1
+        if 0 <= index < len(paths):
+            candidate = paths[index]
+    return candidate, item
+
+
+def _normalize_form_data(value: Any, txt_text: str = "") -> dict[str, Any]:
+    """归一化模型表单字段，并保留列表型卖点的结构。"""
+
+    raw = value if isinstance(value, dict) else {}
+    normalized: dict[str, Any] = {}
+    for field, aliases in _FORM_FIELD_ALIASES.items():
+        item = next((raw.get(alias) for alias in aliases if alias in raw), None)
+        if field == "selling_points":
+            if isinstance(item, list):
+                normalized[field] = [str(entry).strip() for entry in item if str(entry).strip()]
+            elif isinstance(item, str) and item.strip():
+                normalized[field] = [line.strip() for line in re.split(r"[\n;；|]", item) if line.strip()]
+            else:
+                normalized[field] = []
+            continue
+        normalized[field] = str(item).strip() if item not in (None, "") else ""
+    fallback = _form_data_from_text(txt_text)
+    for field, item in fallback.items():
+        if normalized.get(field) in ("", []):
+            normalized[field] = item
+    return normalized
+
+
+def _local_analysis(paths: list[Path], txt_text: str, warning: str | None = None) -> dict[str, Any]:
+    """API 不可用时使用本地规则，并输出与云端相同的图片分组字段。"""
+
+    result = classify_images(paths)
+    images = list(result.get("images") or [])
+    style_indices: set[int] = set()
+    for index, path in enumerate(paths, 1):
+        if _filename_marked_style_reference(path):
+            style_indices.add(index)
+            if index <= len(images):
+                images[index - 1]["role"] = "style_reference"
+                images[index - 1]["is_style_reference"] = True
+    main_candidates = [
+        item for index, item in enumerate(images, 1)
+        if item.get("role") == "main" and index not in style_indices
+    ]
+    main = main_candidates[0] if main_candidates else None
+    if main is None:
+        # 没有白底主图时优先使用文件名明确标记的正视图，再退回第一张非风格图。
+        front_index = next(
+            (index for index, path in enumerate(paths, 1)
+             if index not in style_indices and _filename_marked_front_view(path)),
+            None,
+        )
+        fallback_index = front_index or next(
+            (
+                index for index in range(1, len(paths) + 1)
+                if index not in style_indices
+                and index <= len(images)
+                and images[index - 1].get("role") != "spec_2_image"
+            ),
+            None,
+        )
+        if fallback_index is not None and fallback_index <= len(images):
+            images[fallback_index - 1]["role"] = "main"
+            images[fallback_index - 1]["fallback_main"] = True
+            main = images[fallback_index - 1]
+            result.setdefault("warnings", []).append(
+                "未检测到白底主图，已按正视角或输入顺序兜底选择主图"
+            )
+    size_chart = [
+        item["file"] for index, item in enumerate(images, 1)
+        if item.get("role") == "spec_2_image" and index not in style_indices
+    ]
+    details = [
+        item["file"] for index, item in enumerate(images, 1)
+        if item.get("role") in {"detail", "other"} and index not in style_indices
+    ]
+    if main:
+        details = [item for item in details if item != main.get("file")]
+    excluded = [
+        item["file"] for index, item in enumerate(images, 1)
+        if index in style_indices or item.get("role") == "style_reference"
+    ]
+    warnings = list(result.get("warnings") or [])
+    if warning:
+        warnings.append(warning)
+    result.update({
+        "vision_schema_version": VISION_SCHEMA_VERSION,
+        "analyzed_count": len(paths),
+        "main_image": main.get("file") if main else None,
+        "size_chart_images": size_chart,
+        "detail_images": details,
+        "excluded_style_references": excluded,
+        "style_reference_images": excluded,
+        "form_data": _normalize_form_data({}, txt_text),
+        "warnings": list(dict.fromkeys(warnings)),
+        "requires_review": True,
+    })
+    return result
+
+
+def _normalize_analysis(value: dict[str, Any], paths: list[Path], txt_text: str, model: str, response: dict[str, Any], attempts: list[dict[str, Any]]) -> dict[str, Any]:
+    """校验并归一化视觉模型结果，确保图片路径只来自输入目录。"""
+
+    raw_images = value.get("images") if isinstance(value.get("images"), list) else []
+    # 兼容网关只返回顶层分组数组而没有 images 明细的情况；顶层字段优先级更高。
+    grouped_images: list[dict[str, Any]] = []
+    explicit_main_path: Path | None = None
+
+    def add_group(value_to_add: Any, role: str, *, single: bool = False) -> None:
+        """把序号、文件名或路径转换成统一的模型图片明细。"""
+
+        nonlocal explicit_main_path
+        values = [value_to_add] if single else (
+            value_to_add if isinstance(value_to_add, list) else ([value_to_add] if value_to_add not in (None, "") else [])
+        )
+        for raw_value in values:
+            item = {"file": raw_value, "role": role, "confidence": 0.5}
+            if role == "main":
+                item["white_background"] = True
+                item["front_view"] = True
+            candidate, _ = _image_entry_for_path(item, paths)
+            if candidate is not None:
+                if role == "main" and explicit_main_path is None:
+                    explicit_main_path = candidate
+                grouped_images.append(item)
+
+    add_group(value.get("main_image"), "main", single=True)
+    add_group(value.get("size_chart_images"), "spec_2_image")
+    add_group(value.get("detail_images"), "detail")
+    add_group(
+        value.get("excluded_style_references", value.get("style_reference_images")),
+        "style_reference",
+    )
+    raw_images = [*grouped_images, *raw_images]
+    normalized_images: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in raw_images:
+        path, item = _image_entry_for_path(raw, paths)
+        if path is None or str(path.resolve()) in seen:
+            continue
+        seen.add(str(path.resolve()))
+        raw_role = str(item.get("role") or item.get("category") or "other").strip().lower()
+        role = _ROLE_ALIASES.get(raw_role, "other")
+        confidence = item.get("confidence", 0.0)
+        try:
+            confidence = max(0.0, min(float(confidence), 1.0))
+        except (TypeError, ValueError):
+            confidence = 0.0
+        normalized_images.append({
+            "file": str(path.resolve()),
+            "width": item.get("width"),
+            "height": item.get("height"),
+            "role": role,
+            "category": {
+                "main": "main_image", "spec_2_image": "size_chart_images",
+                "detail": "detail_images", "style_reference": "excluded_style_references",
+            }.get(role, "other"),
+            "is_subject": role != "style_reference",
+            "is_dimension_image": role == "spec_2_image",
+            "is_style_reference": role == "style_reference" or bool(item.get("is_style_reference")),
+            "white_background": bool(item.get("white_background", False)),
+            "front_view": bool(item.get("front_view", False)),
+            "confidence": confidence,
+            "source": "image_api",
+            "model_role": raw_role,
+        })
+    # 模型漏掉图片时，保留输入顺序并标为待复核，避免图片静默丢失。
+    for path in paths:
+        key = str(path.resolve())
+        if key not in seen:
+            normalized_images.append({
+                "file": key, "role": "other", "is_subject": True,
+                "is_dimension_image": False, "white_background": False,
+                "front_view": False, "confidence": 0.0, "source": "image_api",
+                "category": "other", "is_style_reference": False,
+                "warning": "模型未返回该输入图片的明确角色",
+            })
+    order = {str(path.resolve()): index for index, path in enumerate(paths)}
+    normalized_images.sort(key=lambda item: order.get(str(item.get("file")), len(order)))
+    main = next(
+        (item for item in normalized_images
+         if item["role"] == "main" and (item["white_background"] or (
+             explicit_main_path is not None and item["file"] == str(explicit_main_path.resolve())
+         ))),
+        None,
+    )
+    warnings = [str(item) for item in value.get("warnings", []) if str(item).strip()] if isinstance(value.get("warnings"), list) else []
+    if main is None:
+        main = next((item for item in normalized_images if item.get("front_view") and item["role"] != "style_reference"), None)
+        if main is None and normalized_images:
+            main = next((item for item in normalized_images if item["role"] != "style_reference"), normalized_images[0])
+        if main is not None:
+            main["role"] = "main"
+            main["fallback_main"] = True
+            warnings.append("未检测到白底主图，已按正视角或输入顺序降级选择主图")
+    size_chart = [item["file"] for item in normalized_images if item["role"] == "spec_2_image"]
+    # 模型明确标记为 other 的普通展示图也属于详情图，只有风格图和尺寸图被排除。
+    details = [
+        item["file"] for item in normalized_images
+        if item["role"] in {"detail", "other"}
+    ]
+    excluded = [item["file"] for item in normalized_images if item["role"] == "style_reference"]
+    if len(size_chart) > 1:
+        warnings.append("检测到多张尺寸图，领域表单最多回填第一张，其余保留在审计结果")
+    form_data = _normalize_form_data(value.get("form_data") or value.get("product_info"), txt_text)
+    confidence_values = [float(item.get("confidence") or 0.0) for item in normalized_images]
+    if any(score < 0.6 for score in confidence_values):
+        warnings.append("存在低置信度图片分类，禁止无人工确认直接提交外部表单")
+    return {
+        "available": True,
+        "provider": "image_api",
+        "model": model,
+        "response_id": response.get("id"),
+        "vision_schema_version": VISION_SCHEMA_VERSION,
+        "analyzed_count": len(paths),
+        "same_subject": value.get("same_subject") if isinstance(value.get("same_subject"), bool) else None,
+        "confidence": min(confidence_values, default=0.0),
+        "images": normalized_images,
+        "main_image": main.get("file") if main else None,
+        "size_chart_images": size_chart,
+        "detail_images": [item for item in details if item != (main.get("file") if main else None)],
+        "excluded_style_references": excluded,
+        "style_reference_images": excluded,
+        "form_data": form_data,
+        "warnings": list(dict.fromkeys(warnings)),
+        "attempts": attempts,
+        "requires_review": bool(warnings) or any(score < 0.8 for score in confidence_values),
+    }
+
+
+def analyze_product_images(
+    paths: list[Path],
+    config: dict[str, str] | None = None,
+    *,
+    txt_path: Path | str | None = None,
+    text_path: Path | str | None = None,
+    txt_content: str | None = None,
+) -> dict[str, Any]:
+    """用生图 API 一次解析同目录图片和 TXT，失败时降级到本地规则。"""
+
+    if not paths:
+        return {
+            "available": False, "provider": "local_rules", "same_subject": None,
+            "vision_schema_version": VISION_SCHEMA_VERSION, "analyzed_count": 0,
+            "images": [], "main_image": None, "size_chart_images": [], "detail_images": [],
+            "excluded_style_references": [], "style_reference_images": [],
+            "form_data": _normalize_form_data({}, ""),
+            "warnings": ["未上传图片，无法执行视觉分类"], "requires_review": True,
+        }
+    paths = [Path(path) for path in paths]
+    try:
+        txt_text = _read_analysis_text(txt_path if txt_path is not None else text_path, txt_content)
+    except Exception as error:
+        txt_text = ""
+        txt_warning = f"TXT 读取失败，未将其发送给视觉模型：{str(error)[:200]}"
+    else:
+        txt_warning = None
+    if config is None:
+        config = load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+    base_url, api_key = image_api_connection(config)
+    if not base_url or not api_key:
+        return _local_analysis(paths, txt_text, txt_warning or "未配置生图 API 地址或密钥，已使用本地图片规则降级")
+    prompt = _analysis_prompt([path.name for path in paths], txt_text)
+    attempts: list[dict[str, Any]] = []
+    rate_limits: list[float] = []
+    models = vision_description_models(config)
+    try:
+        retry_count = min(3, max(0, int(config.get("AIHUB_VISION_RETRIES", "1"))))
+    except (TypeError, ValueError):
+        retry_count = 1
+    try:
+        # 超时允许按代理性能调大，但限制上限避免 worker 长时间占用。
+        timeout = min(900, max(30, int(config.get("AIHUB_VISION_TIMEOUT", "240"))))
+    except (TypeError, ValueError):
+        timeout = 240
+    content: list[dict[str, Any]] = [{"type": "input_text", "text": prompt}]
+    for path in paths:
+        content.append({"type": "input_image", "image_url": data_url(path), "detail": "high"})
+    for model in models:
+        for retry_index in range(retry_count + 1):
+            try:
+                with vision_request_slot("catalog-analysis"):
+                    response = http_json(
+                        f"{base_url.rstrip('/')}/responses",
+                        payload={"model": model, "input": [{"role": "user", "content": content}]},
+                        api_key=api_key, timeout=timeout, retries=0,
+                    )
+                parsed = _json_object(_response_text(response))
+                attempts.append({"model": model, "retry": retry_index, "ok": True})
+                result = _normalize_analysis(parsed, paths, txt_text, model, response, attempts)
+                if txt_warning:
+                    result["warnings"] = list(dict.fromkeys([*result["warnings"], txt_warning]))
+                    result["requires_review"] = True
+                return result
+            except HttpRequestError as error:
+                attempts.append({"model": model, "retry": retry_index, "ok": False, "error": str(error)[:500]})
+                if error.status_code == 429:
+                    rate_limits.append(error.retry_after or 30.0)
+                if retry_index < retry_count:
+                    continue
+            except VisionRateLimited:
+                raise
+            except Exception as error:
+                # 超时、连接错误和 JSON 解析错误均进入有限重试，避免脏响应直接中断导入。
+                attempts.append({"model": model, "retry": retry_index, "ok": False, "error": str(error)[:500]})
+                if retry_index < retry_count:
+                    continue
+    if rate_limits and len(rate_limits) >= len(models) * (retry_count + 1):
+        raise VisionRateLimited("商品目录视觉解析主备模型均被限流", retry_after=max(rate_limits))
+    fallback = _local_analysis(paths, txt_text, "视觉 API 主备模型均失败，已使用本地图片规则降级")
+    fallback["attempts"] = attempts
+    if txt_warning:
+        fallback["warnings"] = list(dict.fromkeys([*fallback["warnings"], txt_warning]))
+    return fallback
+
+
+def _description_prompt(route: ProductSourceRoute) -> str:
+    """按运行语言生成严格的图生文 JSON 契约，避免调用方自行转换字段。"""
+
+    fields = (
+        route.title_field,
+        route.search_keyword_field,
+        route.product_description_field,
+        route.exact_queries_field,
+        route.reference_queries_field,
+        route.must_have_terms_field,
+        route.hard_exclusions_field,
+    )
+    field_text = ", ".join(fields)
+    if route.language == ImageTextLanguage.ZH_CN:
+        return (
+            "分析这张商品图片，仅根据图片中可见且可合理确认的内容生成商品检索描述。"
+            "不要猜测品牌、材质、尺寸、认证、套装数量或不可见功能。只返回一个 JSON 对象，"
+            f"且必须只包含这些键：{field_text}。"
+            f"{route.title_field}、{route.search_keyword_field}、{route.product_description_field} 必须是简体中文字符串；"
+            f"{route.exact_queries_field}、{route.reference_queries_field}、{route.must_have_terms_field}、"
+            f"{route.hard_exclusions_field} 必须是简体中文字符串数组。"
+            "先确定图片中最主要、最具体且可验证的主体品类，再描述颜色、数量、形状和其他外观属性；"
+            "只统计图片中清楚可见的部件或结构，并区分产品结构、装饰元素与主体类别，"
+            "不要因为轮廓相似、部件数量或姿态相似就把主体擅自改判为另一种品类。"
+            "无法确认细分类别时使用不带臆测的上一级中性品类，"
+            "不要补写图片中不可见的用途、功能或组成。"
+            "精确检索词和必须词必须包含已确认的主体品类及关键可见特征，"
+            "参考检索词可适度放宽但不得改变主体品类；硬排除词只能填写与图片主体明确矛盾的品类。"
+        )
+    return (
+        "Analyze this product image and create a product-search description using only visible, "
+        "reasonably supported details. Do not guess brands, materials, dimensions, certifications, "
+        "bundle quantities, or hidden functions. Return exactly one JSON object containing only these keys: "
+        f"{field_text}. {route.title_field}, {route.search_keyword_field}, and "
+        f"{route.product_description_field} must be English strings. {route.exact_queries_field}, "
+        f"{route.reference_queries_field}, {route.must_have_terms_field}, and "
+        f"{route.hard_exclusions_field} must be arrays of English strings. Exact queries should describe "
+        "the same product category. Identify the most specific verifiable primary category before color, count, "
+        "shape, and other attributes. Count or name only parts and structures that are clearly visible, and "
+        "distinguish product structures and decorative elements from the primary product category. Do not "
+        "change the category merely because the silhouette, pose, or part count resembles another category. "
+        "When a fine-grained category is uncertain, use a neutral parent "
+        "category instead of inventing a use, function, material, or hidden component. Exact and must-have terms "
+        "must include the confirmed primary category and key visible attributes; reference queries may be broader "
+        "without changing the subject category. Hard exclusions may contain only categories clearly contradicted "
+        "by the image."
+    )
+
+
+def _response_text(response: dict[str, Any]) -> str:
+    """兼容 Responses API 常见文本布局，并拒绝静默接受空响应。"""
+
+    direct = response.get("output_text")
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    output = response.get("output")
+    if isinstance(output, list):
+        texts: list[str] = []
+        for item in output:
+            if not isinstance(item, dict):
+                continue
+            content = item.get("content")
+            if isinstance(content, list):
+                texts.extend(
+                    str(part.get("text") or "").strip()
+                    for part in content
+                    if isinstance(part, dict) and isinstance(part.get("text"), str)
+                )
+        combined = "\n".join(text for text in texts if text)
+        if combined:
+            return combined
+    choices = response.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        message = choices[0].get("message")
+        if isinstance(message, dict):
+            content = message.get("content")
+            if isinstance(content, str) and content.strip():
+                return content.strip()
+            if isinstance(content, list):
+                texts = [str(item.get("text") or "").strip() for item in content if isinstance(item, dict)]
+                combined = "\n".join(text for text in texts if text)
+                if combined:
+                    return combined
+    raise ValueError("视觉描述 API 未返回文本内容")
+
+
+def _json_object(text: str) -> dict[str, Any]:
+    """从纯 JSON 或 Markdown 代码块响应中提取唯一对象。"""
+
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip(), flags=re.I | re.S)
+    try:
+        value = json.loads(cleaned)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", cleaned, re.S)
+        if not match:
+            raise ValueError("视觉描述 API 未返回 JSON 对象") from None
+        try:
+            value = json.loads(match.group(0))
+        except json.JSONDecodeError as error:
+            raise ValueError("视觉描述 API 返回的 JSON 无法解析") from error
+    if not isinstance(value, dict):
+        raise ValueError("视觉描述 API 返回值不是 JSON 对象")
+    return value
+
+
+def _normalize_description(value: dict[str, Any], route: ProductSourceRoute) -> dict[str, Any]:
+    """验证模型结果并只保留当前语言路由允许的字段。"""
+
+    string_fields = (route.title_field, route.search_keyword_field, route.product_description_field)
+    list_fields = (
+        route.exact_queries_field,
+        route.reference_queries_field,
+        route.must_have_terms_field,
+        route.hard_exclusions_field,
+    )
+    normalized: dict[str, Any] = {}
+    for field in string_fields:
+        item = value.get(field)
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"视觉描述缺少非空字符串字段：{field}")
+        normalized[field] = item.strip()
+    for field in list_fields:
+        # 扩展检索字段允许省略，主标题、关键词和描述仍必须由模型返回。
+        item = value.get(field, [])
+        if item is None:
+            item = []
+        if not isinstance(item, list) or any(not isinstance(entry, str) for entry in item):
+            raise ValueError(f"视觉描述字段必须是字符串数组：{field}")
+        normalized[field] = list(dict.fromkeys(entry.strip() for entry in item if entry.strip()))
+    return normalized
+
+
+def describe_single_product_image(
+    path: Path,
+    config: dict[str, str] | None = None,
+    image_text_language: ImageTextLanguage | str = ImageTextLanguage.EN,
+) -> dict[str, Any]:
+    """复用生图 API 地址调用视觉描述，并按 gpt-5.6-sol、gpt-5.5 顺序回退。"""
+
+    if not path.is_file():
+        raise FileNotFoundError(f"单图视觉描述输入不存在：{path}")
+    config = config or {}
+    base_url, api_key = image_api_connection(config)
+    if not base_url or not api_key:
+        raise ValueError("单图视觉描述缺少生图 API 地址或密钥")
+    route = source_route_for_language(image_text_language)
+    prompt = _description_prompt(route)
+    models = vision_description_models(config)
+    attempts: list[dict[str, Any]] = []
+    rate_limits: list[float] = []
+    for model in models:
+        try:
+            with vision_request_slot("single-image-description"):
+                response = http_json(
+                    f"{base_url.rstrip('/')}/responses",
+                    payload={
+                        "model": model,
+                        "input": [{
+                            "role": "user",
+                            "content": [
+                                {"type": "input_text", "text": prompt},
+                                {"type": "input_image", "image_url": data_url(path), "detail": "high"},
+                            ],
+                        }],
+                    },
+                    api_key=api_key,
+                    timeout=240,
+                    retries=0,
+                )
+            description = _normalize_description(_json_object(_response_text(response)), route)
+            attempts.append({"model": model, "ok": True})
+            return {
+                "available": True,
+                "provider": "image_api",
+                "model": model,
+                "source": route.source.value,
+                "vision_schema_version": VISION_SCHEMA_VERSION,
+                "image_text_language": route.language.value,
+                "response_id": response.get("id"),
+                "requires_txt": False,
+                "warnings": ["图生文内容仅用于检索与提示词注入，未经人工确认不得视为商品事实"],
+                "attempts": attempts,
+                **description,
+            }
+        except HttpRequestError as error:
+            attempts.append({"model": model, "ok": False, "error": str(error)[:500]})
+            if error.status_code == 429:
+                rate_limits.append(error.retry_after or 30.0)
+        except VisionRateLimited:
+            raise
+        except Exception as error:
+            attempts.append({"model": model, "ok": False, "error": str(error)[:500]})
+    if len(rate_limits) == len(models):
+        raise VisionRateLimited("单图视觉描述主备模型均被限流", retry_after=max(rate_limits))
+    summary = "; ".join(f"{item['model']}: {item['error']}" for item in attempts)
+    raise RuntimeError(f"单图视觉描述主备模型均失败：{summary}")
+
+
+def review_product_candidates(candidates: list[dict[str, Any]], description: dict[str, Any], config: dict[str, str] | None = None, *, max_candidates: int = 24) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """按已有检索分数和图片数量排序，不调用模型生成候选评价。"""
+    selected = candidates[:max_candidates]
+    ranked: list[dict[str, Any]] = []
+    for candidate in selected:
+        normalized = normalize_product(candidate)
+        item = dict(candidate)
+        item["_reference_review_score"] = round(float(candidate.get("_retrieval_score") or 0) + min(len(normalized.image_urls), 6) * 0.001, 6)
+        item["_reference_review"] = {"recommendation": "retrieval_only", "reason": "图片仅作本地分类，未执行语义生成"}
+        ranked.append(item)
+    ranked.sort(key=lambda item: float(item.get("_reference_review_score") or 0), reverse=True)
+    return ranked, {"available": True, "provider": "local_rules", "model": CLASSIFIER_VERSION, "candidate_count": len(selected), "approved_count": len(ranked), "selection_mode": "retrieval_only", "requires_review": True}
+
+
+def select_generation_references(paths: list[Path], config: dict[str, str] | None = None, *, count: int = 3) -> dict[str, Any]:
+    """按本地图片角色选择互补参考图，不调用文案或云端视觉 API。"""
+    indices = select_local_references(paths, count=count)
+    return {"selected_indices": indices, "selection_mode": "local_role_classification", "provider": "local_rules", "model": CLASSIFIER_VERSION, "candidate_count": len(paths), "warnings": ["图片选择依据本地规则，复杂主体关系需要人工确认"], "requires_review": True}

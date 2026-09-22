@@ -1,0 +1,93 @@
+{
+  "product_title_en": "3D-Printed Cat Face Mechanical Slider Toy",
+  "search_keyword_en": "cat slider toy",
+  "product_description_en": "A freestanding mechanical novelty toy shaped like a cartoon cat face, with a paw-shaped horizontal slider that changes the position of the eyelids from a sleepy expression to an awake expression. The layered body, facial components, slider, and base appear to be made from 3D-printed plastic in cream, black, pink, and gray.",
+  "product_category_en": "Mechanical Fidget Slider Toy",
+  "category_hypotheses_en": [
+    "Mechanical Fidget Slider Toy",
+    "3D-Printed Desk Toy",
+    "Interactive Cat Figurine",
+    "Kinetic Novelty Toy"
+  ],
+  "use_case_en": "Desktop decoration and tactile play by sliding the paw control to change the cat's facial expression.",
+  "material_or_process_en": "Layered 3D-printed plastic construction with an integrated mechanical cam-and-slider mechanism.",
+  "exact_search_queries_en": [
+    "cat face slider fidget toy",
+    "mechanical cat expression toy",
+    "3D printed cat slider toy",
+    "cat eyelid slider desk toy",
+    "interactive cat face fidget"
+  ],
+  "reference_search_queries_en": [
+    "mechanical expression desk toy",
+    "kinetic face fidget toy",
+    "3D printed slider fidget",
+    "interactive animal desk toy",
+    "moving eyes novelty toy",
+    "cam mechanism fidget toy"
+  ],
+  "search_queries_en": [
+    "cat face slider fidget toy",
+    "mechanical cat expression toy",
+    "3D printed cat slider toy",
+    "cat eyelid slider desk toy",
+    "interactive cat face fidget",
+    "mechanical expression desk toy",
+    "kinetic face fidget toy",
+    "3D printed slider fidget",
+    "interactive animal desk toy",
+    "moving eyes novelty toy",
+    "cam mechanism fidget toy"
+  ],
+  "must_have_terms_en": [
+    "cat",
+    "slider",
+    "mechanical",
+    "toy"
+  ],
+  "optional_terms_en": [
+    "3D printed",
+    "fidget",
+    "desk toy",
+    "moving eyelids",
+    "changing expression",
+    "paw control",
+    "cam mechanism"
+  ],
+  "hard_exclusions_en": [
+    "pet toy",
+    "cat grooming tool",
+    "phone holder",
+    "camera slider",
+    "drawer slide"
+  ],
+  "negative_keywords_en": [
+    "real cat",
+    "plush",
+    "electronic",
+    "remote control",
+    "camera equipment",
+    "pet supplies"
+  ],
+  "visible_facts": [
+    "The object is shaped like a stylized cat face with pointed ears.",
+    "A paw-shaped control moves horizontally along a slot near the bottom.",
+    "The left view shows lowered eyelids and the right view shows raised eyelids.",
+    "The object stands on a flat black base.",
+    "The visible color palette includes cream, black, pink, and gray.",
+    "The image labels the mechanism as an all-printed cam slider.",
+    "The surfaces show a layered, assembled construction consistent with 3D printing."
+  ],
+  "uncertainties": [
+    "The exact plastic type cannot be determined from the image.",
+    "The internal cam geometry is not visible.",
+    "It is unclear whether the pictured item is sold as a finished toy, a model, or a printable design.",
+    "The overall dimensions cannot be determined reliably from the image."
+  ],
+  "confidence": 0.94,
+  "model": "gpt-5.5",
+  "channel": "alternate_fallback",
+  "input_file": "D:\\cmy\\crawler\\resources\\单图生图输入\\微信图片_20260917131833_2_1.jpg",
+  "cache_hit": false,
+  "vision_schema_version": 2
+}

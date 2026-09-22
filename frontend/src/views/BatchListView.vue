@@ -1,0 +1,97 @@
+<script setup lang="ts">
+import { ref } from 'vue'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query'
+import { useRouter } from 'vue-router'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { ArrowRight, Plus, RefreshCw, Trash2 } from 'lucide-vue-next'
+import { api, type BatchSummary } from '../api/client'
+
+const router = useRouter()
+const queryClient = useQueryClient()
+const dialogVisible = ref(false)
+const batchName = ref('')
+const templateKey = ref('amazon-us-v1')
+const batches = useQuery({ queryKey: ['batches'], queryFn: api.listBatches })
+const templates = useQuery({ queryKey: ['platform-templates'], queryFn: api.listPlatformTemplates })
+const createBatch = useMutation({
+  mutationFn: () => api.createBatch({
+    name: batchName.value.trim(), platform: 'amazon', marketplace: 'us',
+    language: 'en-US', template_key: templateKey.value,
+  }),
+  onSuccess: async (batch) => {
+    dialogVisible.value = false
+    batchName.value = ''
+    await queryClient.invalidateQueries({ queryKey: ['batches'] })
+    await router.push(`/batches/${batch.id}`)
+  },
+})
+
+async function removeBatch(batch: BatchSummary) {
+  await ElMessageBox.confirm(
+    `将删除批次“${batch.name}”及其导入文件、商品草稿和产物。此操作不可撤销。`,
+    '删除批次',
+    { confirmButtonText: '删除', confirmButtonClass: 'el-button--danger', type: 'warning' },
+  )
+  try {
+    await api.deleteBatch(batch.id)
+    await queryClient.invalidateQueries({ queryKey: ['batches'] })
+    ElMessage.success('批次已删除')
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '批次删除失败')
+  }
+}
+
+const statusLabel: Record<string, string> = {
+  draft: '草稿', parsing: '解析中', ready: '待执行', queued: '排队中', running: '执行中',
+  completed: '已完成', completed_with_blockers: '部分完成', failed: '失败', cancelled: '已取消',
+}
+const templateLabel: Record<string, string> = { 'amazon-us-v1': 'Amazon 美国站 · 当前模板' }
+</script>
+
+<template>
+  <section class="page">
+    <header class="page-header">
+      <div><h1>批次管理</h1><p>创建、审核并执行商品批次</p></div>
+      <div class="header-actions">
+        <el-button :icon="RefreshCw" circle title="刷新" @click="batches.refetch()" />
+        <el-button type="primary" :icon="Plus" @click="dialogVisible = true">新建批次</el-button>
+      </div>
+    </header>
+
+    <div class="metric-strip">
+      <div><span>批次数</span><strong>{{ batches.data.value?.length ?? 0 }}</strong></div>
+      <div><span>商品数</span><strong>{{ batches.data.value?.reduce((sum, item) => sum + item.product_count, 0) ?? 0 }}</strong></div>
+      <div><span>SKU 行数</span><strong>{{ batches.data.value?.reduce((sum, item) => sum + item.sku_count, 0) ?? 0 }}</strong></div>
+    </div>
+
+    <el-alert v-if="batches.isError.value" title="批次加载失败，请检查 API 服务后重试" type="error" show-icon :closable="false" />
+    <el-table v-loading="batches.isLoading.value" :data="batches.data.value ?? []" class="data-table" empty-text="尚无批次" @row-click="(row: BatchSummary) => router.push(`/batches/${row.id}`)">
+      <el-table-column prop="name" label="批次" min-width="240" />
+      <el-table-column label="状态" width="130">
+        <template #default="scope"><el-tag effect="plain">{{ statusLabel[scope.row.status] ?? scope.row.status }}</el-tag></template>
+      </el-table-column>
+      <el-table-column prop="product_count" label="商品/SPU" width="120" />
+      <el-table-column prop="sku_count" label="SKU 行" width="120" />
+      <el-table-column label="目标模板" min-width="190"><template #default="scope">{{ templateLabel[scope.row.template_key] ?? scope.row.template_key }}</template></el-table-column>
+      <el-table-column width="132" align="right">
+        <template #default="scope"><div class="table-actions"><el-button :icon="Trash2" circle title="删除批次" @click.stop="removeBatch(scope.row)" /><el-button :icon="ArrowRight" circle title="打开批次" @click.stop="router.push(`/batches/${scope.row.id}`)" /></div></template>
+      </el-table-column>
+    </el-table>
+
+    <el-dialog v-model="dialogVisible" title="新建批次" width="420px">
+      <el-form @submit.prevent="createBatch.mutate()">
+        <el-form-item label="批次名称" required><el-input v-model="batchName" autofocus maxlength="120" /></el-form-item>
+        <el-form-item label="目标平台模板" required>
+          <el-select v-model="templateKey" style="width: 100%">
+            <el-option v-for="item in templates.data.value ?? []" :key="item.key" :label="item.label" :value="item.key" />
+          </el-select>
+        </el-form-item>
+        <el-alert title="当前仅支持 Amazon 美国站模板；以后新增地区时可在这里切换。" type="info" show-icon :closable="false" />
+      </el-form>
+      <template #footer>
+        <el-button @click="dialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="createBatch.isPending.value" :disabled="!batchName.trim()" @click="createBatch.mutate()">创建</el-button>
+      </template>
+    </el-dialog>
+  </section>
+</template>
