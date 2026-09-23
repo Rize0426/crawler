@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import mimetypes
+import re
 import socket
 import shutil
 from datetime import datetime, timedelta, timezone
@@ -34,9 +35,10 @@ from app.export.batch_excel import VerifiedAssetUrls, export_batch
 from app.config import load_dotenv
 from app.importers import (
     apply_vision_form_data, complete_missing_fields, import_json, import_loose_files,
-    import_txt, import_zip, merge_txt_context,
+    import_txt, import_zip, merge_txt_context, translate_missing_listing_fields,
 )
 from app.importers.service import import_content_sha256
+from app.importers.listing import parse_listing_text
 from app.importers.vision import analyze_product_images
 from app.paths import ROOT
 from app.export.templates import get_platform_template
@@ -49,6 +51,63 @@ from app.vision.contracts import VisionRateLimited
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _contains_cjk(value: object) -> bool:
+    """判断视觉回填值是否仍为中文，避免未翻译内容进入英文 Listing 栏位。"""
+    return bool(re.search(r"[\u3400-\u9fff]", str(value or "")))
+
+
+def _filter_untranslated_vision_listing(form_data: object, draft: ProductDraft) -> dict:
+    """保留事实类视觉字段；英文栏位候选若为中文则交给翻译链路处理。"""
+
+    if not isinstance(form_data, dict):
+        return {}
+    filtered = dict(form_data)
+    has_listing_source = any(
+        draft.form_data.get(key) not in (None, "", [])
+        for key in ("title_zh", "bullets_zh", "description_zh", "search_terms_zh")
+    ) if isinstance(draft.form_data, dict) else False
+    for key in ("product_name", "title", "description", "core_keyword"):
+        if _contains_cjk(filtered.get(key)) or (has_listing_source and key in {"product_name", "title", "description"}):
+            # 保留中文源的审计副本，翻译阶段会读取这些标准化键名。
+            target_key = {
+                "product_name": "title_zh", "title": "title_zh",
+                "description": "description_zh", "core_keyword": "search_terms_zh",
+            }[key]
+            filtered.setdefault(target_key, filtered.get(key))
+            filtered.pop(key, None)
+    selling_points = filtered.get("selling_points")
+    if isinstance(selling_points, list) and (any(_contains_cjk(item) for item in selling_points) or has_listing_source):
+        filtered.setdefault("bullets_zh", selling_points)
+        filtered.pop("selling_points", None)
+    elif isinstance(selling_points, str) and (_contains_cjk(selling_points) or has_listing_source):
+        filtered.setdefault("bullets_zh", selling_points)
+        filtered.pop("selling_points", None)
+    return filtered
+
+
+def _preferred_listing_text_path(paths: list[Path]) -> Path | None:
+    """优先把明确 Listing 文案 TXT 传给视觉服务，资产说明只作为合并参考。"""
+
+    for path in paths:
+        try:
+            raw = path.read_bytes()
+            text = ""
+            for encoding in ("utf-8-sig", "gb18030"):
+                try:
+                    text = raw.decode(encoding)
+                    break
+                except UnicodeDecodeError:
+                    continue
+            if not text:
+                continue
+        except OSError:
+            continue
+        parsed = parse_listing_text(text, filename=path.name)
+        if parsed.get("is_listing") and not parsed.get("is_asset_guide"):
+            return path
+    return paths[0] if paths else None
 
 
 def _save_product(db, batch_id: UUID, draft: ProductDraft) -> ProductRecord:
@@ -107,7 +166,7 @@ def parse_import(import_id: str) -> None:
             if source.is_dir():
                 loose_files = sorted(path for path in source.iterdir() if path.is_file())
                 txt_candidates = [path for path in loose_files if path.suffix.lower() == ".txt"]
-                txt_path_for_vision = txt_candidates[0] if txt_candidates else None
+                txt_path_for_vision = _preferred_listing_text_path(txt_candidates)
                 txt_content_for_vision = merge_txt_context(txt_candidates) if txt_candidates else None
                 draft = import_loose_files(loose_files)
             elif suffix == ".zip":
@@ -116,7 +175,7 @@ def parse_import(import_id: str) -> None:
                     shutil.rmtree(extracted)
                 draft = import_zip(source, extracted)
                 txt_candidates = sorted(extracted.rglob("*.txt"))
-                txt_path_for_vision = txt_candidates[0] if txt_candidates else None
+                txt_path_for_vision = _preferred_listing_text_path(txt_candidates)
                 txt_content_for_vision = merge_txt_context(txt_candidates) if txt_candidates else None
             elif suffix == ".txt":
                 draft = import_txt(source)
@@ -134,6 +193,11 @@ def parse_import(import_id: str) -> None:
                 )
             else:
                 light_model_audit = {"called": False, "requested_fields": []}
+            # 中文 Listing 源字段先翻译，后续视觉回填不得覆盖已确认的英文文案。
+            draft, listing_translation_before_vision = translate_missing_listing_fields(
+                draft, vision_config,
+                source_file=txt_path_for_vision.name if txt_path_for_vision else "listing_translation",
+            )
             image_paths = [Path(asset.path) for asset in draft.assets]
             vision = analyze_product_images(
                 image_paths, vision_config, txt_path=txt_path_for_vision,
@@ -143,7 +207,17 @@ def parse_import(import_id: str) -> None:
                 "requires_review": True, "form_data": {}, "main_image": None,
                 "size_chart_images": [], "detail_images": [], "excluded_style_references": [],
             }
-            apply_vision_form_data(draft, vision.get("form_data"), source_file=txt_path_for_vision.name if txt_path_for_vision else "vision_api")
+            # 视觉模型可能按中文 TXT 回填中文标题/卖点；这些值不能伪装成英文栏位。
+            apply_vision_form_data(
+                draft,
+                _filter_untranslated_vision_listing(vision.get("form_data"), draft),
+                source_file=txt_path_for_vision.name if txt_path_for_vision else "vision_api",
+            )
+            # 视觉服务返回的中文字段也纳入同一翻译入口，配置缺失时保持英文栏位为空。
+            draft, listing_translation_after_vision = translate_missing_listing_fields(
+                draft, vision_config,
+                source_file=txt_path_for_vision.name if txt_path_for_vision else "listing_translation",
+            )
             # TXT 是商品事实字段唯一来源，图片分类不得覆盖标题、关键词或规格字段。
             image_results = vision.get("images") if isinstance(vision.get("images"), list) else []
             roles = [item.get("role") for item in image_results]
@@ -191,6 +265,10 @@ def parse_import(import_id: str) -> None:
                 **(record.summary or {}), "product_ids": [str(product.id)],
                 "image_count": len(draft.assets), "vision": vision,
                 "light_model": light_model_audit,
+                "listing_translation": {
+                    "before_vision": listing_translation_before_vision,
+                    "after_vision": listing_translation_after_vision,
+                },
                 "detected_fields": [name for name, value in required_fields.items() if value not in (None, "")],
                 "missing_fields": [name for name, value in required_fields.items() if value in (None, "")],
                 "requires_review": bool(vision.get("requires_review") or draft.conflicts or any(value in (None, "") for value in required_fields.values())),

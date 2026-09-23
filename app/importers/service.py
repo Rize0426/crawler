@@ -17,6 +17,12 @@ from pydantic import BaseModel, Field
 
 from app.domain.contracts import AssetRole, FieldSource, InputAsset, ProductDraft, SourceField, SkuDraft
 from app.http_client import http_json
+from app.importers.listing import (
+    extract_bullet_lines,
+    looks_like_english,
+    parse_listing_text,
+    is_asset_guide_text,
+)
 
 
 class ImportLimits(BaseModel):
@@ -60,6 +66,60 @@ _LISTING_SECTION_MARKERS = {
     "search_terms_en": ("【Search Terms | English】", "【属性建议】"),
 }
 
+# 兼容供应商常用的自然语言 Listing 标题；这些标签只用于解析商品文案，
+# 不把资产指南中的图片编号误认为五点描述。
+_LOOSE_LISTING_HEADERS = {
+    "title_en": re.compile(
+        r"^(?:english\s+title\s*(?:\(\s*suggested\s*\))?|suggested\s+title(?:\s*\|\s*english)?)\s*(?:[:：]\s*(.*))?$",
+        re.I,
+    ),
+    "title_zh": re.compile(r"^(?:中文标题(?:\s*[（(]\s*建议\s*[）)])?|建议标题)\s*(?:[:：]\s*(.*))?$", re.I),
+    "bullets": re.compile(
+        r"^(?:五点描述|五点卖点|key\s+bullets?|bullet\s+points?)(?:\s*/\s*(?:五点描述|key\s+bullets?|bullet\s+points?))?\s*(?:[:：]\s*(.*))?$",
+        re.I,
+    ),
+    "description": re.compile(
+        r"^(?:详情描述|产品描述|product\s+description)(?:\s*/\s*(?:详情描述|产品描述|product\s+description))?\s*(?:[:：]\s*(.*))?$",
+        re.I,
+    ),
+    "search_terms": re.compile(
+        r"^(?:搜索词建议|搜索词|search\s+terms?)(?:\s*/\s*(?:搜索词建议|搜索词|search\s+terms?))?\s*(?:[:：]\s*(.*))?$",
+        re.I,
+    ),
+}
+# 合规提示可能带正文，整行都应作为区块边界而不是搜索词的一部分。
+_LOOSE_LISTING_STOP = re.compile(r"^(?:合规提示|compliance(?:\s+notes?)?|属性建议|attributes?)(?:\s*[:：].*)?$", re.I)
+
+
+def _loose_listing_sections(text: str) -> dict[str, str]:
+    """兼容旧私有调用名，实际使用统一的导入层 Listing 解析器。"""
+
+    parsed = parse_listing_text(text)
+    sections: dict[str, str] = {}
+    for field in ("title", "description", "search_terms"):
+        for language in ("en", "zh"):
+            value = str(parsed.get(f"{field}_{language}") or "").strip()
+            if value:
+                sections[f"{field}_{language}"] = value
+    sections["description"] = str(parsed.get("description_en") or parsed.get("description_zh") or "").strip()
+    sections["search_terms"] = str(parsed.get("search_terms_en") or parsed.get("search_terms_zh") or "").strip()
+    # 旧调用方按“bullets”取值，再自行判断正文语言；优先保留英文区块。
+    sections["bullets"] = str(parsed.get("bullets_en") or parsed.get("bullets_zh") or "").strip()
+    if parsed.get("is_asset_guide"):
+        sections["is_asset_guide"] = "1"
+    return {key: value for key, value in sections.items() if value}
+
+
+def _numbered_bullet_values(value: str) -> list[str]:
+    """只提取带 1-5 序号的卖点行，避免把资产指南的普通说明当成 Listing。"""
+
+    result: list[str] = []
+    for line in str(value or "").splitlines():
+        match = re.match(r"^\s*(?:bullet\s*)?([1-5])[.、:：)]\s*(.+)$", line, re.I)
+        if match:
+            result.append(match.group(2).strip())
+    return result[:5]
+
 
 def _listing_section(text: str, name: str) -> str:
     """按明确区块边界提取 Listing 内容，缺少区块时返回空字符串。"""
@@ -76,8 +136,7 @@ def _listing_section(text: str, name: str) -> str:
 def _looks_like_english_text(value: Any) -> bool:
     """判断兼容旧格式的标题是否足够像英文，阻止中文值进入英文栏位。"""
 
-    text = str(value or "").strip()
-    return bool(re.search(r"[A-Za-z]", text)) and not bool(re.search(r"[\u3400-\u9fff]", text))
+    return looks_like_english(value)
 
 
 def _sku_value_from_line(label: str, value: str, field_name: str) -> Any:
@@ -374,12 +433,56 @@ def import_txt(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
             fact_values[field_name] = match.group(2).strip()
     apply_fact_fields(result, fact_values, source_file=path.name, source=FieldSource.TXT)
 
-    # 精确绑定双语区块：英文 Listing 字段只接受 English 区块，避免中文标题/描述回填。
-    title_en = _listing_section(text, "title_en")
-    title_zh = _listing_section(text, "title_zh")
-    bullets_en = _listing_section(text, "bullets_en")
+    # 精确绑定双语区块，并兼容“English title (suggested)”等无方括号写法。
+    # 英文栏位只接受英文内容；中文正文先留在 form_data，交给后续翻译链路处理。
+    loose_sections = _loose_listing_sections(text)
+    title_en = _listing_section(text, "title_en") or loose_sections.get("title_en", "")
+    title_zh = _listing_section(text, "title_zh") or loose_sections.get("title_zh", "")
+    exact_bullets_en = _listing_section(text, "bullets_en")
+    loose_bullets = loose_sections.get("bullets", "")
+    bullets_en = exact_bullets_en
+    bullets_zh = _listing_section(text, "bullets_zh")
     description_en = _listing_section(text, "description_en")
+    description_zh = _listing_section(text, "description_zh")
     search_terms_en = _listing_section(text, "search_terms_en")
+    search_terms_zh = _listing_section(text, "search_terms_zh")
+
+    # 即使供应商把标签写成 English，也要按正文校验语言，防止中文误入英文栏位。
+    if title_en and not _looks_like_english_text(title_en):
+        title_zh = title_zh or title_en
+        title_en = ""
+    if bullets_en:
+        english_bullets = extract_bullet_lines(bullets_en)
+        if english_bullets and not all(_looks_like_english_text(item) for item in english_bullets):
+            bullets_zh = bullets_zh or bullets_en
+            bullets_en = ""
+    if description_en and not _looks_like_english_text(description_en):
+        description_zh = description_zh or description_en
+        description_en = ""
+    if search_terms_en and not _looks_like_english_text(search_terms_en):
+        search_terms_zh = search_terms_zh or search_terms_en
+        search_terms_en = ""
+
+    # 无方括号区块的正文语言由内容判定；混合标题“详情描述 / Product description”
+    # 可能仍然跟随中文正文，因此不能仅凭标题中的 English 判断。
+    if loose_bullets:
+        loose_bullet_values = extract_bullet_lines(loose_bullets)
+        if loose_bullet_values and all(_looks_like_english_text(item) for item in loose_bullet_values):
+            bullets_en = "\n".join(f"{index}. {item}" for index, item in enumerate(loose_bullet_values, 1))
+        elif loose_bullet_values:
+            bullets_zh = "\n".join(f"{index}. {item}" for index, item in enumerate(loose_bullet_values, 1))
+    loose_description = loose_sections.get("description", "")
+    if loose_description:
+        if _looks_like_english_text(loose_description):
+            description_en = loose_description
+        else:
+            description_zh = loose_description
+    loose_search_terms = loose_sections.get("search_terms", "")
+    if loose_search_terms:
+        if _looks_like_english_text(loose_search_terms):
+            search_terms_en = loose_search_terms
+        else:
+            search_terms_zh = loose_search_terms
     if title_en:
         incoming = _source(title_en, path.name)
         result.listing.english_title = _merge_field(
@@ -394,9 +497,15 @@ def import_txt(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
             result.listing.english_title, incoming, "listing.english_title", result,
         )
 
-    # 中文标题只作为审计/中文模式的候选，不覆盖英文 Listing 字段。
+    # 中文字段只作为翻译链路的输入，不覆盖英文 Listing 字段。
     if title_zh:
         result.form_data.setdefault("title_zh", title_zh)
+    if bullets_zh:
+        result.form_data.setdefault("bullets_zh", extract_bullet_lines(bullets_zh) or bullets_zh)
+    if description_zh:
+        result.form_data.setdefault("description_zh", description_zh)
+    if search_terms_zh:
+        result.form_data.setdefault("search_terms_zh", search_terms_zh)
     result.listing.raw_text = text
     if title_en:
         title_line = next(
@@ -408,11 +517,8 @@ def import_txt(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
         )
         result.listing.source_lines["english_title"] = [title_line] if title_line else []
 
-    bullet_lines = [
-        re.sub(r"^\s*(?:Bullet\s*)?([1-5])[.、:：)]\s*", "", line, flags=re.I).strip()
-        for line in bullets_en.splitlines()
-        if line.strip()
-    ]
+    # 标准区块和自然语言区块都统一去掉 1-5 展示序号，避免序号进入 Excel 文案。
+    bullet_lines = extract_bullet_lines(bullets_en)
     for index, value in enumerate(bullet_lines[:5]):
         current = result.listing.bullet_points[index]
         result.listing.bullet_points[index] = _merge_field(
@@ -433,10 +539,11 @@ def import_txt(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
             "listing.search_terms", result,
         )
 
-    # 没有标准区块的旧 TXT 仍支持“标题 + 1-5 五点”简化格式。
+    # 没有标准区块的旧 TXT 仍支持“标题 + 1-5 五点”简化格式；
+    # 必须先识别到标题，防止 amazon_asset_guide.txt 的图片编号污染五点。
     if not title_en and not bullets_en:
         title_patterns = [
-            re.compile(r"^(?:Suggested Title(?:\s*\|\s*English)?|English Title|标题|英文标题)\s*[:：]\s*(.+)$", re.I),
+            re.compile(r"^(?:Suggested Title(?:\s*\|\s*English)?|English Title|English title\s*\(\s*suggested\s*\)|标题|英文标题)\s*[:：]\s*(.+)$", re.I),
             re.compile(r"^Title\s*[:：]\s*(.+)$", re.I),
         ]
         bullet_pattern = re.compile(r"^(?:Bullet\s*)?([1-5])\s*[.、:：)]\s*(.+)$", re.I)
@@ -452,7 +559,7 @@ def import_txt(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
                         legacy_title = match.group(1).strip()
                         break
             match = bullet_pattern.match(line)
-            if match:
+            if match and legacy_title:
                 legacy_bullets[int(match.group(1))] = match.group(2).strip()
         if legacy_title and _looks_like_english_text(legacy_title):
             incoming = _source(legacy_title, path.name)
@@ -460,11 +567,15 @@ def import_txt(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
             result.listing.english_title = _merge_field(
                 result.listing.english_title, incoming, "listing.english_title", result,
             )
-        for index, value in legacy_bullets.items():
-            result.listing.bullet_points[index - 1] = _merge_field(
-                result.listing.bullet_points[index - 1], _source(value, path.name),
-                f"listing.bullet_points.{index - 1}", result,
-            )
+        if legacy_title and _looks_like_english_text(legacy_title):
+            for index, value in legacy_bullets.items():
+                result.listing.bullet_points[index - 1] = _merge_field(
+                    result.listing.bullet_points[index - 1], _source(value, path.name),
+                    f"listing.bullet_points.{index - 1}", result,
+                )
+        elif legacy_bullets:
+            # 旧格式中文卖点没有英文栏位时同样保留给翻译链路。
+            result.form_data.setdefault("bullets_zh", [value for _, value in sorted(legacy_bullets.items())])
 
     # 同一 TXT 中存在多个 SKU 块时替换默认空行，驱动前端自动生成多个变体表单。
     parsed_skus = _parse_txt_skus(lines, path.name)

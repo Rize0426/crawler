@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import re
-
 from app.domain.contracts import ImageTextLanguage
+from app.importers.listing import extract_bullet_lines, parse_listing_text
 
 def extract_seed_content(
     text: str,
@@ -12,23 +11,27 @@ def extract_seed_content(
 ) -> dict[str, str]:
     """按图片文案语言提取标题、卖点、描述和检索词，并保留双语原文。"""
 
-    def section(start: str, end: str) -> str:
-        """提取两个区块标题之间的正文。"""
-
-        match = re.search(re.escape(start) + r"\s*(.*?)\s*" + re.escape(end), text, re.S)
-        return match.group(1).strip() if match else ""
-
+    # 上传层与流水线共用同一解析器，避免新旧 TXT 格式在不同阶段得到不同结果。
+    parsed = parse_listing_text(text)
     english = {
-        "title": section("【Suggested Title | English】", "【五点描述｜中文】"),
-        "bullets": section("【Bullet Points | English】", "【产品描述｜中文】"),
-        "description": section("【Product Description | English】", "【搜索词建议｜中文】"),
-        "search_terms": section("【Search Terms | English】", "【属性建议】"),
+        "title": str(parsed.get("title_en") or "").strip(),
+        "bullets": "\n".join(
+            f"{index}. {value}" for index, value in enumerate(
+                extract_bullet_lines(str(parsed.get("bullets_en") or "")), 1
+            )
+        ),
+        "description": str(parsed.get("description_en") or "").strip(),
+        "search_terms": str(parsed.get("search_terms_en") or "").strip(),
     }
     chinese = {
-        "title": section("【建议标题｜中文】", "【Suggested Title | English】"),
-        "bullets": section("【五点描述｜中文】", "【Bullet Points | English】"),
-        "description": section("【产品描述｜中文】", "【Product Description | English】"),
-        "search_terms": section("【搜索词建议｜中文】", "【Search Terms | English】"),
+        "title": str(parsed.get("title_zh") or "").strip(),
+        "bullets": "\n".join(
+            f"{index}. {value}" for index, value in enumerate(
+                extract_bullet_lines(str(parsed.get("bullets_zh") or "")), 1
+            )
+        ),
+        "description": str(parsed.get("description_zh") or "").strip(),
+        "search_terms": str(parsed.get("search_terms_zh") or "").strip(),
     }
     language = ImageTextLanguage(language)
     selected = chinese if language == ImageTextLanguage.ZH_CN else english

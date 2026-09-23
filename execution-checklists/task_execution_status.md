@@ -50,3 +50,12 @@
 - `frontend`: `npm run type-check` 通过；`npm test -- --run`：1 passed。
 - `resources/image_prompt_template.txt` SHA-256：`EAC316DA62DD60BF31EEE0D5DE3A031C49A024980D264D6CDAF1F2D0DC76B09E`。
 - `resources/image_prompt_template_Chinese.txt` SHA-256：`3F5F7A250B02C1CB248DF605ED1C84C6EAE4D479C72BE131E5A475E913AA163F`。
+
+## 本次补充：新 TXT 标签与资产说明隔离
+- [ ] 新增中英文 Listing 标签归一化解析
+- [ ] 修正资产说明 TXT 不得进入五点描述
+- [ ] 视觉文本兜底仅读取明确 Listing 五点区块
+- [ ] 中文 Listing 字段写入审计字段并按缺失项翻译
+- [ ] seed/pipeline 兼容新标签格式
+- [ ] 添加并运行新格式、资产隔离和翻译聚焦测试
+- [ ] 检查提示词模板未修改并记录最终校验

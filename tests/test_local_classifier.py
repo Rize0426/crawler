@@ -18,6 +18,20 @@ from app.importers.vision import analyze_product_images, describe_single_product
 class LocalClassifierTests(unittest.TestCase):
     """验证图片角色分类、语言路由及视觉模型回退。"""
 
+    def test_text_fallback_ignores_asset_guide_numbered_lines(self) -> None:
+        """视觉文本兜底只读取 Listing 五点，不能把资产指南图片编号当卖点。"""
+        text = """Amazon listing asset guide
+Image order suggestion:
+1. amazon_01_main_white.png - pure white background.
+2. amazon_06_features.png - feature overview.
+
+五点描述 / Key bullets:
+1. 兔耳可拆结构。
+2. 抽屉式收纳。
+"""
+        values = vision_module._form_data_from_text(text)
+        self.assertEqual(values["selling_points"], ["兔耳可拆结构。", "抽屉式收纳。"])
+
     def test_dimension_image_comes_from_local_rules(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "商品尺寸图.png"

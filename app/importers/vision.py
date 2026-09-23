@@ -97,6 +97,17 @@ def _form_data_from_text(text: str) -> dict[str, Any]:
     values: dict[str, Any] = {}
     aliases = {alias.lower(): field for field, names in _FORM_FIELD_ALIASES.items() for alias in names}
     bullet_values: list[str] = []
+    # 共享导入器的区块识别逻辑；只有商品 Listing 的五点区块允许解析裸序号。
+    # 这样资产指南中的“1. amazon_01...”不会进入 selling_points。
+    from app.importers.service import _loose_listing_sections
+    from app.importers.listing import extract_bullet_lines
+
+    loose_sections = _loose_listing_sections(text)
+    if loose_sections.get("bullets"):
+        # 统一解析器已可能去掉序号，因此这里同时支持带序号和逐行正文。
+        bullet_values.extend(extract_bullet_lines(loose_sections["bullets"]))
+    has_asset_guide = bool(re.search(r"(?:amazon\s+listing\s+asset\s+guide|image\s+order\s+suggestion)", text, re.I))
+    has_legacy_product_context = bool(re.search(r"^(?:商品名称|产品名称|商品标题|标题|product\s+name|title)\s*[:：]", text, re.I | re.M))
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
@@ -104,7 +115,12 @@ def _form_data_from_text(text: str) -> dict[str, Any]:
         # 兼容“1. ...”“Bullet 1: ...”以及中文“卖点1：...”写法。
         bullet_match = re.match(r"^(?:(?:bullet|卖点|核心卖点)\s*)?[1-5][.、:：)]\s*(.+)$", line, re.I)
         if bullet_match:
-            bullet_values.append(bullet_match.group(1).strip())
+            # 有明确 Listing 区块时只采集该区块；旧格式仅在商品标题上下文存在且
+            # 文本不是资产指南时保留裸序号兼容行为。
+            if loose_sections.get("bullets"):
+                continue
+            if line.lower().startswith(("bullet", "卖点", "核心卖点")) or (has_legacy_product_context and not has_asset_guide):
+                bullet_values.append(bullet_match.group(1).strip())
             continue
         match = re.match(r"^([^:：]{1,40})\s*[:：]\s*(.+)$", line)
         if not match:
@@ -148,6 +164,9 @@ def _analysis_prompt(image_names: list[str], txt_text: str) -> str:
         "保持每张输入图片的 file 字段为输入文件名或 1 开始的序号。"
         "商品表单字段必须放在 form_data 中，键名使用 product_name、category、specifications、"
         "material、selling_points、description、core_keyword；缺失字段返回空字符串或空数组。"
+        "如果 TXT 同时包含 Amazon listing asset guide、Image order suggestion 或交付文件说明，"
+        "这些内容只用于图片参考，绝不能作为 selling_points、description 或 product_name；"
+        "五点只能来自明确的五点描述、Key bullets 或卖点字段。"
         "只返回一个 JSON 对象，不要 Markdown 代码块，结构必须为："
         '{"same_subject":true,"main_image":1,"size_chart_images":[2],'
         '"detail_images":[3],"excluded_style_references":[4],'

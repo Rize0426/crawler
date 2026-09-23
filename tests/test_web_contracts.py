@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import zipfile
 from types import SimpleNamespace
+from unittest.mock import patch
 from uuid import uuid4
 from pathlib import Path
 
@@ -18,7 +19,10 @@ from app.api.validation import validate_product
 from app.domain.contracts import AssetRole, Batch, InputAsset, ProductDraft, ProductStatus, SkuDraft, ValidationIssue
 from app.domain.state_machine import ensure_product_transition
 from app.export.templates import get_platform_template
-from app.importers import apply_vision_form_data, import_loose_files, import_txt, import_zip, import_zips
+from app.importers import (
+    apply_vision_form_data, import_loose_files, import_txt, import_zip, import_zips,
+    translate_missing_listing_fields,
+)
 from app.importers.service import import_content_sha256
 from app.pipeline.context import PipelineContext, context_from_product
 from app.pipeline.stages import validate_input
@@ -249,6 +253,135 @@ english search terms
         self.assertEqual([item.spec_1.value for item in product.skus], ["size:small", "size:medium"])
         self.assertEqual([item.price.value for item in product.skus], [20, 20])
         self.assertEqual([item.stock.value for item in product.skus], [100, 100])
+
+    def test_loose_bilingual_listing_keeps_chinese_sources_for_translation(self) -> None:
+        """兼容自然语言标题；缺少英文时保留中文 Listing 源字段供翻译。"""
+        content = """中文标题（建议）：
+兔耳桌面收纳盒
+
+English title (suggested):
+Cute Bunny-Ear Desktop Organizer Box
+
+五点描述 / Key bullets:
+1. 兔耳可拆结构，便于装配。
+2. 抽屉式收纳，取用直观。
+
+详情描述 / Product description:
+把桌面上的小物件收进一个有表情的小盒子。
+
+搜索词建议 / Search terms:
+bunny ear organizer, cute desk storage
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "listing.txt"
+            path.write_text(content, encoding="utf-8")
+            product = import_txt(path)
+
+        self.assertEqual(product.listing.english_title.value, "Cute Bunny-Ear Desktop Organizer Box")
+        self.assertEqual([item.value for item in product.listing.bullet_points], [None] * 5)
+        self.assertEqual(product.form_data["title_zh"], "兔耳桌面收纳盒")
+        self.assertEqual(len(product.form_data["bullets_zh"]), 2)
+        self.assertEqual(product.form_data["description_zh"], "把桌面上的小物件收进一个有表情的小盒子。")
+        self.assertEqual(product.listing.search_terms.value, "bunny ear organizer, cute desk storage")
+
+    def test_asset_guide_numbered_lines_never_become_listing_bullets(self) -> None:
+        """资产指南的图片顺序编号不能被旧兼容解析器写入五点字段。"""
+        guide = """Amazon listing asset guide
+
+Image order suggestion:
+1. amazon_01_main_white.png - Amazon main image: pure white background, no text.
+2. amazon_06_features.png - feature overview.
+3. amazon_05_three_view_dimensions.png - approximate dimensions.
+4. amazon_07_ear_assembly.png - assembly explanation.
+5. amazon_02_front_view.png - clean front view.
+"""
+        listing = """中文标题（建议）：
+兔耳桌面收纳盒
+
+English title (suggested):
+Cute Bunny-Ear Desktop Organizer Box
+
+五点描述 / Key bullets:
+1. 兔耳可拆结构，便于装配。
+2. 抽屉式收纳，取用直观。
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            guide_path = root / "amazon_asset_guide.txt"
+            listing_path = root / "amazon_listing_copy_zh_en.txt"
+            guide_path.write_text(guide, encoding="utf-8")
+            listing_path.write_text(listing, encoding="utf-8")
+            product = import_loose_files([guide_path, listing_path])
+
+        self.assertEqual([item.value for item in product.listing.bullet_points], [None] * 5)
+        self.assertEqual(len(product.form_data["bullets_zh"]), 2)
+        self.assertNotIn("amazon_01_main_white.png", str(product.form_data["bullets_zh"]))
+
+    def test_chinese_listing_fields_are_translated_into_english_columns(self) -> None:
+        """上传解析只保留中文源字段，翻译服务成功后才写入英文 Listing。"""
+        content = """中文标题（建议）：
+兔耳桌面收纳盒
+
+五点描述 / Key bullets:
+1. 兔耳可拆结构。
+2. 抽屉式收纳。
+
+详情描述 / Product description:
+适合整理桌面小物。
+
+搜索词建议 / Search terms:
+桌面收纳盒，兔耳盒
+"""
+        response = {
+            "id": "translation-1",
+            "choices": [{"message": {"content": json.dumps({
+                "title": "Bunny Ear Desktop Organizer",
+                "bullet_points": ["Removable ears", "Drawer storage", "", "", ""],
+                "description": "A compact desktop organizer for small items.",
+                "search_terms": "bunny ear organizer, desk storage box",
+            })}}],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "listing.txt"
+            path.write_text(content, encoding="utf-8")
+            product = import_txt(path)
+        self.assertIsNone(product.listing.english_title.value)
+        with patch("app.importers.translation.http_json", return_value=response) as request:
+            product, audit = translate_missing_listing_fields(product, {
+                "AIHUB_BASE_URL": "https://text.example/v1",
+                "AIHUB_API_KEY": "test-key",
+                "AIHUB_TEXT_MODEL": "text-model",
+            })
+        self.assertEqual(product.title.value, "Bunny Ear Desktop Organizer")
+        self.assertEqual(product.listing.english_title.value, "Bunny Ear Desktop Organizer")
+        self.assertEqual(product.listing.bullet_points[0].value, "Removable ears")
+        self.assertEqual(product.listing.description.value, "A compact desktop organizer for small items.")
+        self.assertEqual(product.listing.search_terms.value, "bunny ear organizer, desk storage box")
+        self.assertTrue(audit["ok"])
+        self.assertEqual(request.call_args.args[0], "https://text.example/v1/chat/completions")
+
+    def test_exact_english_bullet_sections_drop_display_numbers(self) -> None:
+        """旧方括号格式的 1-5 序号只用于展示，不应写入五点正文。"""
+        content = """【Suggested Title | English】
+Travel Organizer
+【五点描述｜中文】
+【Bullet Points | English】
+1. Leak resistant
+2. Easy to carry
+【产品描述｜中文】
+【Product Description | English】
+Compact description
+【搜索词建议｜中文】
+【Search Terms | English】
+travel organizer
+【属性建议】
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "listing.txt"
+            path.write_text(content, encoding="utf-8")
+            product = import_txt(path)
+        self.assertEqual(product.listing.bullet_points[0].value, "Leak resistant")
+        self.assertEqual(product.listing.bullet_points[1].value, "Easy to carry")
 
     def test_json_dimensions_require_unit_and_normalize_to_mm(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
