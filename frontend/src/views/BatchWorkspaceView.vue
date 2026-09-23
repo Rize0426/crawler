@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage, ElMessageBox, type UploadFile } from 'element-plus'
+import { ElMessage, ElMessageBox, type UploadFile, type UploadInstance } from 'element-plus'
 import { AlertCircle, ArrowLeft, Check, Clipboard, Download, Eye, FileCheck2, LoaderCircle, Play, Plus, RotateCcw, Save, Trash2, Upload, X } from 'lucide-vue-next'
 import { api, type ArtifactPreview, type GeneratedImage, type ImportRecord, type ProductDraft } from '../api/client'
 import { useWorkspaceStore } from '../stores/workspace'
@@ -15,6 +15,7 @@ const batchId = computed(() => String(route.params.batchId ?? ''))
 const localDraft = ref<ProductDraft | null>(null)
 const uploadFiles = ref<File[]>([])
 const uploadDialog = ref(false)
+const uploadRef = ref<UploadInstance | null>(null)
 const conflictMessage = ref('')
 const retryingProductId = ref('')
 const validationIssues = ref<Array<{ message: string; field?: string | null }>>([])
@@ -88,14 +89,20 @@ const save = useMutation({
 const upload = useMutation({
   mutationFn: () => api.uploadFiles(batchId.value, uploadFiles.value),
   onSuccess: async () => {
+    clearUploadSelection()
     uploadDialog.value = false
-    uploadFiles.value = []
     ElMessage.success('文件已提交解析')
     await importJobs.refetch()
     await batch.refetch()
   },
   onError: (error: Error) => ElMessage.error(error.message || '文件提交失败'),
 })
+
+// 关闭导入弹窗时同步清除业务数组和 Element Plus 内部文件列表，避免下次导入残留上次文件。
+function clearUploadSelection() {
+  uploadFiles.value = []
+  uploadRef.value?.clearFiles()
+}
 
 function onFileChange(file: UploadFile) {
   if (file.raw && !uploadFiles.value.some((item) => item.name === file.raw!.name && item.size === file.raw!.size)) {
@@ -376,7 +383,7 @@ onBeforeUnmount(() => eventSource?.close())
             </section>
           </main>
         </div>
-        <el-empty v-else description="导入 TXT、JSON 或 ZIP，或手工添加商品"><el-button type="primary" :icon="Upload" @click="uploadDialog = true">导入文件</el-button></el-empty>
+        <el-empty v-else description="导入 TXT、JSON 或 ZIP/RAR，或手工添加商品"><el-button type="primary" :icon="Upload" @click="uploadDialog = true">导入文件</el-button></el-empty>
       </el-tab-pane>
 
       <el-tab-pane label="执行进度" name="progress">
@@ -426,11 +433,11 @@ onBeforeUnmount(() => eventSource?.close())
       </el-tab-pane>
     </el-tabs>
 
-    <el-dialog v-model="uploadDialog" title="导入商品" width="620px">
-      <el-upload drag multiple :auto-upload="false" accept=".zip,.txt,.json,.jpg,.jpeg,.png,.webp" :on-change="onFileChange" :on-remove="onFileRemove">
+    <el-dialog v-model="uploadDialog" title="导入商品" width="620px" @close="clearUploadSelection">
+      <el-upload ref="uploadRef" drag multiple :auto-upload="false" accept=".zip,.rar,.txt,.json,.jpg,.jpeg,.png,.webp" :on-change="onFileChange" :on-remove="onFileRemove">
         <el-icon class="el-icon--upload"><Upload /></el-icon>
-        <div class="el-upload__text">拖入图片、TXT、JSON、单 ZIP 或多个 ZIP</div>
-        <template #tip><div class="el-upload__tip">同次散装图片/TXT/JSON 合并为一个商品并识别主体；每个 ZIP 独立形成一个商品</div></template>
+        <div class="el-upload__text">拖入图片、TXT、JSON、单 ZIP/RAR 或多个压缩包</div>
+        <template #tip><div class="el-upload__tip">同次散装图片/TXT/JSON 合并为一个商品并识别主体；每个 ZIP/RAR 独立形成一个商品</div></template>
       </el-upload>
       <template #footer>
         <el-button @click="uploadDialog = false">取消</el-button>

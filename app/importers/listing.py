@@ -192,36 +192,42 @@ def _append_section(result: dict[str, Any], field: str, language: str, value: st
 def _parse_legacy_sections(text: str, result: dict[str, Any]) -> None:
     """兼容旧的“标题：... + 1-5.”格式，但跳过明显的资产说明文件。"""
 
-    if result.get("is_asset_guide"):
+    # 合并多个 TXT 时按文件边界分别判断，资产说明不能阻断旁边真正的旧 Listing。
+    if result.get("is_asset_guide") and not re.search(r"^=====.*=====\s*$", str(text or ""), re.M):
         return
-    lines = [line.strip() for line in str(text or "").splitlines()]
-    title: str | None = None
-    bullets: dict[int, str] = {}
-    listing_context = bool(re.search(r"listing|五点|卖点|bullet|商品标题|产品标题", text, re.I))
+    segments = re.split(r"^=====.*=====\s*$", str(text or ""), flags=re.M)
     title_patterns = (
         re.compile(r"^(?:suggested\s+title(?:\s*\|\s*english)?|english\s+title|title|标题|商品标题|产品标题)\s*[:：]\s*(.+)$", re.I),
     )
-    for line in lines:
-        if not line:
+    for segment in segments:
+        if is_asset_guide_text(segment):
             continue
-        if title is None:
-            for pattern in title_patterns:
-                match = pattern.match(line)
-                if match:
-                    title = match.group(1).strip()
-                    listing_context = True
-                    break
-        match = re.match(r"^(?:bullet\s*)?([1-5])\s*[.、:：)]\s*(.+)$", line, re.I)
-        if match:
-            bullets[int(match.group(1))] = match.group(2).strip()
-    if title:
-        language = _infer_language(title) or "en"
-        _append_section(result, "title", language, title)
-    if listing_context and bullets:
-        values = [bullets[index] for index in sorted(bullets)]
-        language = _infer_language("\n".join(values)) or "en"
-        _append_section(result, "bullets", language, "\n".join(values))
-    result["is_listing"] = bool(result.get("is_listing") or title or (listing_context and bullets))
+        lines = [line.strip() for line in segment.splitlines()]
+        title: str | None = None
+        bullets: dict[int, str] = {}
+        # 仅出现“listing”字样不足以证明裸数字是五点，必须有标题或卖点语境。
+        listing_context = bool(re.search(r"五点|卖点|bullet|商品标题|产品标题", segment, re.I))
+        for line in lines:
+            if not line:
+                continue
+            if title is None:
+                for pattern in title_patterns:
+                    match = pattern.match(line)
+                    if match:
+                        title = match.group(1).strip()
+                        listing_context = True
+                        break
+            match = re.match(r"^(?:bullet\s*)?([1-5])\s*[.、:：)]\s*(.+)$", line, re.I)
+            if match:
+                bullets[int(match.group(1))] = match.group(2).strip()
+        if title:
+            language = _infer_language(title) or "en"
+            _append_section(result, "title", language, title)
+        if listing_context and bullets:
+            values = [bullets[index] for index in sorted(bullets)]
+            language = _infer_language("\n".join(values)) or "en"
+            _append_section(result, "bullets", language, "\n".join(values))
+        result["is_listing"] = bool(result.get("is_listing") or title or (listing_context and bullets))
 
 
 def parse_listing_text(text: str, *, filename: str = "") -> dict[str, Any]:
@@ -243,6 +249,11 @@ def parse_listing_text(text: str, *, filename: str = "") -> dict[str, Any]:
             value = "\n".join(extract_bullet_lines(value))
         if value:
             language = explicit_language or _infer_language(value)
+            # 标签语言可能写错；正文校验优先，防止中文显式 English 区块污染英文栏位。
+            if explicit_language == "en" and not looks_like_english(value):
+                language = "zh"
+            elif explicit_language == "zh" and looks_like_english(value):
+                language = "en"
             if language in _LANGUAGES:
                 _append_section(result, field, language, value)
                 result["is_listing"] = True

@@ -21,7 +21,6 @@ from app.importers.listing import (
     extract_bullet_lines,
     looks_like_english,
     parse_listing_text,
-    is_asset_guide_text,
 )
 
 
@@ -91,10 +90,10 @@ _LOOSE_LISTING_HEADERS = {
 _LOOSE_LISTING_STOP = re.compile(r"^(?:合规提示|compliance(?:\s+notes?)?|属性建议|attributes?)(?:\s*[:：].*)?$", re.I)
 
 
-def _loose_listing_sections(text: str) -> dict[str, str]:
+def _loose_listing_sections(text: str, filename: str = "") -> dict[str, str]:
     """兼容旧私有调用名，实际使用统一的导入层 Listing 解析器。"""
 
-    parsed = parse_listing_text(text)
+    parsed = parse_listing_text(text, filename=filename)
     sections: dict[str, str] = {}
     for field in ("title", "description", "search_terms"):
         for language in ("en", "zh"):
@@ -435,7 +434,7 @@ def import_txt(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
 
     # 精确绑定双语区块，并兼容“English title (suggested)”等无方括号写法。
     # 英文栏位只接受英文内容；中文正文先留在 form_data，交给后续翻译链路处理。
-    loose_sections = _loose_listing_sections(text)
+    loose_sections = _loose_listing_sections(text, path.name)
     title_en = _listing_section(text, "title_en") or loose_sections.get("title_en", "")
     title_zh = _listing_section(text, "title_zh") or loose_sections.get("title_zh", "")
     exact_bullets_en = _listing_section(text, "bullets_en")
