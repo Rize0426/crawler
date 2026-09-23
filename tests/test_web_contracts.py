@@ -197,6 +197,59 @@ class ImporterTests(unittest.TestCase):
                 self.assertEqual(product.listing.english_title.value, "Travel Bottle")
                 self.assertEqual(product.listing.bullet_points[1].value, "Leak resistant")
 
+    def test_bilingual_listing_uses_english_sections_and_expands_skus(self) -> None:
+        """英文 Listing 严格取英文区块，并按 TXT 中的 SKU 块生成多个变体。"""
+        content = """【建议标题｜中文】
+中文标题不应写入英文栏位
+
+【Suggested Title | English】
+English Wand Title
+
+【五点描述｜中文】
+1. 中文卖点
+
+【Bullet Points | English】
+1. English bullet one
+2. English bullet two
+
+【产品描述｜中文】
+中文描述不应写入英文产品描述
+
+【Product Description | English】
+English product description
+
+【搜索词建议｜中文】
+中文搜索词
+
+【Search Terms | English】
+english search terms
+
+【属性建议】
+
+商品SKU编号：SKU-001-S
+规格1："size:small"
+商品SKU-001-S价格：20(RMB)
+商品SKU-001-S库存：100(个）
+
+商品SKU编号：SKU-001-M
+规格1："size:medium"
+商品SKU-001-M价格：20(RMB)
+商品SKU-001-M库存：100(个）
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "listing.txt"
+            path.write_text(content, encoding="utf-8")
+            product = import_txt(path)
+
+        self.assertEqual(product.title.value, "English Wand Title")
+        self.assertEqual(product.listing.english_title.value, "English Wand Title")
+        self.assertEqual(product.listing.description.value, "English product description")
+        self.assertEqual(product.listing.search_terms.value, "english search terms")
+        self.assertEqual([item.sku.value for item in product.skus], ["SKU-001-S", "SKU-001-M"])
+        self.assertEqual([item.spec_1.value for item in product.skus], ["size:small", "size:medium"])
+        self.assertEqual([item.price.value for item in product.skus], [20, 20])
+        self.assertEqual([item.stock.value for item in product.skus], [100, 100])
+
     def test_json_dimensions_require_unit_and_normalize_to_mm(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "facts.json"

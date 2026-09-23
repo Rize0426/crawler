@@ -347,7 +347,7 @@ onBeforeUnmount(() => eventSource?.close())
                   <el-form label-position="top" class="form-grid sku-form-grid">
                     <el-form-item label="SKU 编码" required><el-input v-model="sku.sku.value" maxlength="150" show-word-limit @update:model-value="markManual(sku.sku)" /></el-form-item>
                     <el-form-item label="规格 1" required><el-input v-model="sku.spec_1.value" placeholder="color:Black" @update:model-value="markManual(sku.spec_1)" /></el-form-item>
-                    <el-form-item label="规格 2" required><el-input v-model="sku.spec_2.value" placeholder="size:L" @update:model-value="markManual(sku.spec_2)" /></el-form-item>
+                    <el-form-item label="规格 2"><el-input v-model="sku.spec_2.value" placeholder="size:L（可选）" @update:model-value="markManual(sku.spec_2)" /></el-form-item>
                     <el-form-item label="规格 3"><el-input v-model="sku.spec_3.value" @update:model-value="markManual(sku.spec_3)" /></el-form-item>
                     <el-form-item label="售价" required><el-input-number v-model="sku.price.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(sku.price)" /></el-form-item>
                     <el-form-item label="库存" required><el-input-number v-model="sku.stock.value" :min="0" :max="99999" :precision="0" controls-position="right" @update:model-value="markManual(sku.stock)" /></el-form-item>

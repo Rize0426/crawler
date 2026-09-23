@@ -48,6 +48,95 @@ _FIELD_ALIASES = {
     "size_template_id": ("sizetemplateid", "size_template_id", "尺码模板id", "尺码表id", "尺寸模板id"),
 }
 
+# Listing 文案区块的稳定边界；英文栏位必须从英文区块读取，不能用中文区块回退。
+_LISTING_SECTION_MARKERS = {
+    "title_zh": ("【建议标题｜中文】", "【Suggested Title | English】"),
+    "title_en": ("【Suggested Title | English】", "【五点描述｜中文】"),
+    "bullets_zh": ("【五点描述｜中文】", "【Bullet Points | English】"),
+    "bullets_en": ("【Bullet Points | English】", "【产品描述｜中文】"),
+    "description_zh": ("【产品描述｜中文】", "【Product Description | English】"),
+    "description_en": ("【Product Description | English】", "【搜索词建议｜中文】"),
+    "search_terms_zh": ("【搜索词建议｜中文】", "【Search Terms | English】"),
+    "search_terms_en": ("【Search Terms | English】", "【属性建议】"),
+}
+
+
+def _listing_section(text: str, name: str) -> str:
+    """按明确区块边界提取 Listing 内容，缺少区块时返回空字符串。"""
+
+    start, end = _LISTING_SECTION_MARKERS[name]
+    match = re.search(
+        re.escape(start) + r"\s*(.*?)\s*" + re.escape(end),
+        text,
+        flags=re.S,
+    )
+    return match.group(1).strip() if match else ""
+
+
+def _sku_value_from_line(label: str, value: str, field_name: str) -> Any:
+    """从带 SKU 前缀的标签中提取规范字段值。"""
+
+    normalized = _normalize_label(label)
+    if field_name == "sku":
+        return value.strip()
+    # 价格/库存标签通常包含完整 SKU 名称，例如“商品SKU-001-S价格”。
+    if field_name == "price" and normalized.endswith("价格"):
+        return _clean_number(value, minimum=0)
+    if field_name == "stock" and (normalized.endswith("库存") or normalized.endswith("数量")):
+        return _clean_number(value, minimum=0, maximum=99999, integer=True)
+    return value.strip()
+
+
+def _parse_txt_skus(lines: list[str], source_file: str) -> list[SkuDraft]:
+    """按 SKU 编号分组解析规格、价格和库存，支持标签归一化及任意顺序。"""
+
+    records: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    # 标签归一化后匹配，兼容“商品SKU编号/商品 SKU 编号”等写法。
+    sku_header = re.compile(r"^([^:：]{1,100})\s*[:：]\s*(.+)$")
+    for raw_line in lines:
+        match = sku_header.match(raw_line.strip())
+        if not match:
+            continue
+        label, raw_value = match.group(1).strip(), match.group(2).strip()
+        normalized = _normalize_label(label)
+        value = raw_value.strip().strip('"“”')
+        if normalized in {"商品sk编号", "商品sku编号", "sk编号", "sku编号", "sku"} or (
+            normalized.startswith("商品sku") and normalized.endswith("编号")
+        ):
+            if current and current.get("sku"):
+                records.append(current)
+            current = {"sku": value}
+            continue
+        if current is None:
+            continue
+        if normalized in {"规格1", "spec1", "specification1"}:
+            current["spec_1"] = value
+        elif normalized in {"规格2", "spec2", "specification2"}:
+            current["spec_2"] = value
+        elif normalized in {"规格3", "spec3", "specification3"}:
+            current["spec_3"] = value
+        elif normalized.endswith("价格") or normalized in {"价格", "售价", "price"}:
+            current["price"] = _sku_value_from_line(label, raw_value, "price")
+        elif normalized.endswith("库存") or normalized.endswith("数量") or normalized in {"库存", "stock", "inventory"}:
+            current["stock"] = _sku_value_from_line(label, raw_value, "stock")
+    if current and current.get("sku"):
+        records.append(current)
+
+    result: list[SkuDraft] = []
+    seen: set[str] = set()
+    for record in records:
+        sku_value = str(record.get("sku") or "").strip()
+        if not sku_value or sku_value in seen:
+            continue
+        seen.add(sku_value)
+        sku = SkuDraft()
+        for field_name in ("sku", "spec_1", "spec_2", "spec_3", "price", "stock"):
+            if record.get(field_name) not in (None, ""):
+                setattr(sku, field_name, _source(record[field_name], source_file))
+        result.append(sku)
+    return result
+
 
 def _normalize_label(value: str) -> str:
     """归一化字段标签，去除空格、下划线和中英文标点后再做别名匹配。"""
@@ -262,7 +351,7 @@ def _merge_field(current: SourceField[Any], incoming: SourceField[Any], field_na
 
 
 def import_txt(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
-    """解析现有中英文区块和“标题 + 1-5 五点”简化格式。"""
+    """解析双语 Listing、基础事实和任意数量的 SKU 变体。"""
 
     result = draft or ProductDraft()
     text = _read_text(path)
@@ -277,44 +366,102 @@ def import_txt(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
         if field_name:
             fact_values[field_name] = match.group(2).strip()
     apply_fact_fields(result, fact_values, source_file=path.name, source=FieldSource.TXT)
-    title: str | None = None
-    bullets: dict[int, str] = {}
-    title_patterns = [
-        re.compile(r"^(?:Suggested Title(?:\s*\|\s*English)?|English Title|标题|英文标题)\s*[:：]\s*(.+)$", re.I),
-        re.compile(r"^Title\s*[:：]\s*(.+)$", re.I),
-    ]
-    bullet_pattern = re.compile(r"^(?:Bullet\s*)?([1-5])\s*[.、:：)]\s*(.+)$", re.I)
-    for number, line in enumerate(lines, start=1):
-        if not line:
-            continue
-        if title is None:
-            for pattern in title_patterns:
-                match = pattern.match(line)
-                if match:
-                    title = match.group(1).strip()
-                    result.listing.source_lines["english_title"] = [number]
-                    break
-        match = bullet_pattern.match(line)
-        if match:
-            bullets[int(match.group(1))] = match.group(2).strip()
-            result.listing.source_lines[f"bullet_{match.group(1)}"] = [number]
 
-    result.listing.raw_text = text
-    if title:
-        incoming = _source(title, path.name)
-        result.listing.english_title = _merge_field(result.listing.english_title, incoming, "listing.english_title", result)
-        result.title = _merge_field(result.title, incoming, "title", result)
-    for index, value in bullets.items():
-        current = result.listing.bullet_points[index - 1]
-        result.listing.bullet_points[index - 1] = _merge_field(
-            current, _source(value, path.name), f"listing.bullet_points.{index - 1}", result
+    # 精确绑定双语区块：英文 Listing 字段只接受 English 区块，避免中文标题/描述回填。
+    title_en = _listing_section(text, "title_en")
+    title_zh = _listing_section(text, "title_zh")
+    bullets_en = _listing_section(text, "bullets_en")
+    description_en = _listing_section(text, "description_en")
+    search_terms_en = _listing_section(text, "search_terms_en")
+    if title_en:
+        incoming = _source(title_en, path.name)
+        result.listing.english_title = _merge_field(
+            result.listing.english_title, incoming, "listing.english_title", result,
         )
-    # 只在基础标题字段仍为空时回填别名解析出的标题，避免覆盖人工值。
-    title_value = fact_values.get("title")
-    if title_value and result.title.value in (None, ""):
-        incoming = _source(str(title_value).strip(), path.name)
+        # 商品标题是当前模板的英文主标题字段；与 Listing 英文标题保持同一事实来源。
         result.title = _merge_field(result.title, incoming, "title", result)
-        result.listing.english_title = _merge_field(result.listing.english_title, incoming, "listing.english_title", result)
+    elif fact_values.get("title"):
+        incoming = _source(str(fact_values["title"]).strip(), path.name)
+        result.title = _merge_field(result.title, incoming, "title", result)
+        result.listing.english_title = _merge_field(
+            result.listing.english_title, incoming, "listing.english_title", result,
+        )
+
+    # 中文标题只作为审计/中文模式的候选，不覆盖英文 Listing 字段。
+    if title_zh:
+        result.form_data.setdefault("title_zh", title_zh)
+    result.listing.raw_text = text
+    if title_en:
+        title_line = next(
+            (
+                index for index, line in enumerate(lines, 1)
+                if line == title_en.splitlines()[0]
+            ),
+        )
+        result.listing.source_lines["english_title"] = [title_line]
+
+    bullet_lines = [
+        re.sub(r"^\s*(?:Bullet\s*)?([1-5])[.、:：)]\s*", "", line, flags=re.I).strip()
+        for line in bullets_en.splitlines()
+        if line.strip()
+    ]
+    for index, value in enumerate(bullet_lines[:5]):
+        current = result.listing.bullet_points[index]
+        result.listing.bullet_points[index] = _merge_field(
+            current, _source(value, path.name), f"listing.bullet_points.{index}", result,
+        )
+        result.listing.source_lines[f"bullet_{index + 1}"] = [
+            line_number for line_number, line in enumerate(lines, 1)
+            if line.strip().endswith(value)
+        ][:1]
+    if description_en:
+        result.listing.description = _merge_field(
+            result.listing.description, _source(description_en, path.name),
+            "listing.description", result,
+        )
+    if search_terms_en:
+        result.listing.search_terms = _merge_field(
+            result.listing.search_terms, _source(search_terms_en, path.name),
+            "listing.search_terms", result,
+        )
+
+    # 没有标准区块的旧 TXT 仍支持“标题 + 1-5 五点”简化格式。
+    if not title_en and not bullets_en:
+        title_patterns = [
+            re.compile(r"^(?:Suggested Title(?:\s*\|\s*English)?|English Title|标题|英文标题)\s*[:：]\s*(.+)$", re.I),
+            re.compile(r"^Title\s*[:：]\s*(.+)$", re.I),
+        ]
+        bullet_pattern = re.compile(r"^(?:Bullet\s*)?([1-5])\s*[.、:：)]\s*(.+)$", re.I)
+        legacy_title: str | None = None
+        legacy_bullets: dict[int, str] = {}
+        for line in lines:
+            if not line:
+                continue
+            if legacy_title is None:
+                for pattern in title_patterns:
+                    match = pattern.match(line)
+                    if match:
+                        legacy_title = match.group(1).strip()
+                        break
+            match = bullet_pattern.match(line)
+            if match:
+                legacy_bullets[int(match.group(1))] = match.group(2).strip()
+        if legacy_title:
+            incoming = _source(legacy_title, path.name)
+            result.title = _merge_field(result.title, incoming, "title", result)
+            result.listing.english_title = _merge_field(
+                result.listing.english_title, incoming, "listing.english_title", result,
+            )
+        for index, value in legacy_bullets.items():
+            result.listing.bullet_points[index - 1] = _merge_field(
+                result.listing.bullet_points[index - 1], _source(value, path.name),
+                f"listing.bullet_points.{index - 1}", result,
+            )
+
+    # 同一 TXT 中存在多个 SKU 块时替换默认空行，驱动前端自动生成多个变体表单。
+    parsed_skus = _parse_txt_skus(lines, path.name)
+    if parsed_skus:
+        result.skus = parsed_skus
     return result
 
 
