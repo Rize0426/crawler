@@ -73,6 +73,13 @@ def _listing_section(text: str, name: str) -> str:
     return match.group(1).strip() if match else ""
 
 
+def _looks_like_english_text(value: Any) -> bool:
+    """判断兼容旧格式的标题是否足够像英文，阻止中文值进入英文栏位。"""
+
+    text = str(value or "").strip()
+    return bool(re.search(r"[A-Za-z]", text)) and not bool(re.search(r"[\u3400-\u9fff]", text))
+
+
 def _sku_value_from_line(label: str, value: str, field_name: str) -> Any:
     """从带 SKU 前缀的标签中提取规范字段值。"""
 
@@ -380,7 +387,7 @@ def import_txt(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
         )
         # 商品标题是当前模板的英文主标题字段；与 Listing 英文标题保持同一事实来源。
         result.title = _merge_field(result.title, incoming, "title", result)
-    elif fact_values.get("title"):
+    elif fact_values.get("title") and _looks_like_english_text(fact_values["title"]):
         incoming = _source(str(fact_values["title"]).strip(), path.name)
         result.title = _merge_field(result.title, incoming, "title", result)
         result.listing.english_title = _merge_field(
@@ -397,8 +404,9 @@ def import_txt(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
                 index for index, line in enumerate(lines, 1)
                 if line == title_en.splitlines()[0]
             ),
+            0,
         )
-        result.listing.source_lines["english_title"] = [title_line]
+        result.listing.source_lines["english_title"] = [title_line] if title_line else []
 
     bullet_lines = [
         re.sub(r"^\s*(?:Bullet\s*)?([1-5])[.、:：)]\s*", "", line, flags=re.I).strip()
@@ -446,7 +454,7 @@ def import_txt(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
             match = bullet_pattern.match(line)
             if match:
                 legacy_bullets[int(match.group(1))] = match.group(2).strip()
-        if legacy_title:
+        if legacy_title and _looks_like_english_text(legacy_title):
             incoming = _source(legacy_title, path.name)
             result.title = _merge_field(result.title, incoming, "title", result)
             result.listing.english_title = _merge_field(

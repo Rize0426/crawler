@@ -57,6 +57,22 @@ class CoreOptimizationTests(unittest.TestCase):
         self.assertEqual(result["detail_images"][0], "https://cdn/main.jpg")
         self.assertEqual(len(result["detail_images"]), 3)
 
+    def test_any_white_background_product_image_can_become_first(self) -> None:
+        """白底图即使被分类为详情图，也必须排在轮播和详情列表首位。"""
+
+        result = aggregate_uploaded_images(
+            [
+                {"ok": True, "role": "main", "public_url": "https://cdn/input.jpg"},
+                {
+                    "ok": True, "role": "detail", "white_background": True,
+                    "public_url": "https://cdn/white-detail.jpg",
+                },
+            ],
+            [],
+        )
+        self.assertEqual(result["main"], "https://cdn/white-detail.jpg")
+        self.assertEqual(result["detail_images"][0], "https://cdn/white-detail.jpg")
+
 
 if __name__ == "__main__":
     unittest.main()

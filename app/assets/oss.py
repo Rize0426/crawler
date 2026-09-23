@@ -82,11 +82,14 @@ def aggregate_uploaded_images(
             continue
         seen.add(key)
         unique.append(item)
-    # 只有明确白底标签才算识别成功；否则严格回退用户上传列表第一张。
-    white_main = next(
-        (item for item in unique if item.get("role") == "main" and item.get("white_background")),
-        None,
-    )
+    # 白底标记优先于角色名：视觉分类偶尔会把白底商品图标成 detail/other，
+    # 但它仍应作为详情图和轮播图的首张主图。风格参考图不参与主图竞争。
+    white_candidates = [
+        item for item in unique
+        if item.get("white_background") and item.get("role") != "style_reference"
+    ]
+    white_main = next((item for item in white_candidates if item.get("role") == "main"), None)
+    white_main = white_main or (white_candidates[0] if white_candidates else None)
     if white_main is None:
         white_main = next((item for item in input_assets if item.get("ok") and item.get("public_url")), None)
     ordered = [item for item in unique if item is not white_main]

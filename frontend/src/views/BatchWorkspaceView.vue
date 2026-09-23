@@ -292,7 +292,6 @@ onBeforeUnmount(() => eventSource?.close())
                   <p>识别 {{ job.summary.image_count ?? 0 }} 张图片；已填入 {{ job.summary.detected_fields?.length ?? 0 }} 个字段</p>
                   <div v-if="job.summary.missing_fields?.length" class="missing-fields"><span>仍需填写</span><el-tag v-for="field in job.summary.missing_fields" :key="field" size="small" type="warning" effect="plain">{{ field }}</el-tag></div>
                   <el-alert v-if="job.summary.vision?.same_subject === false" title="图片中识别到不同商品主体，请核对图片归属" type="warning" show-icon :closable="false" />
-                  <p v-for="warning in job.summary.vision?.warnings ?? []" :key="warning" class="subtle-warning">{{ warning }}</p>
                 </template>
                 <p v-else-if="importIsStalled(job)" class="error-text">等待超过 1 分钟，后台解析服务可能未运行或队列繁忙。可删除后重试，或检查 worker 服务。</p>
                 <p v-else>文件已安全保存，后台正在提取文字、图片角色和商品主体。</p>

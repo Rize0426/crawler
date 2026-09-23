@@ -274,6 +274,15 @@ english search terms
             self.assertEqual(result.listing.english_title.value, "Manual Title")
             self.assertIn("listing.english_title", result.conflicts)
 
+    def test_chinese_generic_title_does_not_fill_english_listing_field(self) -> None:
+        """缺少 English 区块时，中文通用标题不能伪装成英文标题。"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "listing.txt"
+            path.write_text("标题：中文商品标题", encoding="utf-8")
+            product = import_txt(path)
+        self.assertIsNone(product.title.value)
+        self.assertIsNone(product.listing.english_title.value)
+
     def test_zip_path_traversal_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

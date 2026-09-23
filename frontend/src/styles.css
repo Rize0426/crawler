@@ -95,7 +95,6 @@ button, input, textarea { font: inherit; }
 .import-job p { margin: 5px 0 0; color: #66767e; font-size: 12px; overflow-wrap: anywhere; }
 .missing-fields { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
 .missing-fields > span { margin-right: 3px; color: #9a5b17; font-size: 12px; font-weight: 700; }
-.subtle-warning { color: #9a5b17 !important; }
 .spinning { animation: spin 1.2s linear infinite; }
 .validation-list { display: grid; gap: 3px; margin-top: 6px; }
 .table-actions { display: flex; justify-content: flex-end; gap: 4px; }
