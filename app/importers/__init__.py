@@ -3,6 +3,7 @@
 from app.importers.service import (
     ImportLimits,
     apply_vision_form_data,
+    import_archive,
     import_json,
     import_loose_files,
     import_txt,
@@ -16,7 +17,7 @@ from app.importers.translation import translate_missing_listing_fields
 from app.importers.listing import extract_bullet_lines, is_asset_guide_text, parse_listing_text
 
 __all__ = [
-    "ImportLimits", "apply_vision_form_data", "import_json", "import_loose_files",
+    "ImportLimits", "apply_vision_form_data", "import_archive", "import_json", "import_loose_files",
     "import_txt", "import_zip", "import_zips", "merge_txt_context",
     "complete_missing_fields", "missing_fact_fields",
     "translate_missing_listing_fields",

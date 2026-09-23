@@ -10,10 +10,11 @@ import shutil
 import stat
 import zipfile
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, BinaryIO, Protocol
 
 from PIL import Image
 from pydantic import BaseModel, Field
+import rarfile
 
 from app.domain.contracts import AssetRole, FieldSource, InputAsset, ProductDraft, SourceField, SkuDraft
 from app.http_client import http_json
@@ -100,6 +101,10 @@ def _loose_listing_sections(text: str, filename: str = "") -> dict[str, str]:
             value = str(parsed.get(f"{field}_{language}") or "").strip()
             if value:
                 sections[f"{field}_{language}"] = value
+    for language in ("en", "zh"):
+        value = str(parsed.get(f"bullets_{language}") or "").strip()
+        if value:
+            sections[f"bullets_{language}"] = value
     sections["description"] = str(parsed.get("description_en") or parsed.get("description_zh") or "").strip()
     sections["search_terms"] = str(parsed.get("search_terms_en") or parsed.get("search_terms_zh") or "").strip()
     # 旧调用方按“bullets”取值，再自行判断正文语言；优先保留英文区块。
@@ -439,8 +444,8 @@ def import_txt(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
     title_zh = _listing_section(text, "title_zh") or loose_sections.get("title_zh", "")
     exact_bullets_en = _listing_section(text, "bullets_en")
     loose_bullets = loose_sections.get("bullets", "")
-    bullets_en = exact_bullets_en
-    bullets_zh = _listing_section(text, "bullets_zh")
+    bullets_en = exact_bullets_en or loose_sections.get("bullets_en", "")
+    bullets_zh = _listing_section(text, "bullets_zh") or loose_sections.get("bullets_zh", "")
     description_en = _listing_section(text, "description_en")
     description_zh = _listing_section(text, "description_zh")
     search_terms_en = _listing_section(text, "search_terms_en")
@@ -678,21 +683,34 @@ def import_json(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
     return result
 
 
-def _safe_member(member: zipfile.ZipInfo, limits: ImportLimits) -> PurePosixPath:
+class _ArchiveMember(Protocol):
+    filename: str
+    file_size: int
+    compress_size: int
+
+    def is_dir(self) -> bool: ...
+
+    def is_symlink(self) -> bool: ...
+
+
+def _safe_member(member: _ArchiveMember, limits: ImportLimits, archive_kind: str) -> PurePosixPath:
     normalized = member.filename.replace("\\", "/")
     path = PurePosixPath(normalized)
     if path.is_absolute() or ".." in path.parts or re.match(r"^[A-Za-z]:", normalized):
-        raise ValueError(f"ZIP_PATH_TRAVERSAL: {member.filename}")
-    mode = member.external_attr >> 16
-    if stat.S_ISLNK(mode):
-        raise ValueError(f"ZIP_SYMLINK_FORBIDDEN: {member.filename}")
+        raise ValueError(f"{archive_kind}_PATH_TRAVERSAL: {member.filename}")
+    if isinstance(member, zipfile.ZipInfo):
+        is_symlink = stat.S_ISLNK(member.external_attr >> 16)
+    else:
+        is_symlink = member.is_symlink()
+    if is_symlink:
+        raise ValueError(f"{archive_kind}_SYMLINK_FORBIDDEN: {member.filename}")
     suffix = path.suffix.lower()
     if suffix in _EXECUTABLE_SUFFIXES:
-        raise ValueError(f"ZIP_EXECUTABLE_FORBIDDEN: {member.filename}")
+        raise ValueError(f"{archive_kind}_EXECUTABLE_FORBIDDEN: {member.filename}")
     if suffix in _NESTED_ARCHIVES:
-        raise ValueError(f"ZIP_NESTED_ARCHIVE_FORBIDDEN: {member.filename}")
+        raise ValueError(f"{archive_kind}_NESTED_ARCHIVE_FORBIDDEN: {member.filename}")
     if member.compress_size and member.file_size / member.compress_size > limits.max_compression_ratio:
-        raise ValueError(f"ZIP_COMPRESSION_RATIO_EXCEEDED: {member.filename}")
+        raise ValueError(f"{archive_kind}_COMPRESSION_RATIO_EXCEEDED: {member.filename}")
     return path
 
 
@@ -714,26 +732,44 @@ def _asset(path: Path, role: AssetRole, position: int = 0) -> InputAsset:
     )
 
 
-def import_zip(zip_path: Path, destination: Path, limits: ImportLimits | None = None) -> ProductDraft:
-    """将一个 ZIP 严格隔离为一个商品草稿。"""
+def _extract_archive(archive_path: Path, destination: Path, rules: ImportLimits) -> None:
+    """以同一套路径、类型和解压上限安全提取 ZIP/RAR。"""
 
-    rules = limits or ImportLimits()
-    if zip_path.stat().st_size > rules.max_zip_bytes:
-        raise ValueError("ZIP_FILE_TOO_LARGE")
+    archive_kind = archive_path.suffix.lstrip(".").upper()
+    if archive_kind not in {"ZIP", "RAR"}:
+        raise ValueError("IMPORT_TYPE_UNSUPPORTED")
+    if archive_path.stat().st_size > rules.max_zip_bytes:
+        raise ValueError(f"{archive_kind}_FILE_TOO_LARGE")
     destination.mkdir(parents=True, exist_ok=False)
-    with zipfile.ZipFile(zip_path) as archive:
+    archive_class = zipfile.ZipFile if archive_kind == "ZIP" else rarfile.RarFile
+    try:
+        archive_context = archive_class(archive_path)
+    except rarfile.Error as exc:
+        raise ValueError(f"RAR_OPEN_FAILED: {exc}") from exc
+    with archive_context as archive:
         members = [member for member in archive.infolist() if not member.is_dir()]
-        safe_members = [(_safe_member(member, rules), member) for member in members]
+        safe_members = [(_safe_member(member, rules, archive_kind), member) for member in members]
         if sum(member.file_size for _, member in safe_members) > rules.max_uncompressed_bytes:
-            raise ValueError("ZIP_UNCOMPRESSED_SIZE_EXCEEDED")
+            raise ValueError(f"{archive_kind}_UNCOMPRESSED_SIZE_EXCEEDED")
         image_count = sum(path.suffix.lower() in rules.allowed_image_suffixes for path, _ in safe_members)
         if image_count > rules.max_images:
-            raise ValueError("ZIP_IMAGE_COUNT_EXCEEDED")
+            raise ValueError(f"{archive_kind}_IMAGE_COUNT_EXCEEDED")
         for relative, member in safe_members:
             target = destination.joinpath(*relative.parts)
             target.parent.mkdir(parents=True, exist_ok=True)
-            with archive.open(member) as source, target.open("wb") as output:
-                shutil.copyfileobj(source, output)
+            try:
+                source: BinaryIO = archive.open(member)
+                with source, target.open("wb") as output:
+                    shutil.copyfileobj(source, output)
+            except rarfile.RarCannotExec as exc:
+                raise ValueError("RAR_BACKEND_UNAVAILABLE: install unrar or unrar-free") from exc
+
+
+def import_archive(archive_path: Path, destination: Path, limits: ImportLimits | None = None) -> ProductDraft:
+    """将一个 ZIP 或 RAR 严格隔离为一个商品草稿。"""
+
+    rules = limits or ImportLimits()
+    _extract_archive(archive_path, destination, rules)
 
     draft = ProductDraft()
     text_files = sorted(destination.rglob("*.txt"))
@@ -751,6 +787,12 @@ def import_zip(zip_path: Path, destination: Path, limits: ImportLimits | None = 
     for index, image_path in enumerate(image_paths):
         draft.assets.append(_asset(image_path, AssetRole.MAIN if index == 0 else AssetRole.OTHER, index))
     return draft
+
+
+def import_zip(zip_path: Path, destination: Path, limits: ImportLimits | None = None) -> ProductDraft:
+    """兼容旧调用入口；ZIP 与 RAR 统一走安全归档导入。"""
+
+    return import_archive(zip_path, destination, limits)
 
 
 def import_loose_files(paths: list[Path]) -> ProductDraft:

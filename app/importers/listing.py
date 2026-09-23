@@ -107,7 +107,20 @@ def _split_header(line: str) -> tuple[str, str] | None:
     unwrapped = stripped
     if unwrapped.startswith("[") and unwrapped.endswith("]"):
         unwrapped = unwrapped[1:-1].strip()
-    if _header_info(unwrapped):
+    # 无冒号时只接受完整且稳定的标签；不能把正文句子如
+    # “English product description”误判为新标题。
+    standalone_labels = {
+        "suggestedtitleenglish", "englishtitlesuggested", "englishtitle","English title (suggested)", "titleenglish", "英文标题",
+        "中文标题建议", "建议标题", "chinesetitle", "标题中文","中文标题（建议）",
+        "bulletpointsenglish", "keybulletsenglish", "englishbullets",
+        "englishkeybullets", "五点描述", "五点描述中文", "中文五点","五点描述 / Key bullets",
+        "keybullets", "bulletpoints", "五点卖点", "productdescriptionenglish",
+        "englishdescription", "descriptionenglish", "详情描述", "产品描述","详情描述 / Product description",
+        "产品描述中文", "详情描述中文", "productdescription", "searchtermsenglish",
+        "englishsearchterms", "searchtermsen", "搜索词", "搜索词建议",
+        "搜索词建议中文", "中文搜索词", "searchterms","搜索词建议 / Search terms",
+    }
+    if _normalize_label(unwrapped) in standalone_labels and _header_info(unwrapped):
         return unwrapped, ""
     return None
 

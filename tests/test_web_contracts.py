@@ -360,6 +360,58 @@ Cute Bunny-Ear Desktop Organizer Box
         self.assertTrue(audit["ok"])
         self.assertEqual(request.call_args.args[0], "https://text.example/v1/chat/completions")
 
+    def test_exact_chinese_bullet_section_reaches_translation_and_form_snapshot(self) -> None:
+        """精确中文五点区块必须进入翻译，并在序列化后的表单草稿中保留结果。"""
+
+        content = """【建议标题｜中文】
+便携收纳盒
+【五点描述｜中文】
+1. 可拆结构
+2. 抽屉收纳
+3. 圆角外观
+4. 模块化打印
+5. 打印提示
+【产品描述｜中文】
+适合桌面整理。
+【搜索词建议｜中文】
+桌面收纳盒
+"""
+        response = {
+            "id": "translation-exact-chinese",
+            "choices": [{"message": {"content": json.dumps({
+                "title": "Portable Desktop Organizer",
+                "bullet_points": [
+                    "Removable structure", "Drawer storage", "Rounded design",
+                    "Modular printing", "Printing guidance",
+                ],
+                "description": "Designed for desktop organization.",
+                "search_terms": "desktop organizer box",
+            })}}],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "listing.txt"
+            path.write_text(content, encoding="utf-8")
+            product = import_txt(path)
+
+        self.assertEqual(product.form_data["bullets_zh"], [
+            "可拆结构", "抽屉收纳", "圆角外观", "模块化打印", "打印提示",
+        ])
+        with patch("app.importers.translation.http_json", return_value=response) as request:
+            product, audit = translate_missing_listing_fields(product, {
+                "AIHUB_BASE_URL": "https://text.example/v1",
+                "AIHUB_API_KEY": "test-key",
+                "AIHUB_TEXT_MODEL": "text-model",
+            })
+
+        snapshot = ProductDraft.model_validate(product.model_dump(mode="json"))
+        self.assertEqual(
+            [item.value for item in snapshot.listing.bullet_points],
+            ["Removable structure", "Drawer storage", "Rounded design", "Modular printing", "Printing guidance"],
+        )
+        self.assertEqual(audit["translated_fields"], ["title", "bullet_points", "description", "search_terms"])
+        self.assertEqual(audit["remaining_fields"], [])
+        request.assert_called_once()
+
     def test_exact_english_bullet_sections_drop_display_numbers(self) -> None:
         """旧方括号格式的 1-5 序号只用于展示，不应写入五点正文。"""
         content = """【Suggested Title | English】
@@ -382,6 +434,106 @@ travel organizer
             product = import_txt(path)
         self.assertEqual(product.listing.bullet_points[0].value, "Leak resistant")
         self.assertEqual(product.listing.bullet_points[1].value, "Easy to carry")
+
+    def test_english_listing_values_take_priority_over_chinese_sources(self) -> None:
+        """同一 TXT 同时提供中英文时，英文值直接进入表单且不触发翻译。"""
+        content = """中文标题（建议）：
+中文标题不应覆盖英文
+
+English title (suggested):
+English Organizer Title
+
+五点描述 / Key bullets:
+1. 中文卖点
+2. 第二个中文卖点
+
+English key bullets:
+1. English bullet one
+2. English bullet two
+
+详情描述 / Product description:
+中文详情
+
+English description:
+English product description
+
+搜索词建议 / Search terms:
+中文搜索词
+
+English search terms:
+english organizer search
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "listing.txt"
+            path.write_text(content, encoding="utf-8")
+            product = import_txt(path)
+
+        # 自然语言标签的 English key bullets/description/search terms 也应被识别。
+        self.assertEqual(product.listing.english_title.value, "English Organizer Title")
+        self.assertEqual(product.listing.bullet_points[0].value, "English bullet one")
+        self.assertEqual(product.listing.bullet_points[1].value, "English bullet two")
+        self.assertEqual(product.listing.description.value, "English product description")
+        self.assertEqual(product.listing.search_terms.value, "english organizer search")
+        self.assertEqual(product.form_data["title_zh"], "中文标题不应覆盖英文")
+        self.assertEqual(product.form_data["bullets_zh"], ["中文卖点", "第二个中文卖点"])
+
+        with patch("app.importers.translation.http_json") as request:
+            product, audit = translate_missing_listing_fields(product, {
+                "AIHUB_BASE_URL": "https://text.example/v1",
+                "AIHUB_API_KEY": "test-key",
+                "AIHUB_TEXT_MODEL": "text-model",
+            })
+        request.assert_not_called()
+        self.assertFalse(audit["called"])
+        self.assertEqual(product.listing.description.value, "English product description")
+
+    def test_translated_listing_survives_form_snapshot_round_trip(self) -> None:
+        """翻译结果序列化后仍是前端 ProductDraft 表单使用的英文值。"""
+        content = """中文标题（建议）：
+便携收纳盒
+五点描述 / Key bullets:
+1. 可拆结构
+2. 抽屉收纳
+3. 圆角外观
+4. 模块化打印
+5. 打印提示
+详情描述 / Product description:
+适合桌面整理。
+搜索词建议 / Search terms:
+桌面收纳盒
+"""
+        response = {
+            "id": "translation-round-trip",
+            "choices": [{"message": {"content": json.dumps({
+                "title": "Portable Desktop Organizer",
+                "bullet_points": [
+                    "Removable structure", "Drawer storage", "Rounded design",
+                    "Modular printing", "Printing guidance",
+                ],
+                "description": "Designed for desktop organization.",
+                "search_terms": "desktop organizer box",
+            })}}],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "listing.txt"
+            path.write_text(content, encoding="utf-8")
+            product = import_txt(path)
+        with patch("app.importers.translation.http_json", return_value=response):
+            product, audit = translate_missing_listing_fields(product, {
+                "AIHUB_BASE_URL": "https://text.example/v1",
+                "AIHUB_API_KEY": "test-key",
+                "AIHUB_TEXT_MODEL": "text-model",
+            })
+        self.assertTrue(audit["ok"])
+        snapshot = ProductDraft.model_validate(product.model_dump(mode="json"))
+        self.assertEqual(snapshot.title.value, "Portable Desktop Organizer")
+        self.assertEqual(snapshot.listing.english_title.value, "Portable Desktop Organizer")
+        self.assertEqual(
+            [item.value for item in snapshot.listing.bullet_points],
+            ["Removable structure", "Drawer storage", "Rounded design", "Modular printing", "Printing guidance"],
+        )
+        self.assertEqual(snapshot.listing.description.value, "Designed for desktop organization.")
+        self.assertEqual(snapshot.listing.search_terms.value, "desktop organizer box")
 
     def test_json_dimensions_require_unit_and_normalize_to_mm(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -285,6 +285,8 @@ docker compose stop postgres redis
 
 网页工作台本地联调（需先启动 PostgreSQL、Redis、API 和 Dramatiq worker；缺少 worker 时导入会停在“等待解析”）：
 
+RAR 导入除 Python 依赖 `rarfile` 外还需要系统解包后端；Docker 镜像已安装 `unar`，非 Docker 环境需确保 `unar`、`unrar` 或 `7z` 可从 `PATH` 调用。
+
 ```powershell
 .\.venv\Scripts\uvicorn.exe app.api.main:app --host 127.0.0.1 --port 8000
 .\.venv\Scripts\dramatiq.exe app.worker.actors --processes 1 --threads 2

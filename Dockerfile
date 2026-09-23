@@ -5,6 +5,10 @@ WORKDIR /app
 
 COPY requirements.txt .
 RUN pip install -i https://pypi.tuna.tsinghua.edu.cn/simple --default-timeout=1000 --no-cache-dir -r requirements.txt
+# rarfile 负责格式校验与安全枚举，unar 提供 RAR4/RAR5 的实际解压后端。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends unar \
+    && rm -rf /var/lib/apt/lists/*
 # Playwright 只安装 Python 包不会携带 Chromium；淘宝与 Amazon 采集需要镜像内的无头浏览器。
 RUN python -m playwright install --with-deps chromium
 RUN mkdir -p /data/storage

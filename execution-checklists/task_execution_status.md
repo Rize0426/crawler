@@ -58,4 +58,12 @@
 - [x] 中文 Listing 字段写入审计字段并按缺失项翻译
 - [x] seed/pipeline 兼容新标签格式
 - [x] 添加并运行新格式、资产隔离和翻译聚焦测试
-- [ ] 检查提示词模板未修改并记录最终校验
+- [x] 检查提示词模板未修改并记录最终校验
+
+## 本次补充校验记录
+- [x] 精确 `【五点描述｜中文】` 的五条源文进入 `bullets_zh`，翻译后写入五个 `listing.bullet_points`。
+- [x] 翻译后的 `ProductDraft` 完成 JSON 序列化往返，前端表单字段仍保留五条英文值。
+- [x] 中文 Listing/翻译聚焦测试：`7 passed`。
+- [x] `tests/test_web_contracts.py`：`29 passed`，另有 2 个既有 FastAPI 弃用警告。
+- [x] `resources/image_prompt_template.txt` SHA-256 保持 `EAC316DA62DD60BF31EEE0D5DE3A031C49A024980D264D6CDAF1F2D0DC76B09E`。
+- [x] `resources/image_prompt_template_Chinese.txt` SHA-256 保持 `3F5F7A250B02C1CB248DF605ED1C84C6EAE4D479C72BE131E5A475E913AA163F`。

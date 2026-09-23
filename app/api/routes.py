@@ -271,22 +271,25 @@ def upload_import(
     settings = get_settings()
     if len(files) > settings.max_batch_products:
         raise HTTPException(status_code=422, detail="一次最多上传 20 个文件")
-    allowed = {".zip", ".txt", ".json", ".jpg", ".jpeg", ".png", ".webp"}
+    archive_suffixes = {".zip", ".rar"}
+    allowed = archive_suffixes | {".txt", ".json", ".jpg", ".jpeg", ".png", ".webp"}
     suffixes = [Path(upload.filename or "upload").suffix.lower() for upload in files]
     unsupported = [upload.filename for upload, suffix in zip(files, suffixes) if suffix not in allowed]
     if unsupported:
         raise HTTPException(status_code=422, detail=f"不支持的文件类型: {', '.join(str(item) for item in unsupported)}")
-    zip_count = sum(suffix == ".zip" for suffix in suffixes)
-    loose_count = int(any(suffix != ".zip" for suffix in suffixes))
+    archive_count = sum(suffix in archive_suffixes for suffix in suffixes)
+    loose_count = int(any(suffix not in archive_suffixes for suffix in suffixes))
     existing_count = len(_owned_batch(db, batch_id, user_id).products)
-    if existing_count + zip_count + loose_count > settings.max_batch_products:
+    if existing_count + archive_count + loose_count > settings.max_batch_products:
         raise HTTPException(status_code=422, detail="导入后将超过单批 20 个商品的限制")
 
     created: list[str] = []
     created_folders: list[Path] = []
-    loose_uploads = [(upload, suffix) for upload, suffix in zip(files, suffixes) if suffix != ".zip"]
+    loose_uploads = [(upload, suffix) for upload, suffix in zip(files, suffixes) if suffix not in archive_suffixes]
     grouped_uploads: list[tuple[list[tuple[UploadFile, str]], str]] = [
-        ([(upload, suffix)], "zip") for upload, suffix in zip(files, suffixes) if suffix == ".zip"
+        ([(upload, suffix)], suffix.lstrip("."))
+        for upload, suffix in zip(files, suffixes)
+        if suffix in archive_suffixes
     ]
     if loose_uploads:
         grouped_uploads.append((loose_uploads, "loose_group"))
@@ -311,7 +314,7 @@ def upload_import(
                         raise HTTPException(status_code=413, detail="同一商品组文件合计超过 100 MB 限制")
                     output.write(chunk)
             stored.append(target)
-        record_path = stored[0] if group_kind == "zip" else folder
+        record_path = stored[0] if group_kind in {"zip", "rar"} else folder
         content_sha256 = import_content_sha256(record_path)
         existing_records = db.scalars(select(ImportRecord).where(
             ImportRecord.batch_id == batch_id,

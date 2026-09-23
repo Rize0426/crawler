@@ -34,8 +34,8 @@ from app.domain.state_machine import aggregate_batch_status
 from app.export.batch_excel import VerifiedAssetUrls, export_batch
 from app.config import load_dotenv
 from app.importers import (
-    apply_vision_form_data, complete_missing_fields, import_json, import_loose_files,
-    import_txt, import_zip, merge_txt_context, translate_missing_listing_fields,
+    apply_vision_form_data, complete_missing_fields, import_archive, import_json, import_loose_files,
+    import_txt, merge_txt_context, translate_missing_listing_fields,
 )
 from app.importers.service import import_content_sha256
 from app.importers.listing import parse_listing_text
@@ -169,11 +169,11 @@ def parse_import(import_id: str) -> None:
                 txt_path_for_vision = _preferred_listing_text_path(txt_candidates)
                 txt_content_for_vision = merge_txt_context(txt_candidates) if txt_candidates else None
                 draft = import_loose_files(loose_files)
-            elif suffix == ".zip":
+            elif suffix in {".zip", ".rar"}:
                 extracted = source.parent / "extracted"
                 if extracted.exists():
                     shutil.rmtree(extracted)
-                draft = import_zip(source, extracted)
+                draft = import_archive(source, extracted)
                 txt_candidates = sorted(extracted.rglob("*.txt"))
                 txt_path_for_vision = _preferred_listing_text_path(txt_candidates)
                 txt_content_for_vision = merge_txt_context(txt_candidates) if txt_candidates else None

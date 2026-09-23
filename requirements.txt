@@ -11,4 +11,5 @@ psycopg[binary]==3.2.9
 alembic==1.16.5
 dramatiq[redis]==1.18.0
 python-multipart==0.0.20
+rarfile==4.2
 httpx==0.28.1
