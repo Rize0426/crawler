@@ -1,0 +1,42 @@
+services:
+  worker:
+    build:
+      context: .
+      target: taobao_runtime
+    environment:
+      # 仅淘宝适配器读取这些配置，Amazon 仍走原有采集器。
+      TAOBAO_PROFILE_DIR: /data/taobao-profile
+      TAOBAO_PROFILE_LOCK_TIMEOUT_SECONDS: ${TAOBAO_PROFILE_LOCK_TIMEOUT_SECONDS:-120}
+      TAOBAO_REQUEST_DELAY_MIN_MS: ${TAOBAO_REQUEST_DELAY_MIN_MS:-800}
+      TAOBAO_REQUEST_DELAY_MAX_MS: ${TAOBAO_REQUEST_DELAY_MAX_MS:-1800}
+    command: >-
+      sh -c 'exec xvfb-run -a -s "-screen 0 ${TAOBAO_SCREEN:-1365x768x24} -nolisten tcp"
+      dramatiq app.worker.actors --processes 1 --threads ${WORKER_CONCURRENCY:-2}'
+    volumes:
+      - taobao_profile:/data/taobao-profile
+    shm_size: "1gb"
+    init: true
+
+  taobao-login:
+    profiles: ["taobao-maintenance"]
+    build:
+      context: .
+      target: taobao_runtime
+    environment:
+      DISPLAY: :99
+      TAOBAO_PROFILE_DIR: /data/taobao-profile
+      # 维护容器遇到正在采集的 Profile 时立即失败，避免两个 Chrome 同时写入。
+      TAOBAO_PROFILE_LOCK_TIMEOUT_SECONDS: 0
+      TAOBAO_SCREEN: ${TAOBAO_SCREEN:-1365x768x24}
+    command: /app/deploy/taobao-browser/start-desktop.sh
+    volumes:
+      - taobao_profile:/data/taobao-profile
+    ports:
+      - "127.0.0.1:${TAOBAO_NOVNC_PORT:-6080}:6080"
+    shm_size: "1gb"
+    init: true
+
+volumes:
+  taobao_profile:
+    external: true
+    name: ${TAOBAO_PROFILE_VOLUME:-taobao_profile}

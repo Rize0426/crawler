@@ -82,8 +82,8 @@ services:
       AIHUB_VISION_PRIMARY_MODEL: ${AIHUB_VISION_PRIMARY_MODEL:-gpt-5.6-sol}
       AIHUB_VISION_FALLBACK_MODEL: ${AIHUB_VISION_FALLBACK_MODEL:-gpt-5.5}
       AMAZON_ES_URL: ${AMAZON_ES_URL:-}
-      # 留空时继续匿名采集；启用登录态时填容器内的只读 state 文件路径。
-      TAOBAO_STORAGE_STATE: ${TAOBAO_STORAGE_STATE:-}
+      # 讀取容器內掛載的淘寶登入態 JSON 檔案路徑
+      TAOBAO_STORAGE_STATE: ${TAOBAO_STORAGE_STATE:-/data/taobao-auth/taobao-storage-state.json}
       OSS_ACCESS_KEY_ID: ${OSS_ACCESS_KEY_ID:-}
       OSS_ACCESS_KEY_SECRET: ${OSS_ACCESS_KEY_SECRET:-}
       OSS_BUCKET_NAME: ${OSS_BUCKET_NAME:-}
@@ -92,6 +92,7 @@ services:
     command: dramatiq app.worker.actors --processes 1 --threads ${WORKER_CONCURRENCY:-2}
     volumes:
       - task_storage:/data/storage
+      # 唯讀掛載登入態目錄，worker 採集時直接載入
       - ${TAOBAO_AUTH_DIR_HOST:-./storage/taobao-auth}:/data/taobao-auth:ro
     depends_on:
       postgres:
@@ -124,6 +125,21 @@ services:
         condition: service_healthy
     ports:
       - "80:80"
+
+  # 專門用於人工登入淘寶的維護容器（日常不自動拉起，僅維護時啟用）
+  taobao-auth:
+    build:
+      context: .
+      target: taobao_runtime  # 指定構建帶有 xvfb、novnc、openbox 的環境層
+    ports:
+      - "6080:6080"           # 開放 noVNC 網頁端口
+    environment:
+      - DISPLAY=:99
+    volumes:
+      - ./storage/taobao-auth:/app/storage/taobao-auth
+      - ./storage/taobao-login-profile:/app/storage/taobao-login-profile
+    command: /bin/bash /app/deploy/taobao-browser/start-desktop.sh
+    profiles: ["maintenance"]
 
 volumes:
   postgres_data:

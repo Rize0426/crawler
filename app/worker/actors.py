@@ -32,7 +32,10 @@ from app.domain.contracts import (
 from app.domain.state_machine import aggregate_batch_status
 from app.export.batch_excel import VerifiedAssetUrls, export_batch
 from app.config import load_dotenv
-from app.importers import apply_vision_form_data, import_json, import_loose_files, import_txt, import_zip
+from app.importers import (
+    apply_vision_form_data, complete_missing_fields, import_json, import_loose_files,
+    import_txt, import_zip, merge_txt_context,
+)
 from app.importers.service import import_content_sha256
 from app.importers.vision import analyze_product_images
 from app.paths import ROOT
@@ -100,10 +103,12 @@ def parse_import(import_id: str) -> None:
             suffix = source.suffix.lower()
             vision_config = load_dotenv(ROOT / ".env")
             txt_path_for_vision: Path | None = None
+            txt_content_for_vision: str | None = None
             if source.is_dir():
                 loose_files = sorted(path for path in source.iterdir() if path.is_file())
                 txt_candidates = [path for path in loose_files if path.suffix.lower() == ".txt"]
                 txt_path_for_vision = txt_candidates[0] if txt_candidates else None
+                txt_content_for_vision = merge_txt_context(txt_candidates) if txt_candidates else None
                 draft = import_loose_files(loose_files)
             elif suffix == ".zip":
                 extracted = source.parent / "extracted"
@@ -112,15 +117,28 @@ def parse_import(import_id: str) -> None:
                 draft = import_zip(source, extracted)
                 txt_candidates = sorted(extracted.rglob("*.txt"))
                 txt_path_for_vision = txt_candidates[0] if txt_candidates else None
+                txt_content_for_vision = merge_txt_context(txt_candidates) if txt_candidates else None
             elif suffix == ".txt":
                 draft = import_txt(source)
                 txt_path_for_vision = source
+                txt_content_for_vision = merge_txt_context([source])
             elif suffix == ".json":
                 draft = import_json(source)
             else:
                 raise ValueError("IMPORT_TYPE_UNSUPPORTED")
+            # 本地解析后只对仍缺失的事实字段做一次轻量定向补全。
+            if txt_content_for_vision:
+                draft, light_model_audit = complete_missing_fields(
+                    draft, txt_content_for_vision, vision_config,
+                    source_file=txt_path_for_vision.name if txt_path_for_vision else "light_model",
+                )
+            else:
+                light_model_audit = {"called": False, "requested_fields": []}
             image_paths = [Path(asset.path) for asset in draft.assets]
-            vision = analyze_product_images(image_paths, vision_config, txt_path=txt_path_for_vision) if image_paths else {
+            vision = analyze_product_images(
+                image_paths, vision_config, txt_path=txt_path_for_vision,
+                txt_content=txt_content_for_vision,
+            ) if image_paths else {
                 "available": False, "same_subject": None, "warnings": ["未上传图片，无法执行视觉分类"],
                 "requires_review": True, "form_data": {}, "main_image": None,
                 "size_chart_images": [], "detail_images": [], "excluded_style_references": [],
@@ -132,6 +150,11 @@ def parse_import(import_id: str) -> None:
             spec_image_seen = False
             for index, asset in enumerate(draft.assets):
                 if index < len(roles):
+                    # 兼容云端白底标记与本地分类器的提示字段，统一传播到资产记录。
+                    asset.white_background = bool(
+                        image_results[index].get("white_background")
+                        or image_results[index].get("white_background_hint")
+                    )
                     try:
                         role = str(roles[index])
                         if role == AssetRole.SPEC_2_IMAGE.value:
@@ -167,6 +190,7 @@ def parse_import(import_id: str) -> None:
             record.summary = {
                 **(record.summary or {}), "product_ids": [str(product.id)],
                 "image_count": len(draft.assets), "vision": vision,
+                "light_model": light_model_audit,
                 "detected_fields": [name for name, value in required_fields.items() if value not in (None, "")],
                 "missing_fields": [name for name, value in required_fields.items() if value in (None, "")],
                 "requires_review": bool(vision.get("requires_review") or draft.conflicts or any(value in (None, "") for value in required_fields.values())),
@@ -310,7 +334,7 @@ def _apply_stage_data(db, product: ProductRecord, stage_name: str, data: dict) -
         db.flush()
     if stage_name == "upload_assets":
         bundle = data.get("assets") or {}
-        uploaded = [*(bundle.get("input_assets") or []), *(bundle.get("details") or [])]
+        uploaded = [*(bundle.get("all_input_assets") or bundle.get("input_assets") or []), *(bundle.get("details") or [])]
         if not bundle.get("input_assets"):
             uploaded.insert(0, bundle.get("main") or {})
         records = db.scalars(select(AssetRecord).where(AssetRecord.product_id == product.id)).all()
@@ -339,7 +363,28 @@ def _export_finished_batch(db, batch: BatchRecord) -> set[str] | None:
     for product in products:
         records = db.scalars(select(AssetRecord).where(AssetRecord.product_id == product.id).order_by(AssetRecord.position)).all()
         verified = [item for item in records if item.public_verified and item.public_url]
-        main = next((item.public_url for item in verified if item.role == "main"), "") or ""
+        # 以同一份去重排序结果同时驱动 Excel 轮播图和详情图。
+        unique_verified: list[AssetRecord] = []
+        seen_urls: set[str] = set()
+        for item in verified:
+            url = str(item.public_url)
+            if url in seen_urls:
+                continue
+            seen_urls.add(url)
+            unique_verified.append(item)
+        white_main_record = next(
+            (item for item in unique_verified if "white_background" in (item.processing_requirements or [])),
+            None,
+        )
+        main_record = white_main_record or next(
+            (item for item in unique_verified if item.role == "main"),
+            (unique_verified[0] if unique_verified else None),
+        )
+        ordered_records = [item for item in unique_verified if item is not main_record]
+        if main_record is not None:
+            ordered_records.insert(0, main_record)
+        ordered_urls = tuple(str(item.public_url) for item in ordered_records)
+        main = str(main_record.public_url) if main_record is not None else ""
         sku = next((item.public_url for item in verified if item.role == "sku" and not item.sku_id), "") or ""
         sku_by_id = {
             str(item.sku_id): item.public_url for item in verified
@@ -349,15 +394,11 @@ def _export_finished_batch(db, batch: BatchRecord) -> set[str] | None:
             (item.public_url for item in verified if item.role == "spec_2_image"), ""
         ) or ""
         spec_2_requested = any(item.role == "spec_2_image" for item in records)
-        generated_urls = tuple(
-            item.public_url for item in verified
-            if item.public_url and item.role in {"feature", "scene", "detail"}
-        )
         assets_by_product[str(product.id)] = VerifiedAssetUrls(
             main=main, sku=sku, sku_by_id=sku_by_id,
             spec_2_image=spec_2_image, spec_2_requested=spec_2_requested,
-            carousel=generated_urls, details=generated_urls,
-            verified=bool(main and generated_urls),
+            carousel=ordered_urls, details=ordered_urls,
+            verified=bool(ordered_urls and all(item.public_verified for item in ordered_records)),
         )
 
     output_dir = get_settings().storage_root / "batches" / str(batch.id) / "artifacts"

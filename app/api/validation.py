@@ -81,7 +81,6 @@ def validate_product(product: ProductDraft) -> list[ValidationIssue]:
             ("price", sku.price.value, "售价"),
             ("stock", sku.stock.value, "库存"),
             ("spec_1", sku.spec_1.value, "规格 1"),
-            ("spec_2", sku.spec_2.value, "规格 2"),
         ):
             if value in (None, ""):
                 issues.append(ValidationIssue(
@@ -100,8 +99,11 @@ def validate_product(product: ProductDraft) -> list[ValidationIssue]:
                 level=IssueLevel.ERROR, code="STOCK_FORMAT", message=f"第 {index + 1} 个变体的库存须为 0-99999 的整数",
                 product_id=product.id, spu=product.spu.value, sku=sku_value, field=f"skus.{index}.stock",
             ))
+        # 规格2是可选项：为空时不阻断导出，有值时仍严格校验键值格式。
         for field_name, value, label in (("spec_1", sku.spec_1.value, "规格 1"), ("spec_2", sku.spec_2.value, "规格 2")):
             raw = str(value or "")
+            if field_name == "spec_2" and not raw:
+                continue
             if raw and ("：" in raw or ":" not in raw or any(not part.strip() for part in raw.split(":", 1))):
                 issues.append(ValidationIssue(
                     level=IssueLevel.ERROR, code="SPEC_FORMAT",

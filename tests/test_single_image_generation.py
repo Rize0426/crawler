@@ -13,7 +13,13 @@ from unittest.mock import patch
 from PIL import Image
 
 from app.importers import vision
-from app.product_sources import CollectionOperation, ProductCollectionResult, ProductSourceKind
+from app.product_sources import (
+    CollectionOperation,
+    ProductCollectionResult,
+    ProductSourceKind,
+    TaobaoAccessBlocked,
+    TaobaoCollectionStatus,
+)
 from app.single_image_generation import workflow
 
 
@@ -156,6 +162,44 @@ class SingleImageGenerationTests(unittest.TestCase):
                                 image_text_language=language,
                             )
                 self.assertTrue((Path(directory) / "collection_audits.json").is_file())
+
+    def test_taobao_access_gate_never_reports_product_not_found(self) -> None:
+        """淘宝门禁必须返回阻断异常，并在异常前保存完整采集审计。"""
+
+        blocked_result = ProductCollectionResult(
+            source=ProductSourceKind.TAOBAO,
+            operation=CollectionOperation.SEARCH,
+            records=[],
+            audit={
+                "status": TaobaoCollectionStatus.BLOCKED,
+                "blocked_page_count": 1,
+                "parsed_count": 0,
+            },
+        )
+        adapter = type(
+            "BlockedTaobaoAdapter",
+            (),
+            {"collect_candidates": lambda self, request: blocked_result},
+        )()
+        description = {
+            "product_title_zh": "黄色深灰色多足机械造型物",
+            "search_keyword_zh": "黄色深灰色多足机械造型物",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            input_image = Path(directory) / "input.jpg"
+            Image.new("RGB", (16, 16), "white").save(input_image)
+            with patch.object(
+                workflow, "default_adapters",
+                return_value={ProductSourceKind.TAOBAO: adapter},
+            ), self.assertRaises(TaobaoAccessBlocked) as captured:
+                workflow.collect_top_product(
+                    description, input_image, Path(directory), es_url="",
+                    image_text_language="zh-CN",
+                )
+
+            self.assertNotIn("未找到", str(captured.exception))
+            audit = json.loads((Path(directory) / "collection_audits.json").read_text(encoding="utf-8"))
+            self.assertEqual(audit[0]["status"], "BLOCKED")
 
     def test_reference_selector_uses_local_roles_without_api_keys(self) -> None:
         """参考图选择只依赖本地角色分类，不读取文案 API key。"""

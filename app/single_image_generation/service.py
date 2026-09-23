@@ -12,6 +12,8 @@ from uuid import UUID
 
 from sqlalchemy import select
 
+from app.product_sources import TaobaoCollectionError
+
 from app.assets.oss import OssAssetStore
 from app.config import configured_es_url, load_dotenv, oss_is_configured
 from app.db.models import ManagedFileRecord, SingleImageJobRecord
@@ -235,6 +237,11 @@ def execute_single_image_job(job_id: UUID) -> None:
             raise
         except InterruptedError:
             db.rollback()
+        except TaobaoCollectionError as error:
+            job.status = "failed"
+            job.error_code = error.code
+            job.error_message = str(error)[:1000]
+            db.commit()
         except Exception as error:
             job.status = "failed"
             job.error_code = type(error).__name__[:100]

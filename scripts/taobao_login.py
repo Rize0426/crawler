@@ -3,10 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import signal
+import sys
+import threading
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
+
+# 直接以 ``python /app/scripts/taobao_login.py`` 启动时，显式加入项目根目录。
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.product_sources.taobao_browser import taobao_browser_context
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -29,7 +38,26 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("TAOBAO_CHROME_PATH", ""),
         help="可选的本机 Chrome/Chromium 可执行文件路径",
     )
+    parser.add_argument(
+        "--maintenance-mode",
+        action="store_true",
+        help="供 noVNC 容器使用：保持浏览器运行，收到停止信号后安全关闭",
+    )
     return parser
+
+
+def _wait_for_stop_signal() -> None:
+    """等待容器停止信号，确保 Chromium 有机会完整写回 Profile。"""
+
+    stopped = threading.Event()
+
+    def handle_stop(_signum: int, _frame: object) -> None:
+        stopped.set()
+
+    signal.signal(signal.SIGINT, handle_stop)
+    signal.signal(signal.SIGTERM, handle_stop)
+    while not stopped.wait(1):
+        pass
 
 
 def main() -> int:
@@ -40,23 +68,42 @@ def main() -> int:
     state_file = Path(args.state_file).expanduser().resolve()
     profile_dir.mkdir(parents=True, exist_ok=True)
     state_file.parent.mkdir(parents=True, exist_ok=True)
-    options = {"headless": False}
+    browser_path: Path | None = None
     if args.browser_path:
         browser_path = Path(args.browser_path).expanduser().resolve()
         if not browser_path.is_file():
             raise FileNotFoundError(f"本机浏览器路径不存在：{browser_path}")
-        options["executable_path"] = str(browser_path)
 
     with sync_playwright() as playwright:
-        context = playwright.chromium.launch_persistent_context(str(profile_dir), **options)
-        page = context.pages[0] if context.pages else context.new_page()
-        page.goto(args.url, wait_until="domcontentloaded", timeout=45_000)
-        print("请在打开的浏览器中人工完成淘宝登录；不要把密码或 Cookie 发送到聊天窗口。")
-        input("确认已登录并能看到淘宝页面后按 Enter 导出登录态：")
-        context.storage_state(path=str(state_file))
-        context.close()
+        with taobao_browser_context(
+            playwright,
+            headed=True,
+            profile_dir=profile_dir,
+            browser_path=browser_path,
+        ) as context:
+            page = context.pages[0] if context.pages else context.new_page()
+            page.goto(args.url, wait_until="domcontentloaded", timeout=45_000)
+            print("请在打开的浏览器中人工完成淘宝登录；不要把密码或 Cookie 发送到聊天窗口。")
+            if args.maintenance_mode:
+                print("登录完成后停止维护容器，浏览器会安全关闭并写回持久化 Profile。")
+                _wait_for_stop_signal()
+            else:
+                input("确认已登录并能看到淘宝页面后按 Enter 导出登录态：")
+
+            # 导出 session 凭据
+            context.storage_state(path=str(state_file))
+
     print(f"登录态已写入：{state_file}")
-    print("请将该文件所在目录以只读方式挂载给 worker，并设置 TAOBAO_STORAGE_STATE。")
+    print(f"持久化 Profile 已写入：{profile_dir}")
+
+    # 简易自检输出
+    try:
+        with open(state_file, encoding="utf-8") as f:
+            cookie_names = {c.get("name") for c in json.load(f).get("cookies", [])}
+            print(f"凭证校验 -> cookie2: {'cookie2' in cookie_names}, unb: {'unb' in cookie_names}")
+    except Exception:
+        pass
+
     return 0
 
 

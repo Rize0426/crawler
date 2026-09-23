@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -119,7 +120,9 @@ def collect_candidates(context: PipelineContext) -> StageResult:
             ProductDetailRequest,
             ProductSearchRequest,
             ProductSourceKind,
+            TaobaoCollectionError,
             default_adapters,
+            ensure_taobao_search_succeeded,
             source_route_for_language,
         )
         from app.product_utils import normalize_product
@@ -154,6 +157,7 @@ def collect_candidates(context: PipelineContext) -> StageResult:
         ]
         browser_relevant: list[dict[str, Any]] = []
         browser_audits: list[dict[str, Any]] = []
+        taobao_collection_failed = False
         if (
             route.source == ProductSourceKind.AMAZON
             and needs_browser_fallback(len(dedupe_products(es_relevant)))
@@ -199,27 +203,42 @@ def collect_candidates(context: PipelineContext) -> StageResult:
                 queries=tuple(queries), output_dir=current.output_dir, pages=2, headed=False,
             ))
             browser_audits.append(search_result.audit)
-            taobao_raw = dedupe_products(search_result.records)
-            browser_relevant = [
-                item for item in taobao_raw
-                if strict_relevance(item, core_phrase, seed_is_digital=seed_is_digital, language=current.image_text_language)
-            ]
-            preliminary_ranked = rank_products(
-                [normalize_product(item) for item in browser_relevant], seed["title"], core_phrase,
-                current.seed_images, use_visuals=False, language=current.image_text_language,
-            )
-            raw_by_id = {str(item.get("id") or item.get("asin") or ""): item for item in browser_relevant}
-            detail_raw = [
-                raw_by_id[item.asin] for item in preliminary_ranked[:DETAIL_CANDIDATES]
-                if item.asin in raw_by_id
-            ]
-            if detail_raw:
-                detail_result = adapter.enrich_details(ProductDetailRequest(
-                    records=tuple(detail_raw), output_dir=current.output_dir,
-                    limit=len(detail_raw), headed=False,
+            try:
+                ensure_taobao_search_succeeded(search_result.audit)
+            except TaobaoCollectionError as error:
+                taobao_collection_failed = True
+                issues.append(ValidationIssue(
+                    level=IssueLevel.ERROR, code=error.code,
+                    message=str(error)[:500], product_id=current.product_id,
                 ))
-                browser_audits.append(detail_result.audit)
-                browser_relevant = detail_result.records
+            if not taobao_collection_failed:
+                taobao_raw = dedupe_products(search_result.records)
+                browser_relevant = [
+                    item for item in taobao_raw
+                    if strict_relevance(
+                        item, core_phrase, seed_is_digital=seed_is_digital,
+                        language=current.image_text_language,
+                    )
+                ]
+                preliminary_ranked = rank_products(
+                    [normalize_product(item) for item in browser_relevant], seed["title"], core_phrase,
+                    current.seed_images, use_visuals=False, language=current.image_text_language,
+                )
+                raw_by_id = {
+                    str(item.get("id") or item.get("asin") or ""): item
+                    for item in browser_relevant
+                }
+                detail_raw = [
+                    raw_by_id[item.asin] for item in preliminary_ranked[:DETAIL_CANDIDATES]
+                    if item.asin in raw_by_id
+                ]
+                if detail_raw:
+                    detail_result = adapter.enrich_details(ProductDetailRequest(
+                        records=tuple(detail_raw), output_dir=current.output_dir,
+                        limit=len(detail_raw), headed=False,
+                    ))
+                    browser_audits.append(detail_result.audit)
+                    browser_relevant = detail_result.records
 
         combined = [
             item for item in dedupe_products([*es_relevant, *browser_relevant])
@@ -228,7 +247,7 @@ def collect_candidates(context: PipelineContext) -> StageResult:
                 language=current.image_text_language,
             )
         ]
-        if not combined:
+        if not combined and not taobao_collection_failed:
             issues.append(ValidationIssue(
                 level=IssueLevel.ERROR, code="NO_RELEVANT_CANDIDATES",
                 message="未采集到严格相关商品，无法继续排序", product_id=current.product_id,
@@ -295,7 +314,18 @@ def generate_copy(context: PipelineContext) -> StageResult:
             current.seed_listing_path.read_text(encoding="utf-8-sig"), current.image_text_language,
         )
         top = [Product(**item) for item in json.loads((current.output_dir / "top10.json").read_text(encoding="utf-8"))]
-        if current.service_options.skip_copy or current.service_options.offline:
+        # TXT 已包含完整英文标题和五点时直接复用，避免再次调用全量文案模型。
+        existing_title = str(seed.get("title") or "").strip()
+        raw_bullets = str(seed.get("bullets") or "")
+        existing_bullets = [
+            re.sub(r"^\s*(?:bullet\s*)?[1-5][.)、:：]\s*", "", line, flags=re.I).strip()
+            for line in raw_bullets.splitlines() if line.strip()
+        ]
+        has_complete_copy = bool(existing_title and len(existing_bullets) >= 5 and all(existing_bullets[:5]))
+        if has_complete_copy:
+            listing = listing_fallback(seed)
+            meta = {"ok": True, "skipped": True, "reason": "source_copy_complete", "fallback": False}
+        elif current.service_options.skip_copy or current.service_options.offline:
             listing = listing_fallback(seed)
             meta = {"ok": False, "skipped": True, "fallback": True}
         else:

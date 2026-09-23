@@ -67,6 +67,41 @@ def public_url_reachable(url: str, timeout: int = 15) -> tuple[bool, int | None,
         return False, None, str(reason)[:300]
 
 
+def aggregate_uploaded_images(
+    input_assets: list[dict[str, Any]],
+    generated_assets: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """聚合全部已上传图片，去重并把白底主图置于首位。"""
+
+    candidates = [item for item in [*input_assets, *generated_assets] if item.get("ok") and item.get("public_url")]
+    unique: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in candidates:
+        key = str(item.get("public_url") or item.get("sha256") or item.get("local_path") or "")
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        unique.append(item)
+    # 只有明确白底标签才算识别成功；否则严格回退用户上传列表第一张。
+    white_main = next(
+        (item for item in unique if item.get("role") == "main" and item.get("white_background")),
+        None,
+    )
+    if white_main is None:
+        white_main = next((item for item in input_assets if item.get("ok") and item.get("public_url")), None)
+    ordered = [item for item in unique if item is not white_main]
+    if white_main is not None:
+        ordered.insert(0, white_main)
+    urls = [str(item["public_url"]) for item in ordered]
+    return {
+        "main": str(white_main.get("public_url")) if white_main else "",
+        "urls": urls,
+        "detail_images": urls,
+        "banner_images": urls,
+        "count": len(urls),
+    }
+
+
 class OssAssetStore:
     """最小化 OSS 适配器，返回信息中不会包含凭证。"""
 
@@ -155,26 +190,46 @@ def upload_pipeline_assets(
     store = OssAssetStore(config)
     issues: list[dict[str, str]] = []
     uploaded_inputs: list[dict[str, Any]] = []
+    uploaded_all_inputs: list[dict[str, Any]] = []
     if input_assets:
         for item in sorted(input_assets, key=lambda value: int(value.get("position") or 0)):
             path = Path(str(item["path"]))
             role = str(item.get("role") or "other")
-            # 视觉解析后的详情图也作为输入资产上传，供 Excel 详情图/轮播图回填；风格参考图和其他图不上传。
-            if role not in {"main", "sku", "spec_2_image", "detail"}:
+            # 除明确排除的风格参考图外，所有用户原图都上传并进入统一图片集合。
+            if role == "style_reference":
                 continue
             try:
                 uploaded = store.upload(path, product_id=product_id, role=role)
-                uploaded.update({"role": role, "sku_id": item.get("sku_id"), "position": item.get("position", 0)})
-                uploaded_inputs.append(uploaded)
+                uploaded.update({
+                    "role": role, "sku_id": item.get("sku_id"),
+                    "position": item.get("position", 0),
+                    "white_background": bool(item.get("white_background")),
+                })
+                uploaded_all_inputs.append(uploaded)
+                # 保持旧调用方的稳定角色视图；全量集合通过 all_input_assets 暴露。
+                if role in {"main", "sku", "spec_2_image", "detail"}:
+                    uploaded_inputs.append(uploaded)
             except Exception as error:
                 failed = {
                     "ok": False, "local_path": str(path.resolve()), "role": role,
                     "sku_id": item.get("sku_id"), "position": item.get("position", 0),
                     "error": str(error)[:500],
                 }
-                uploaded_inputs.append(failed)
+                uploaded_all_inputs.append(failed)
+                if role in {"main", "sku", "spec_2_image", "detail"}:
+                    uploaded_inputs.append(failed)
                 issues.append({"asset": role, "error": str(error)[:500]})
-        main = next((item for item in uploaded_inputs if item.get("role") == "main"), {"ok": False, "error": "Main image is unavailable"})
+        main = next((item for item in uploaded_all_inputs if item.get("role") == "main"), None)
+        if main is None:
+            # 历史快照可能缺少角色标记，仍上传种子图并作为主图候选。
+            try:
+                main = store.upload(seed_image, product_id=product_id, role="main")
+                main["white_background"] = False
+                uploaded_all_inputs.insert(0, main)
+                uploaded_inputs.insert(0, main)
+            except Exception as error:
+                main = {"ok": False, "error": "Main image is unavailable"}
+                issues.append({"asset": "main", "error": str(error)[:500]})
     else:
         try:
             main = store.upload(seed_image, product_id=product_id, role="main")
@@ -197,13 +252,20 @@ def upload_pipeline_assets(
             failed = {"ok": False, "slot": item.get("slot", ""), "local_path": item.get("output", ""), "error": str(error)[:500]}
             details.append(failed)
             issues.append({"asset": str(item.get("slot") or "detail"), "error": str(error)[:500]})
-    all_assets = [*uploaded_inputs, *details] if input_assets else [main, *details]
+    all_inputs = uploaded_all_inputs if input_assets else [main]
+    all_assets = [*all_inputs, *details]
+    aggregation = aggregate_uploaded_images(all_inputs, details)
     return {
         "configured": True,
         "main": main,
         "input_assets": uploaded_inputs,
+        "all_input_assets": uploaded_all_inputs,
         "details": details,
-        "upload_complete": bool(main.get("ok")) and len(details) == 4 and all(item.get("ok") for item in all_assets),
+        "upload_complete": bool(all_assets) and all(item.get("ok") for item in all_assets),
         "public_access_complete": bool(all_assets) and all(item.get("ok") and item.get("public_reachable") for item in all_assets),
+        "image_urls": aggregation["urls"],
+        "detail_images": aggregation["detail_images"],
+        "banner_images": aggregation["banner_images"],
+        "aggregated_main": aggregation["main"],
         "issues": issues,
     }

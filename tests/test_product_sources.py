@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import unittest
+import tempfile
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 from app.product_sources import (
     CollectionOperation,
@@ -15,7 +17,15 @@ from app.product_sources import (
     adapter_for_language,
     source_route_for_language,
 )
-from app.product_sources.playwright import _page_has_access_gate, _storage_state_path
+from app.product_sources.amazon import AmazonPlaywrightAdapter
+from app.product_sources.taobao import (
+    TaobaoAccessBlocked,
+    TaobaoCollectionError,
+    TaobaoCollectionStatus,
+    _page_has_access_gate,
+    ensure_taobao_search_succeeded,
+)
+from app.product_sources.taobao_browser import _storage_state_path, taobao_browser_context
 
 
 class _StubAdapter:
@@ -67,6 +77,10 @@ class ProductSourceContractTests(unittest.TestCase):
             "https://s.taobao.com/search?q=test", "淘宝搜索", "加载中...",
             '<script src="/_____tmd_____/punish"></script>',
         ))
+        self.assertFalse(_page_has_access_gate(
+            "https://s.taobao.com/search?q=test", "淘宝搜索", "正常商品列表",
+            '<script src="/security/secdev.js?x5sec=1"></script>',
+        ))
 
     def test_taobao_storage_state_path_is_optional_and_environment_driven(self) -> None:
         """登录态路径由部署环境提供，未配置时保持匿名采集。"""
@@ -75,6 +89,92 @@ class ProductSourceContractTests(unittest.TestCase):
             self.assertIsNone(_storage_state_path())
         with patch.dict("os.environ", {"TAOBAO_STORAGE_STATE": "/run/secrets/taobao.json"}, clear=False):
             self.assertEqual(_storage_state_path().as_posix(), "/run/secrets/taobao.json")
+
+    def test_taobao_persistent_profile_forces_headed_context_and_native_user_agent(self) -> None:
+        """持久 Profile 必须使用有头上下文，且不能注入异常的简写 UA。"""
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            "os.environ", {"TAOBAO_PROFILE_DIR": directory}, clear=False,
+        ):
+            context = MagicMock()
+            chromium = MagicMock()
+            chromium.launch_persistent_context.return_value = context
+            playwright = SimpleNamespace(chromium=chromium)
+
+            with taobao_browser_context(playwright, headed=False) as opened:
+                self.assertIs(opened, context)
+
+            args, kwargs = chromium.launch_persistent_context.call_args
+            self.assertEqual(Path(args[0]), Path(directory).resolve())
+            self.assertFalse(kwargs["headless"])
+            self.assertEqual(kwargs["locale"], "zh-CN")
+            self.assertNotIn("user_agent", kwargs)
+            chromium.launch.assert_not_called()
+            context.close.assert_called_once()
+
+    def test_taobao_storage_state_fallback_stays_available_without_profile(self) -> None:
+        """尚未启用 Profile 的部署继续使用旧 storage_state，不影响渐进迁移。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            state_path.write_text("{}", encoding="utf-8")
+            context = MagicMock()
+            browser = MagicMock()
+            browser.new_context.return_value = context
+            chromium = MagicMock()
+            chromium.launch.return_value = browser
+            playwright = SimpleNamespace(chromium=chromium)
+            with patch.dict(
+                "os.environ",
+                {"TAOBAO_PROFILE_DIR": "", "TAOBAO_STORAGE_STATE": str(state_path)},
+                clear=False,
+            ):
+                with taobao_browser_context(playwright, headed=False):
+                    pass
+
+            chromium.launch.assert_called_once_with(headless=True)
+            browser.new_context.assert_called_once_with(
+                locale="zh-CN", storage_state=str(state_path),
+            )
+            context.close.assert_called_once()
+            browser.close.assert_called_once()
+
+    def test_taobao_blocked_and_error_statuses_raise_distinct_errors(self) -> None:
+        """门禁、采集异常和正常零结果必须保持三个独立业务结论。"""
+
+        with self.assertRaises(TaobaoAccessBlocked) as blocked:
+            ensure_taobao_search_succeeded({
+                "status": TaobaoCollectionStatus.BLOCKED,
+                "blocked_page_count": 1,
+            })
+        self.assertEqual(blocked.exception.code, "TAOBAO_ACCESS_BLOCKED")
+        with self.assertRaises(TaobaoCollectionError) as failed:
+            ensure_taobao_search_succeeded({
+                "status": TaobaoCollectionStatus.ERROR,
+                "error_page_count": 1,
+            })
+        self.assertEqual(failed.exception.code, "TAOBAO_COLLECTION_ERROR")
+        ensure_taobao_search_succeeded({
+            "status": TaobaoCollectionStatus.SUCCESS,
+            "parsed_count": 0,
+        })
+
+    def test_amazon_adapter_does_not_read_taobao_profile_configuration(self) -> None:
+        """淘宝 Profile 环境变量不得改变 Amazon 的原有采集调用参数。"""
+
+        request = ProductSearchRequest(
+            queries=("travel bottle",), output_dir=Path("output"), pages=2, headed=False,
+        )
+        with patch.dict(
+            "os.environ", {"TAOBAO_PROFILE_DIR": "/data/taobao-profile"}, clear=False,
+        ), patch("amazon_browser_collect.collect_amazon", return_value=([], {})) as collect:
+            result = AmazonPlaywrightAdapter().collect_candidates(request)
+
+        collect.assert_called_once_with(
+            queries=["travel bottle"], pages=2, details=0,
+            headed=False, save_html=False, delay_ms=300,
+        )
+        self.assertEqual(result.source, ProductSourceKind.AMAZON)
 
     def test_search_request_normalizes_queries_and_rejects_invalid_pages(self) -> None:
         request = ProductSearchRequest(

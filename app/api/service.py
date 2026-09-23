@@ -16,7 +16,15 @@ from app.domain.state_machine import aggregate_batch_status
 
 
 def product_from_record(record: ProductRecord) -> ProductDraft:
-    return ProductDraft.model_validate(record.draft)
+    draft = ProductDraft.model_validate(record.draft)
+    # 将已验证 OSS 地址注入响应快照，避免前端再次拼接本地路径。
+    records = {item.id: item for item in getattr(record, "assets", [])}
+    for asset in draft.assets:
+        stored = records.get(asset.id)
+        if stored:
+            asset.public_url = stored.public_url if stored.public_verified else None
+            asset.public_verified = bool(stored.public_verified and stored.public_url)
+    return draft
 
 
 def sync_product_children(db: Session, record: ProductRecord, draft: ProductDraft) -> None:
@@ -31,15 +39,40 @@ def sync_product_children(db: Session, record: ProductRecord, draft: ProductDraf
         )
         for index, item in enumerate(draft.skus)
     ]
+    # 在重建子记录前保留已上传的公网地址，避免普通商品编辑把 OSS 结果清空。
+    existing_assets = {item.id: item for item in record.assets}
     for asset in list(record.assets):
         db.delete(asset)
     record.assets = [
         AssetRecord(
             id=item.id, product_id=record.id, role=item.role.value, storage_path=item.path,
             sku_id=item.sku_id, position=item.position,
-            processing_requirements=item.processing_requirements,
+            processing_requirements=[
+                *item.processing_requirements,
+                *(["white_background"] if item.white_background else []),
+            ],
             mime_type=item.mime_type, size_bytes=Path(item.path).stat().st_size,
-            sha256=item.sha256, public_verified=False,
+            sha256=item.sha256,
+            public_url=(
+                item.public_url
+                if item.public_verified and item.public_url
+                else (
+                    existing_assets[item.id].public_url
+                    if item.id in existing_assets
+                    and existing_assets[item.id].public_verified
+                    and existing_assets[item.id].public_url
+                    and existing_assets[item.id].sha256 == item.sha256
+                    else None
+                )
+            ),
+            public_verified=bool(
+                item.public_verified
+                or (
+                    item.id in existing_assets
+                    and existing_assets[item.id].public_verified
+                    and existing_assets[item.id].sha256 == item.sha256
+                )
+            ),
         )
         for item in draft.assets
     ]

@@ -1,0 +1,62 @@
+"""覆盖三项核心优化的最小回归测试：TXT、规格2和图片聚合。"""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from app.assets.oss import aggregate_uploaded_images
+from app.domain.contracts import ProductDraft
+from app.importers.service import import_loose_files, merge_txt_context
+
+
+class CoreOptimizationTests(unittest.TestCase):
+    """验证不依赖外部 API 的确定性业务规则。"""
+
+    def test_multiple_txt_files_are_merged_and_aliases_are_parsed(self) -> None:
+        """多个 TXT 均参与解析，别名字段和尺寸数值被正确清洗。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = root / "01-base.txt"
+            second = root / "02-size.txt"
+            first.write_text("SPU：SPU-001\n平台类目 ID: 123\n品牌 ID：0\n重量: 1.25kg\n", encoding="utf-8")
+            second.write_text("包装尺寸: 100x50x20 mm\n尺码模板 ID: 88\n", encoding="utf-8")
+            context = merge_txt_context([second, first])
+            draft = import_loose_files([second, first])
+        self.assertIn("01-base.txt", context)
+        self.assertIn("02-size.txt", context)
+        self.assertEqual(draft.spu.value, "SPU-001")
+        self.assertEqual(draft.category_id.value, "123")
+        self.assertEqual(draft.brand_id.value, "0")
+        self.assertEqual(draft.package_length.value, 100)
+        self.assertEqual(draft.package_width.value, 50)
+        self.assertEqual(draft.package_height.value, 20)
+        self.assertEqual(draft.size_template_id.value, "88")
+
+    def test_spec_2_is_optional_in_draft_shape(self) -> None:
+        """默认 SKU 的规格2为空不会触发领域模型错误。"""
+
+        draft = ProductDraft()
+        self.assertIsNone(draft.skus[0].spec_2.value)
+
+    def test_uploaded_images_are_deduplicated_and_main_is_first(self) -> None:
+        """白底主图优先；重复 URL 只保留一份。"""
+
+        inputs = [
+            {"ok": True, "role": "detail", "public_url": "https://cdn/detail.jpg"},
+            {"ok": True, "role": "main", "white_background": True, "public_url": "https://cdn/main.jpg"},
+        ]
+        generated = [
+            {"ok": True, "role": "detail", "public_url": "https://cdn/detail.jpg"},
+            {"ok": True, "role": "detail", "public_url": "https://cdn/generated.jpg"},
+        ]
+        result = aggregate_uploaded_images(inputs, generated)
+        self.assertEqual(result["detail_images"], result["banner_images"])
+        self.assertEqual(result["detail_images"][0], "https://cdn/main.jpg")
+        self.assertEqual(len(result["detail_images"]), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

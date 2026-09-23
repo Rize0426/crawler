@@ -26,6 +26,7 @@ from app.product_sources import (
     ProductSearchRequest,
     ProductSourceKind,
     default_adapters,
+    ensure_taobao_search_succeeded,
     source_route_for_language,
 )
 from app.product_utils import normalize_product
@@ -315,6 +316,9 @@ def collect_top_product(
             queries=tuple(queries), output_dir=output_dir, pages=2, headed=headed,
         ))
         audits.append(search_result.audit)
+        # 淘宝门禁和采集异常必须先落盘并中止，不能进入“未找到商品”分支。
+        save_json(output_dir / "collection_audits.json", audits)
+        ensure_taobao_search_succeeded(search_result.audit)
         records = dedupe_products(search_result.records)
         preliminary = _candidate_shortlist(records, description, llm_queries, language=image_text_language)
         save_json(output_dir / "taobao_candidates.json", records)

@@ -16,6 +16,7 @@ from PIL import Image
 from pydantic import BaseModel, Field
 
 from app.domain.contracts import AssetRole, FieldSource, InputAsset, ProductDraft, SourceField, SkuDraft
+from app.http_client import http_json
 
 
 class ImportLimits(BaseModel):
@@ -33,6 +34,184 @@ _FACT_FIELDS = {
     "package_length", "package_width", "package_height", "dimension_unit", "size_template_id", "skus",
 }
 
+# 商品基础信息的中英文别名；标签归一化后再匹配，兼容常见的表单导出写法。
+_FIELD_ALIASES = {
+    "title": ("title", "producttitle", "productname", "商品标题", "商品名称", "产品名称", "标题", "英文标题", "englishtitle", "suggestedtitle"),
+    "spu": ("spu", "spu编码", "商品组编码", "商品组id", "产品组编码", "styleid","商品编号","SPU（商品组编码）"),
+    "category_id": ("categoryid", "category_id", "平台类目id", "平台类目编号", "类目id", "类目编号","类目信息","平台类目 ID"),
+    "brand_id": ("brandid", "brand_id", "品牌id","品牌ID：", "品牌编号", "品牌名称", "brandname", "brand"),
+    "weight": ("weight", "weightkg", "重量", "商品重量", "净重", "毛重"),
+    "package_dimensions": ("packagedimensions", "包装尺寸", "包裹尺寸", "包装大小", "外箱尺寸"),
+    "package_length": ("packagelength", "包装长度", "长度", "长"),
+    "package_width": ("packagewidth", "包装宽度", "宽度", "宽"),
+    "package_height": ("packageheight", "包装高度", "高度", "高"),
+    "size_template_id": ("sizetemplateid", "size_template_id", "尺码模板id", "尺码表id", "尺寸模板id"),
+}
+
+
+def _normalize_label(value: str) -> str:
+    """归一化字段标签，去除空格、下划线和中英文标点后再做别名匹配。"""
+
+    return re.sub(r"[\s_\-:：()（）./]+", "", str(value or "").strip().lower())
+
+
+def _alias_field(label: str) -> str | None:
+    """查找标准字段别名，未知标签交给兼容标题/卖点解析。"""
+
+    normalized = _normalize_label(label)
+    for field_name, aliases in _FIELD_ALIASES.items():
+        if normalized in {_normalize_label(alias) for alias in aliases}:
+            return field_name
+    return None
+
+
+def _clean_number(value: Any, *, minimum: float | None = None, maximum: float | None = None, integer: bool = False) -> int | float | None:
+    """从带单位、逗号或中文说明的文本中提取首个数值，并执行边界校验。"""
+
+    if value in (None, "") or isinstance(value, bool):
+        return None
+    match = re.search(r"[-+]?\d+(?:[.,]\d+)?", str(value).replace(",", ""))
+    if not match:
+        return None
+    try:
+        number = float(match.group(0))
+    except ValueError:
+        return None
+    if (minimum is not None and number < minimum) or (maximum is not None and number > maximum):
+        return None
+    return int(number) if integer and number.is_integer() else number
+
+
+def _dimension_values(value: Any) -> tuple[float, float, float] | None:
+    """解析 100x50x20 mm/cm 等包装尺寸，并统一换算为领域契约要求的毫米。"""
+
+    if value in (None, ""):
+        return None
+    numbers = re.findall(r"[-+]?\d+(?:[.,]\d+)?", str(value).replace(",", ""))
+    if len(numbers) < 3:
+        return None
+    try:
+        values = tuple(float(item) for item in numbers[:3])
+    except ValueError:
+        return None
+    raw = str(value).lower()
+    factor = 10.0 if "cm" in raw or "厘米" in raw else 1000.0 if "米" in raw else 1.0
+    return tuple(item * factor for item in values)  # type: ignore[return-value]
+
+
+def apply_fact_fields(draft: ProductDraft, values: dict[str, Any] | None, *, source_file: str = "light_model", source: FieldSource = FieldSource.LLM) -> ProductDraft:
+    """把本地/轻量模型补全的基础事实写入空字段，已存在值仍走冲突保护。"""
+
+    if not isinstance(values, dict):
+        return draft
+
+    def fill(name: str, value: Any, *, minimum: float | None = None, maximum: float | None = None, integer: bool = False) -> None:
+        field = getattr(draft, name)
+        cleaned = _clean_number(value, minimum=minimum, maximum=maximum, integer=integer) if name in {"category_id", "brand_id", "size_template_id", "weight", "package_length", "package_width", "package_height"} else value
+        if cleaned in (None, ""):
+            return
+        # 平台 ID 在领域契约中以字符串保存，避免 Excel/JSON 改写前导零。
+        if name in {"category_id", "brand_id", "size_template_id"}:
+            cleaned = str(int(cleaned))
+        incoming = _source(cleaned, source_file, source)
+        setattr(draft, name, _merge_field(field, incoming, name, draft))
+
+    fill("spu", values.get("spu"))
+    fill("category_id", values.get("category_id"), minimum=1, maximum=99999, integer=True)
+    fill("brand_id", values.get("brand_id"), minimum=0, maximum=999999, integer=True)
+    fill("weight", values.get("weight_kg", values.get("weight")), minimum=0)
+    fill("size_template_id", values.get("size_template_id"), minimum=0, maximum=999999, integer=True)
+    parsed_dimensions = _dimension_values(values.get("package_dimensions") or values.get("dimensions"))
+    if parsed_dimensions:
+        for name, number in zip(("package_length", "package_width", "package_height"), parsed_dimensions):
+            fill(name, number, minimum=0)
+    for name in ("package_length", "package_width", "package_height"):
+        if getattr(draft, name).value in (None, ""):
+            fill(name, values.get(name), minimum=0)
+    return draft
+
+
+def missing_fact_fields(draft: ProductDraft) -> list[str]:
+    """返回仍为空的基础事实字段，供轻量模型只做定向补全。"""
+
+    # 尺码模板 ID 是可选字段，缺失时不应触发网络补全请求。
+    fields = {
+        "spu": draft.spu.value,
+        "category_id": draft.category_id.value,
+        "brand_id": draft.brand_id.value,
+        "weight": draft.weight.value,
+        "package_length": draft.package_length.value,
+        "package_width": draft.package_width.value,
+        "package_height": draft.package_height.value,
+    }
+    return [name for name, value in fields.items() if value in (None, "")]
+
+
+def complete_missing_fields(
+    draft: ProductDraft,
+    text: str,
+    config: dict[str, str] | None = None,
+    *,
+    source_file: str = "light_model",
+) -> tuple[ProductDraft, dict[str, Any]]:
+    """仅针对缺失字段调用轻量模型，失败时保留本地解析结果并返回审计信息。"""
+
+    local_values: dict[str, Any] = {}
+    for raw_line in str(text or "").splitlines():
+        match = re.match(r"^([^:：]{1,60})\s*[:：]\s*(.+)$", raw_line.strip())
+        if not match:
+            continue
+        field_name = _alias_field(match.group(1))
+        if field_name:
+            local_values[field_name] = match.group(2).strip()
+    apply_fact_fields(draft, local_values, source_file=source_file, source=FieldSource.TXT)
+    missing = missing_fact_fields(draft)
+    audit: dict[str, Any] = {
+        "requested_fields": missing,
+        "model": None,
+        "called": False,
+        "ok": not missing,
+    }
+    if not missing:
+        return draft, audit
+    settings = config or {}
+    base_url = (settings.get("AIHUB_BASE_URL") or settings.get("AIHUB_IMAGE_BASE_URL") or "").rstrip("/")
+    api_key = settings.get("AIHUB_API_KEY") or settings.get("AIHUB_IMAGE_API_KEY") or ""
+    model = settings.get("AIHUB_LIGHT_TEXT_MODEL", "gpt-4o-mini").strip()
+    if not base_url or not api_key or not model:
+        audit["reason"] = "light_model_not_configured"
+        return draft, audit
+    prompt = (
+        "只从以下商品资料中抽取指定字段，不要猜测；只返回 JSON 对象，键名必须来自字段列表。"
+        f"字段列表：{json.dumps(missing, ensure_ascii=False)}\n商品资料：\n{text}"
+    )
+    audit.update({"model": model, "called": True})
+    try:
+        response = http_json(
+            f"{base_url}/chat/completions",
+            payload={
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": "Return one JSON object only."},
+                    {"role": "user", "content": prompt},
+                ],
+                "temperature": 0,
+                "max_tokens": 300,
+            },
+            api_key=api_key,
+            timeout=1,
+            retries=0,
+        )
+        content = response.get("choices", [{}])[0].get("message", {}).get("content", "")
+        match = re.search(r"\{.*\}", str(content), re.S)
+        values = json.loads(match.group(0)) if match else {}
+        apply_fact_fields(draft, values, source_file=source_file, source=FieldSource.LLM)
+        audit["ok"] = not missing_fact_fields(draft)
+        audit["remaining_fields"] = missing_fact_fields(draft)
+    except Exception as error:
+        audit.update({"ok": False, "error": str(error)[:300], "remaining_fields": missing_fact_fields(draft)})
+    return draft, audit
+
 
 def _read_text(path: Path) -> str:
     raw = path.read_bytes()
@@ -42,6 +221,15 @@ def _read_text(path: Path) -> str:
         except UnicodeDecodeError:
             continue
     raise ValueError(f"TXT_ENCODING_UNSUPPORTED: {path.name}")
+
+
+def merge_txt_context(paths: list[Path]) -> str:
+    """按稳定顺序合并多个 TXT，保留文件边界供视觉解析和审计使用。"""
+
+    sections: list[str] = []
+    for path in sorted(paths):
+        sections.append(f"===== {path.name} =====\n{_read_text(path).strip()}")
+    return "\n\n".join(section for section in sections if section.strip())
 
 
 def import_content_sha256(path: Path) -> str:
@@ -79,6 +267,16 @@ def import_txt(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
     result = draft or ProductDraft()
     text = _read_text(path)
     lines = [line.strip() for line in text.splitlines()]
+    # 先解析显式键值事实；标题/卖点仍由下方兼容解析器处理。
+    fact_values: dict[str, Any] = {}
+    for raw_line in lines:
+        match = re.match(r"^([^:：]{1,60})\s*[:：]\s*(.+)$", raw_line)
+        if not match:
+            continue
+        field_name = _alias_field(match.group(1))
+        if field_name:
+            fact_values[field_name] = match.group(2).strip()
+    apply_fact_fields(result, fact_values, source_file=path.name, source=FieldSource.TXT)
     title: str | None = None
     bullets: dict[int, str] = {}
     title_patterns = [
@@ -111,6 +309,12 @@ def import_txt(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
         result.listing.bullet_points[index - 1] = _merge_field(
             current, _source(value, path.name), f"listing.bullet_points.{index - 1}", result
         )
+    # 只在基础标题字段仍为空时回填别名解析出的标题，避免覆盖人工值。
+    title_value = fact_values.get("title")
+    if title_value and result.title.value in (None, ""):
+        incoming = _source(str(title_value).strip(), path.name)
+        result.title = _merge_field(result.title, incoming, "title", result)
+        result.listing.english_title = _merge_field(result.listing.english_title, incoming, "listing.english_title", result)
     return result
 
 
@@ -268,10 +472,11 @@ def import_zip(zip_path: Path, destination: Path, limits: ImportLimits | None = 
 
     draft = ProductDraft()
     text_files = sorted(destination.rglob("*.txt"))
+    # 所有 TXT 按稳定路径顺序合并，不能只取第一个文件；每个文件仍保留来源审计。
+    for text_path in text_files:
+        draft = import_txt(text_path, draft)
     if len(text_files) > 1:
-        draft.conflicts.append("multiple_txt_files")
-    elif text_files:
-        draft = import_txt(text_files[0], draft)
+        draft.conflicts.append("multiple_txt_files_merged")
     json_files = sorted(destination.rglob("*.json"))
     for json_path in json_files:
         draft = import_json(json_path, draft)
@@ -292,8 +497,6 @@ def import_loose_files(paths: list[Path]) -> ProductDraft:
     image_files = sorted(
         path for path in paths if path.suffix.lower() in ImportLimits().allowed_image_suffixes
     )
-    if len(text_files) > 1:
-        draft.conflicts.append("检测到多个 TXT 文件，请核对合并后的字段")
     for path in text_files:
         draft = import_txt(path, draft)
     for path in json_files:

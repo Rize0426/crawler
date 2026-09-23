@@ -117,10 +117,13 @@ def _asset_values(image_results: list[dict[str, Any]], asset_bundle: dict[str, A
 
     if asset_bundle:
         main_asset = asset_bundle.get("main") or {}
-        main = main_asset.get("public_url") if main_asset.get("ok") else str(SEED_IMAGE.resolve())
-        details = [
+        aggregated = list(asset_bundle.get("detail_images") or asset_bundle.get("banner_images") or [])
+        main = asset_bundle.get("aggregated_main") or (aggregated[0] if aggregated else "")
+        if not main and main_asset.get("ok"):
+            main = main_asset.get("public_url") or main_asset.get("local_path")
+        details = aggregated or [
             item.get("public_url") or item.get("local_path")
-            for item in asset_bundle.get("details", [])
+            for item in [*(asset_bundle.get("all_input_assets") or asset_bundle.get("input_assets") or []), *(asset_bundle.get("details") or [])]
             if item.get("ok") and (item.get("public_url") or item.get("local_path"))
         ]
     else:

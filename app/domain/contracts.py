@@ -135,6 +135,10 @@ class InputAsset(BaseModel):
     processing_requirements: list[str] = Field(default_factory=list)
     valid: bool = True
     warnings: list[str] = Field(default_factory=list)
+    # 上传阶段回填的公网地址，供 Excel 与前端直接复用同一资产结果。
+    public_url: str | None = None
+    public_verified: bool = False
+    white_background: bool = False
 
     @field_validator("role", mode="before")
     @classmethod

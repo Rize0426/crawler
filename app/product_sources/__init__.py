@@ -13,10 +13,14 @@ from app.product_sources.routing import (
     adapter_for_language,
     source_route_for_language,
 )
-from app.product_sources.playwright import (
-    AmazonPlaywrightAdapter,
+from app.product_sources.amazon import AmazonPlaywrightAdapter
+from app.product_sources.registry import default_adapters
+from app.product_sources.taobao import (
+    TaobaoAccessBlocked,
+    TaobaoCollectionError,
+    TaobaoCollectionStatus,
     TaobaoPlaywrightAdapter,
-    default_adapters,
+    ensure_taobao_search_succeeded,
 )
 
 __all__ = [
@@ -31,5 +35,9 @@ __all__ = [
     "source_route_for_language",
     "AmazonPlaywrightAdapter",
     "TaobaoPlaywrightAdapter",
+    "TaobaoAccessBlocked",
+    "TaobaoCollectionError",
+    "TaobaoCollectionStatus",
+    "ensure_taobao_search_succeeded",
     "default_adapters",
 ]

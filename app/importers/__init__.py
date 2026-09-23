@@ -8,9 +8,13 @@ from app.importers.service import (
     import_txt,
     import_zip,
     import_zips,
+    complete_missing_fields,
+    missing_fact_fields,
+    merge_txt_context,
 )
 
 __all__ = [
     "ImportLimits", "apply_vision_form_data", "import_json", "import_loose_files",
-    "import_txt", "import_zip", "import_zips",
+    "import_txt", "import_zip", "import_zips", "merge_txt_context",
+    "complete_missing_fields", "missing_fact_fields",
 ]

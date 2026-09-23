@@ -31,6 +31,7 @@ class PipelineAssetRef(BaseModel):
     role: str
     sku_id: UUID | None = None
     position: int = 0
+    white_background: bool = False
 
 
 class PipelineContext(BaseModel):
@@ -175,7 +176,10 @@ def context_from_product(
         if asset.valid and asset.role.value == "style_reference"
     ]
     input_assets = [
-        PipelineAssetRef(path=Path(asset.path), role=asset.role.value, sku_id=asset.sku_id, position=asset.position)
+        PipelineAssetRef(
+            path=Path(asset.path), role=asset.role.value, sku_id=asset.sku_id,
+            position=asset.position, white_background=asset.white_background,
+        )
         for asset in sorted(draft.assets, key=lambda item: item.position)
         if asset.valid and asset.role.value != "style_reference"
     ]
