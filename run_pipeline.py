@@ -48,17 +48,27 @@ from app.product_sources import (
     source_route_for_language,
 )
 from app.product_utils import (
-    cosine_similarity,
     jaccard_similarity,
     normalize_product,
     percentile_ranks,
 )
 from app.seed import extract_seed_content
+from app.vision.candidate_retrieval import RetrievalIntent, candidate_is_eligible
+from app.vision.image_features import (
+    FEATURE_VERSION,
+    ImageFeatures,
+    aggregate_pairwise_scores,
+    compare_image_sets,
+    extract_image_features,
+    pairwise_similarity,
+)
 from app.validation import raise_for_startup_errors
+from app.vision.contracts import ExternalReferenceUnavailable
 
 
 MIN_TOP_COUNT = 10
-MAX_VISUAL_CANDIDATES = 80
+MAX_VISUAL_CANDIDATES = 30
+MAX_REFERENCE_CANDIDATES = 12
 DETAIL_CANDIDATES = 30
 PHRASE_STOPWORDS = {
     "a", "an", "and", "for", "of", "the", "with", "new", "colorful",
@@ -109,7 +119,7 @@ def build_search_queries(
     language = ImageTextLanguage(language)
     if language == ImageTextLanguage.ZH_CN:
         clauses = [part.strip() for part in re.split(r"[,，|;；：:]", seed_title) if part.strip()]
-        queries = [core_phrase, *clauses[:2], f"{core_phrase} 热销"]
+        queries = [core_phrase, *clauses[:2]]
         return list(dict.fromkeys(query for query in queries if query))[:4]
     queries = [core_phrase]
     core_tokens = set(re.findall(r"[a-z0-9]+", core_phrase.lower()))
@@ -121,8 +131,7 @@ def build_search_queries(
         ]
         if qualifiers:
             queries.append(f"{core_phrase} {' '.join(qualifiers[:3])}")
-    queries.append(f"{core_phrase} best seller")
-    return list(dict.fromkeys(queries))[:4]
+    return list(dict.fromkeys(query for query in queries if "best seller" not in query.lower()))[:4]
 
 
 def is_digital_product(text: str) -> bool:
@@ -232,20 +241,10 @@ def needs_browser_fallback(relevant_count: int, minimum: int = MIN_TOP_COUNT) ->
 
 
 def robust_image_feature(image: Image.Image) -> list[float]:
-    """提取包含颜色分布和空间轮廓的当前轻量图片特征。"""
-    from PIL import ImageFilter, ImageOps
-    rgb = ImageOps.fit(image.convert("RGB"), (32, 32))
-    # 颜色分布
-    colors = [ch / 255.0 for pixel in rgb.getdata() for ch in pixel]
-    # 边缘轮廓空间分布，用于比较任意商品的整体形状和局部结构。
-    gray = rgb.convert("L")
-    edges = gray.filter(ImageFilter.FIND_EDGES)
-    edge_data = [val / 255.0 for val in edges.getdata()]
-    # 直方图
-    hist = rgb.histogram()
-    total_h = sum(hist) or 1
-    norm_hist = [val / total_h for val in hist]
-    return colors + edge_data + norm_hist
+    """兼容旧调用方的统一特征包装，底层统一使用版本化特征。"""
+    features = extract_image_features(image)
+    hash_bits = [float((features.difference_hash >> bit) & 1) for bit in range(64)]
+    return hash_bits + list(features.color_histogram) + list(features.luminance_layout)
 
 
 def mean_seed_vector(paths: list[Path]) -> list[float]:
@@ -266,6 +265,21 @@ def download_robust_vector(url: str, timeout: int = 15) -> list[float] | None:
         req = Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})
         with urlopen(req, timeout=timeout) as resp:
             return robust_image_feature(Image.open(BytesIO(resp.read())))
+    except Exception:
+        return None
+
+
+def download_image_features(url: str, timeout: int = 15) -> ImageFeatures | None:
+    """下载候选单张图片并提取可审计的同版本轻量特征。"""
+
+    from io import BytesIO
+    from urllib.request import Request, urlopen
+
+    try:
+        req = Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "image/*"})
+        with urlopen(req, timeout=timeout) as response:
+            with Image.open(BytesIO(response.read())) as image:
+                return extract_image_features(image)
     except Exception:
         return None
 
@@ -314,23 +328,66 @@ def rank_products(
             + 0.25 * bsr_quality[index]
             + 0.15 * ratings[index]
         )
-        # 初始综合分：市场热度 (60%) + 品类精准度 (30%) + 标题相关度 (10%)
-        item.final_score = 0.60 * item.hot_score + 0.30 * relevance + 0.10 * item.text_similarity
+        # 先用文字/品类门槛隔离异类，再平衡品类、素材丰富度、热度与标题相似度。
+        image_richness = min(len(item.image_urls), 3) / 3
+        local_score = (
+            0.35 * relevance + 0.20 * image_richness
+            + 0.15 * item.hot_score + 0.10 * item.text_similarity
+        ) / 0.80
+        item.final_score = local_score
 
     if use_visuals and products:
-        try:
-            seed_vector = mean_seed_vector(seed_images)
-            candidates = sorted(products, key=lambda item: item.final_score, reverse=True)[:MAX_VISUAL_CANDIDATES]
-            for item in candidates:
-                if not item.image_urls:
-                    continue
-                vector = download_robust_vector(item.image_urls[0])
-                if vector:
-                    item.image_similarity = cosine_similarity(seed_vector, vector)
-                    # 加入视觉布局特征，降低仅凭关键词混入异类商品的概率。
-                    item.final_score = 0.85 * item.final_score + 0.15 * item.image_similarity
-        except Exception as err:
-            print(f"[!] 图片向量相似度计算提示: {err}")
+        seed_features: list[ImageFeatures] = []
+        seed_failures: list[dict[str, str]] = []
+        for path in seed_images:
+            try:
+                with Image.open(path) as image:
+                    seed_features.append(extract_image_features(image))
+            except Exception as error:
+                seed_failures.append({"path": str(path), "reason": str(error)[:300]})
+        candidates = sorted(products, key=lambda item: item.final_score, reverse=True)[:MAX_VISUAL_CANDIDATES]
+        for item in candidates:
+            pair_audit: list[dict[str, Any]] = []
+            candidate_features: list[tuple[str, ImageFeatures]] = []
+            image_failures: list[dict[str, str]] = []
+            for url in item.image_urls[:MAX_REFERENCE_CANDIDATES]:
+                feature = download_image_features(url)
+                if feature is None:
+                    image_failures.append({"url": url, "reason": "download_or_feature_failed"})
+                else:
+                    candidate_features.append((url, feature))
+            if seed_features and candidate_features:
+                scores: list[float] = []
+                for seed_index, seed_feature in enumerate(seed_features, 1):
+                    for url, candidate_feature in candidate_features:
+                        score = pairwise_similarity(seed_feature, candidate_feature)
+                        scores.append(score)
+                        pair_audit.append({
+                            "seed_index": seed_index, "candidate_url": url,
+                            "score": round(score, 6), "feature_version": FEATURE_VERSION,
+                        })
+                aggregate = aggregate_pairwise_scores(scores, top_k=3)
+                item.image_similarity = float(aggregate["score"])
+                item.image_similarity_max = float(aggregate["max_score"])
+                item.image_similarity_top_k_mean = float(aggregate["top_k_mean"])
+                item.image_similarity_pair_count = int(aggregate["pair_count"])
+                item.image_similarity_feature_version = FEATURE_VERSION
+                # 未成功提取视觉分数时不补 0，避免把数据失败伪装成不相似。
+                item.final_score = 0.80 * local_score + 0.20 * item.image_similarity
+            item.image_similarity_audit = {
+                "feature_version": FEATURE_VERSION,
+                "aggregation": "max_plus_top3_mean",
+                "max_score": item.image_similarity_max,
+                "top_k_mean": item.image_similarity_top_k_mean,
+                "score": item.image_similarity,
+                "pair_count": item.image_similarity_pair_count,
+                "candidate_image_count": len(candidate_features),
+                "candidate_image_failure_count": len(image_failures),
+                "seed_image_count": len(seed_features),
+                "seed_image_failures": seed_failures,
+                "image_failures": image_failures,
+                "pairs": pair_audit,
+            }
 
     for item in products:
         item.confidence = "high: verified amazon public signals (sales/reviews/rating/visual)"
@@ -458,6 +515,16 @@ def run(args: argparse.Namespace, context: PipelineContext | None = None) -> int
     core_phrase = extract_core_phrase(seed["title"], language)
     queries = build_search_queries(core_phrase, seed["title"], language)
     seed_is_digital = is_digital_product(" ".join(seed.values()))
+    retrieval_intent = RetrievalIntent.from_listing(
+        core_phrase, seed["title"], seed.get("search_terms", ""), language,
+    )
+    queries = list(dict.fromkeys([*queries, *retrieval_intent.queries()]))[:12]
+    is_eligible = lambda item: candidate_is_eligible(
+        item, retrieval_intent,
+        strict_match=lambda candidate, query: strict_relevance(
+            candidate, query, seed_is_digital=seed_is_digital, language=language,
+        ),
+    )
     sample_images = pipeline_context.seed_images
     asset_guide = pipeline_context.asset_guide_path.read_text(encoding="utf-8-sig")
     prompt_template = pipeline_context.image_prompt_path.read_text(encoding="utf-8-sig")
@@ -465,26 +532,41 @@ def run(args: argparse.Namespace, context: PipelineContext | None = None) -> int
 
     print(f"[1/8] {route.source.value} 检索：{core_phrase}", flush=True)
     es_raw: list[dict[str, Any]] = []
+    ecom_query_audit: list[dict[str, Any]] = []
     if args.products_json:
         source_path = Path(args.products_json)
         if not source_path.is_absolute():
             source_path = ROOT / source_path
         es_raw = json.loads(source_path.read_text(encoding="utf-8-sig"))
     elif route.source == ProductSourceKind.AMAZON and not args.offline:
-        try:
-            es_raw = fetch_es_candidates(args.es_url, core_phrase)
-        except Exception as error:
-            issues.append({"stage": "elasticsearch", "error": str(error)[:1200]})
-    es_relevant = [
-        item for item in es_raw
-        if strict_relevance(item, core_phrase, seed_is_digital=seed_is_digital, language=language)
-    ]
+        for query in queries:
+            started_at = datetime.now().astimezone().isoformat()
+            try:
+                found = fetch_es_candidates(args.es_url, query)
+                es_raw.extend(found)
+                ecom_query_audit.append({
+                    "source": "amazon_es", "query": query, "started_at": started_at,
+                    "finished_at": datetime.now().astimezone().isoformat(), "count": len(found),
+                    "status": "success", "error": None,
+                })
+            except Exception as error:
+                ecom_query_audit.append({
+                    "source": "amazon_es", "query": query, "started_at": started_at,
+                    "finished_at": datetime.now().astimezone().isoformat(), "count": 0,
+                    "status": "failed", "error": str(error)[:1200],
+                })
+        if ecom_query_audit and not any(item["status"] == "success" for item in ecom_query_audit):
+            issues.append({"stage": "elasticsearch", "error": "All candidate queries failed"})
+    es_relevant = [item for item in es_raw if is_eligible(item)]
     save_json(output_dir / "es_candidates.json", es_raw)
     save_json(output_dir / "es_relevant.json", es_relevant)
+    save_json(output_dir / "ecom_query_audit.json", ecom_query_audit)
+    save_json(output_dir / "all_candidates.json", es_raw)
 
     browser_used = needs_browser_fallback(len(dedupe_products(es_relevant)))
     browser_audits: list[dict[str, Any]] = []
     browser_relevant: list[dict[str, Any]] = []
+    browser_source_raw: list[dict[str, Any]] = []
     if browser_used and route.source == ProductSourceKind.AMAZON and not args.offline:
         print("[2/8] Amazon 内网不足 10 条，自动启动本机浏览器搜索", flush=True)
         try:
@@ -492,10 +574,8 @@ def run(args: argparse.Namespace, context: PipelineContext | None = None) -> int
                 output_dir, queries, details=0, pages=args.browser_pages, headed=args.headed
             )
             browser_audits.append(search_audit)
-            browser_relevant = [
-                item for item in browser_raw
-                if strict_relevance(item, core_phrase, seed_is_digital=seed_is_digital, language=language)
-            ]
+            browser_source_raw.extend(browser_raw)
+            browser_relevant = [item for item in browser_raw if is_eligible(item)]
             preliminary_raw = dedupe_products([*es_relevant, *browser_relevant])
             preliminary_products = [normalize_product(item) for item in preliminary_raw]
             preliminary_ranked = rank_products(
@@ -515,7 +595,8 @@ def run(args: argparse.Namespace, context: PipelineContext | None = None) -> int
                 headed=args.headed,
             )
             browser_audits.append(detail_audit)
-            browser_relevant = enriched
+            browser_source_raw.extend(enriched)
+            browser_relevant = dedupe_products([*browser_relevant, *[item for item in enriched if is_eligible(item)]])
         except Exception as error:
             issues.append({"stage": "browser_fallback", "error": str(error)[:1200]})
     elif route.source == ProductSourceKind.TAOBAO and not args.products_json and not args.offline:
@@ -529,10 +610,8 @@ def run(args: argparse.Namespace, context: PipelineContext | None = None) -> int
             ))
             browser_audits.append(search_result.audit)
             taobao_raw = dedupe_products(search_result.records)
-            browser_relevant = [
-                item for item in taobao_raw
-                if strict_relevance(item, core_phrase, seed_is_digital=seed_is_digital, language=language)
-            ]
+            browser_source_raw.extend(taobao_raw)
+            browser_relevant = [item for item in taobao_raw if is_eligible(item)]
             preliminary_ranked = rank_products(
                 [normalize_product(item) for item in browser_relevant],
                 seed["title"], core_phrase, sample_images,
@@ -549,19 +628,46 @@ def run(args: argparse.Namespace, context: PipelineContext | None = None) -> int
                     limit=len(detail_raw), headed=args.headed,
                 ))
                 browser_audits.append(detail_result.audit)
-                browser_relevant = detail_result.records
+                browser_source_raw.extend(detail_result.records)
+                browser_relevant = [item for item in detail_result.records if is_eligible(item)]
         except Exception as error:
             issues.append({"stage": "taobao_playwright", "error": str(error)[:1200]})
     else:
         print("[2/8] 候选足够或离线模式，不启动浏览器", flush=True)
 
+    if route.source == ProductSourceKind.AMAZON and not args.offline:
+        detail_pool = dedupe_products([*es_relevant, *browser_relevant])
+        ranked_detail_pool = rank_products(
+            [normalize_product(item) for item in detail_pool], seed["title"], core_phrase,
+            sample_images, use_visuals=False, language=language,
+        )
+        raw_by_key = {str(item.get("id") or item.get("asin") or ""): item for item in detail_pool}
+        detail_raw = [
+            raw_by_key[item.asin] for item in ranked_detail_pool[:DETAIL_CANDIDATES]
+            if item.asin in raw_by_key and raw_by_key[item.asin].get("detail_status") != "success"
+        ]
+        if detail_raw:
+            detail_input = output_dir / "detail_candidates.json"
+            save_json(detail_input, detail_raw)
+            enriched, detail_audit = run_browser_collection(
+                output_dir, queries, products_in=detail_input, details=len(detail_raw),
+                pages=1, headed=args.headed,
+            )
+            browser_audits.append(detail_audit)
+            if enriched:
+                browser_source_raw.extend(enriched)
+                browser_relevant = dedupe_products([*browser_relevant, *[item for item in enriched if is_eligible(item)]])
+
     save_json(output_dir / "browser_audits.json", browser_audits)
     combined_raw = dedupe_products([*es_relevant, *browser_relevant])
-    combined_raw = [
-        item for item in combined_raw
-        if strict_relevance(item, core_phrase, seed_is_digital=seed_is_digital, language=language)
-    ]
+    combined_raw = [item for item in combined_raw if is_eligible(item)]
     save_json(output_dir / "relevant_candidates.json", combined_raw)
+    combined_keys = {str(item.get("id") or item.get("asin") or "") for item in combined_raw}
+    all_raw = dedupe_products([*es_raw, *browser_source_raw])
+    save_json(output_dir / "all_candidates.json", all_raw)
+    save_json(output_dir / "rejected_candidates.json", [
+        item for item in all_raw if str(item.get("id") or item.get("asin") or "") not in combined_keys
+    ])
 
     print("[3/8] 计算当前公开信号 Top 10 与本地图片相似度", flush=True)
     products = [normalize_product(item) for item in combined_raw]
@@ -573,11 +679,37 @@ def run(args: argparse.Namespace, context: PipelineContext | None = None) -> int
         use_visuals=not args.skip_visuals and not args.offline,
         language=language,
     )
-    top_products = ranked[:MIN_TOP_COUNT]
+    top_products = ranked[:max(MIN_TOP_COUNT, min(15, len(ranked)))]
+    raw_by_key = {str(item.get("id") or item.get("asin") or ""): item for item in combined_raw}
+    reference_candidate_pool: list[dict[str, Any]] = []
+    for item in ranked:
+        raw_item = raw_by_key.get(item.asin)
+        if raw_item is None:
+            continue
+        reference_candidate = dict(raw_item)
+        reference_candidate.update({
+            "_retrieval_score": item.final_score,
+            "final_score": item.final_score,
+            "image_similarity": item.image_similarity,
+            "image_similarity_audit": item.image_similarity_audit,
+        })
+        reference_candidate_pool.append(reference_candidate)
+    save_json(output_dir / "reference_candidate_pool.json", reference_candidate_pool)
     write_top_csv(top_products, output_dir / "top10_current_public_signals.csv")
     save_json(output_dir / "top10.json", [asdict(item) for item in top_products])
-    if len(top_products) < MIN_TOP_COUNT:
-        issues.append({"stage": "ranking", "error": f"Only {len(top_products)} strict relevant candidates were available"})
+    save_json(output_dir / "visual_similarity_audit.json", {
+        "feature_version": next((item.image_similarity_feature_version for item in top_products if item.image_similarity_feature_version), None),
+        "seed_images": [str(path.resolve()) for path in sample_images],
+        "seed_boundary": "PipelineContext.seed_images only",
+        "candidates": [
+            {"asin": item.asin, "title": item.title, **(item.image_similarity_audit or {})}
+            for item in top_products
+        ],
+    })
+    save_json(output_dir / "retrieval_intent.json", {
+        **retrieval_intent.__dict__, "language": retrieval_intent.language.value,
+        "queries": retrieval_intent.queries(),
+    })
 
     print("[4/8] 调用 GPT 优化 Listing", flush=True)
     if args.skip_copy or args.offline:
@@ -594,6 +726,7 @@ def run(args: argparse.Namespace, context: PipelineContext | None = None) -> int
     prompt_dir = output_dir / "prompts"
     prompt_dir.mkdir()
     image_results: list[dict[str, Any]] = []
+    external_reference_paths: list[Path] = []
     if args.skip_images or args.offline:
         reference_paths = pipeline_context.reference_images[:3]
     else:
@@ -602,11 +735,22 @@ def run(args: argparse.Namespace, context: PipelineContext | None = None) -> int
 
         reference_paths = ensure_generation_references(
             explicit_paths=pipeline_context.reference_images,
-            candidate_file=output_dir / "top10.json",
+            candidate_file=output_dir / "reference_candidate_pool.json",
             destination=output_dir,
             config=config,
             source=route.source,
+            input_images=sample_images,
         )
+        selection = json.loads((output_dir / "reference_selection.json").read_text(encoding="utf-8"))
+        external_reference_paths = [
+            Path(item["file"])
+            for item in selection.get("selected_sources", [])
+            if isinstance(item, dict) and item.get("candidate_id") and item.get("url")
+        ]
+        if not external_reference_paths:
+            raise ExternalReferenceUnavailable("参考图选择结果中没有有效外部商品图片")
+    if not (args.skip_images or args.offline) and not reference_paths:
+        raise RuntimeError("没有有效外部商品参考图，禁止发起生图请求")
     api_references = [*pipeline_context.seed_images[:1], *reference_paths]
     product_copy = pipeline_context.seed_listing_path.read_text(encoding="utf-8-sig").strip()
     for module in image_modules:
@@ -617,12 +761,16 @@ def run(args: argparse.Namespace, context: PipelineContext | None = None) -> int
         if args.skip_images or args.offline:
             result = {"ok": False, "skipped": True, "error": "Skipped by command option"}
         else:
-            result = generate_detail_image(config, prompt, output_dir / "images" / f"{slot}.jpg", api_references)
+            result = generate_detail_image(
+                config, prompt, output_dir / "images" / f"{slot}.jpg", api_references,
+                external_reference_paths=external_reference_paths,
+            )
         result["slot"] = slot
         image_results.append(result)
         save_json(output_dir / f"{slot}.response.json", result)
         if not result.get("ok") and not result.get("skipped"):
             issues.append({"stage": f"image:{slot}", "error": result.get("error", "unknown image error")})
+            raise RuntimeError(f"图片槽位 {slot} 重试一次后仍失败，流水线中止：{result.get('error', '')}")
 
     facts = load_product_facts(pipeline_context.product_facts_path)
     print("[6/8] 上传商品图片到阿里云 OSS", flush=True)
@@ -666,10 +814,7 @@ def run(args: argparse.Namespace, context: PipelineContext | None = None) -> int
 
     image_complete = len(image_results) == len(image_modules) and all(item.get("ok") for item in image_results)
     detail_success = sum(item.get("detail_status") == "success" for item in combined_raw if canonical_key(item) in {item.parent_asin or item.asin for item in top_products})
-    hard_failure = (
-        len(top_products) < MIN_TOP_COUNT
-        or (not listing_meta.get("ok") and not listing_meta.get("skipped") and not listing_meta.get("fallback"))
-    )
+    hard_failure = not listing_meta.get("ok") and not listing_meta.get("skipped") and not listing_meta.get("fallback")
     report = {
         "status": "completed_with_failures" if hard_failure else "completed",
         "started_at": started.isoformat(),

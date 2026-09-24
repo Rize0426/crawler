@@ -27,7 +27,7 @@ from app.api.service import batch_detail, batch_summaries, product_from_record, 
 from app.api.validation import validate_product
 from app.db.models import (
     ArtifactRecord, AssetRecord, BatchRecord, ImportRecord, ManagedFileRecord,
-    ProductRecord, SingleImageJobRecord, ValidationIssueRecord,
+    PipelineStepRecord, ProductRecord, SingleImageJobRecord, ValidationIssueRecord,
 )
 from app.db.session import get_db
 from app.domain.contracts import BatchStatus, FieldSource, ImageTextLanguage, ProductDraft, ProductStatus, SourceField
@@ -68,6 +68,8 @@ def _single_job_response(db: Session, job: SingleImageJobRecord) -> SingleImageJ
     ).order_by(ManagedFileRecord.created_at)).all()
     snapshot = dict(job.stage_snapshot or {})
     snapshot.pop("selected_reference_paths", None)
+    snapshot.pop("reference_candidate_pool", None)
+    snapshot.pop("reference_candidate_top", None)
     description = snapshot.get("description")
     if isinstance(description, dict):
         route = source_route_for_language(job.image_text_language)
@@ -479,6 +481,21 @@ def retry_product(product_id: UUID, db: Db, user_id: User) -> MessageResponse:
     if not record:
         raise HTTPException(status_code=404, detail="商品不存在")
     _owned_batch(db, record.batch_id, user_id)
+    failed_image_step = db.scalar(select(PipelineStepRecord).where(
+        PipelineStepRecord.product_id == record.id,
+        PipelineStepRecord.name == "generate_images",
+        PipelineStepRecord.status == "failed",
+    ).order_by(PipelineStepRecord.attempt.desc()))
+    exhausted = bool(
+        failed_image_step
+        and (
+            (failed_image_step.error_code == "EXTERNAL_REFERENCE_UNAVAILABLE" and failed_image_step.attempt >= 2)
+            or (failed_image_step.error_code in {"PermanentPipelineError", "IMAGE_GENERATION_FAILED"}
+                and failed_image_step.attempt >= 1)
+        )
+    )
+    if exhausted:
+        raise HTTPException(status_code=409, detail="生图阶段已完成一次重试并终止，不能再次发起")
     ensure_product_transition(ProductStatus(record.status), ProductStatus.QUEUED)
     record.status = ProductStatus.QUEUED.value
     draft = product_from_record(record)
@@ -773,6 +790,12 @@ def retry_single_image_job(
     job = _owned_single_job(db, job_id, user_id)
     if job.status not in {"partial", "failed", "waiting_rate_limit", "completed"}:
         raise HTTPException(status_code=409, detail="当前任务状态不能重试")
+    if (
+        job.error_code == "EXTERNAL_REFERENCE_UNAVAILABLE"
+        and int((job.stage_snapshot or {}).get("external_reference_retry_count") or 0) >= 1
+    ):
+        raise HTTPException(status_code=409, detail="外部商品图获取已完成一次延迟重试，任务已终止")
+    # 人工重试是一轮新的生成请求，每轮仍由底层执行首次请求和最多一次自动重试。
     job.status = "queued"
     job.retry_slot = payload.slot
     job.next_retry_at = None

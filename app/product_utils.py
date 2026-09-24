@@ -35,6 +35,8 @@ def normalize_product(raw: dict[str, Any]) -> Product:
 
     design_extension = raw.get("designExtension") or {}
     pictures = design_extension.get("design_pictures", []) if isinstance(design_extension, dict) else []
+    if not pictures:
+        pictures = raw.get("image_urls") or raw.get("images") or []
     bullets = raw.get("bullet_points") or []
     return Product(
         asin=str(raw.get("id") or raw.get("asin") or ""),
@@ -48,7 +50,9 @@ def normalize_product(raw: dict[str, Any]) -> Product:
         price=parse_price(raw.get("pricing")),
         categories=[str(item) for item in raw.get("categories", []) if item],
         bullet_text=str(raw.get("summary") or "\n".join(str(item) for item in bullets)).strip(),
-        image_urls=[str(item) for item in pictures if item],
+        image_urls=[str(item) for item in (pictures or []) if item] or [
+            str(item) for item in raw.get("image_urls", raw.get("images", [])) if item
+        ],
         scraped_at=str(raw.get("scraped_at") or ""),
         parent_asin=str(raw.get("parent_asin") or ""),
         brand=str(raw.get("brand") or ""),
@@ -86,17 +90,20 @@ def jaccard_similarity(left: str, right: str) -> float:
 
 
 def image_vector(image: Image.Image) -> list[float]:
-    """生成当前轻量颜色布局向量，语义 CLIP 功能留待阶段 3。"""
+    """兼容旧调用方的统一轻量图像向量，维度和版本与公共特征服务一致。"""
 
-    rgb = ImageOps.fit(image.convert("RGB"), (16, 16))
-    layout = [channel / 255.0 for pixel in rgb.getdata() for channel in pixel]
-    histogram = rgb.histogram()
-    total = sum(histogram) or 1
-    return layout + [value / total for value in histogram]
+    from app.vision.image_features import extract_image_features
+
+    features = extract_image_features(image)
+    hash_bits = [float((features.difference_hash >> bit) & 1) for bit in range(64)]
+    return hash_bits + list(features.color_histogram) + list(features.luminance_layout)
 
 
 def cosine_similarity(left: list[float], right: list[float]) -> float:
     """计算两个图片特征向量的余弦相似度。"""
+
+    if len(left) != len(right):
+        raise ValueError(f"图片特征维度不一致: {len(left)} != {len(right)}")
 
     dot = sum(a * b for a, b in zip(left, right))
     left_norm = math.sqrt(sum(value * value for value in left))

@@ -1,0 +1,68 @@
+"""验证批次和单图复用完整候选池及最终参考图来源审计。"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from PIL import Image
+
+from app.vision import reference_service
+
+
+class ReferenceServiceTests(unittest.TestCase):
+    """覆盖完整候选池遍历、商品图门槛和 Top1 审计的一致性。"""
+
+    def test_full_pool_is_available_and_style_images_are_not_product_images(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "run"
+            output.mkdir()
+            external = output / "external.jpg"
+            style = root / "style.jpg"
+            Image.new("RGB", (64, 64), "blue").save(external)
+            Image.new("RGB", (64, 64), "red").save(style)
+            candidates = [
+                {"id": f"ITEM-{index}", "title": f"Model item {index}", "image_urls": [f"https://example.test/{index}.jpg"],
+                 "_retrieval_score": 1.0 - index / 100}
+                for index in range(20)
+            ]
+            candidate_file = output / "reference_candidate_pool.json"
+            candidate_file.write_text(json.dumps(candidates), encoding="utf-8")
+
+            def fake_download(raw_top, _destination, **_kwargs):
+                self.assertEqual(len(raw_top["_reference_candidate_pool"]), 20)
+                raw_top["_reference_selected_images"] = [{
+                    "file": str(external.resolve()), "url": "https://example.test/0.jpg",
+                    "candidate_id": "ITEM-0", "candidate_title": "Model item 0",
+                }]
+                raw_top["_reference_composite_score"] = 0.91
+                raw_top["_reference_visual_score"] = {"score": 0.8}
+                return [external]
+
+            with patch.object(reference_service, "download_reference_candidates", side_effect=fake_download), patch.object(
+                reference_service, "select_generation_references", return_value={"selected_indices": [1]},
+            ):
+                selected = reference_service.ensure_generation_references(
+                    explicit_paths=[style], candidate_file=candidate_file, destination=output,
+                    config={}, input_images=[],
+                )
+
+            self.assertEqual(selected, [style, external])
+            selection = json.loads((output / "reference_selection.json").read_text(encoding="utf-8"))
+            self.assertEqual(selection["external_product_reference_count"], 1)
+            self.assertEqual(selection["selected_sources"][0]["source"], "explicit_style_reference")
+            self.assertEqual(selection["selected_sources"][1]["candidate_id"], "ITEM-0")
+            top1 = json.loads((output / "top1.json").read_text(encoding="utf-8"))
+            self.assertEqual(top1["asin"], "ITEM-0")
+            self.assertEqual(top1["source"], "amazon")
+            self.assertEqual(top1["reference_composite_score"], 0.91)
+            self.assertEqual(top1["valid_reference_image_count"], 1)
+            self.assertEqual(len(top1["reference_selected_images"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

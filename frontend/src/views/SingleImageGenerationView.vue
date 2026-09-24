@@ -14,7 +14,14 @@ const retryingSlot = ref('')
 let events: EventSource | null = null
 let pollTimer = 0
 
-const terminal = computed(() => ['completed', 'partial', 'failed', 'cancelled'].includes(job.value?.status ?? ''))
+const terminalStatuses = ['completed', 'partial', 'failed', 'cancelled']
+const terminal = computed(() => terminalStatuses.includes(job.value?.status ?? ''))
+const hasFailedImage = computed(() => job.value?.result.images?.some((item) => !item.ok) ?? false)
+const canRetryWholeJob = computed(() => (
+  job.value?.status === 'failed'
+  && !hasFailedImage.value
+  && job.value.error_code !== 'EXTERNAL_REFERENCE_UNAVAILABLE'
+))
 const progress = computed(() => Number(job.value?.stage_snapshot.progress ?? (terminal.value ? 100 : 0)))
 const statusLabel: Record<string, string> = {
   queued: '排队中', recognizing: '识别商品', waiting_rate_limit: '等待视觉服务', collecting: '采集参考素材',
@@ -22,10 +29,13 @@ const statusLabel: Record<string, string> = {
   completed: '已完成', partial: '部分完成', failed: '失败', cancelled: '已取消',
 }
 const slotLabels: Record<string, string> = {
+  '00_product_main_plain': '纯白商品主图',
+  '00_product_main_text': '图文商品主图',
   '01_lifestyle_atmosphere': '生活方式', '02_detail_closeup': '细节特写',
   '03_features_function': '卖点功能', '04_dimensions_specs': '尺寸规格',
 }
 const slots = Object.keys(slotLabels)
+const productMainSlots = new Set(['00_product_main_plain', '00_product_main_text'])
 const inputFile = computed(() => job.value?.files.find((item) => item.kind === 'input'))
 const referenceFiles = computed(() => job.value?.files.filter((item) => item.kind === 'reference') ?? [])
 
@@ -49,7 +59,9 @@ function connectEvents(id: string) {
   window.clearInterval(pollTimer)
   events = new EventSource(`/api/v1/single-image-jobs/${id}/events`)
   events.addEventListener('job', (event) => {
-    job.value = JSON.parse((event as MessageEvent).data) as SingleImageJob
+    const nextJob = JSON.parse((event as MessageEvent).data) as SingleImageJob
+    job.value = nextJob
+    if (terminalStatuses.includes(nextJob.status)) events?.close()
   })
   events.onerror = () => {
     events?.close()
@@ -164,10 +176,10 @@ onBeforeUnmount(() => {
     <template v-else>
       <section class="job-strip">
         <div><span>当前阶段</span><strong>{{ statusLabel[job.status] ?? job.status }}</strong></div>
-        <div><span>生成结果</span><strong>{{ job.result.images_ok ?? 0 }} / 4</strong></div>
+        <div><span>生成结果</span><strong>{{ job.result.images_ok ?? 0 }} / {{ slots.length }}</strong></div>
         <div><span>参考商品</span><strong>{{ job.stage_snapshot.top1?.title || '-' }}</strong></div>
         <el-button v-if="!terminal" :icon="Square" type="danger" plain @click="cancel">取消</el-button>
-        <el-button v-else-if="job.status === 'failed' || job.status === 'waiting_rate_limit'" :icon="RotateCcw" :loading="retryingSlot === '*'" @click="retry()">重新入队</el-button>
+        <el-button v-else-if="canRetryWholeJob" :icon="RotateCcw" :loading="retryingSlot === '*'" @click="retry()">重试任务</el-button>
       </section>
       <el-progress :percentage="progress" :status="job.status === 'failed' ? 'exception' : job.status === 'completed' ? 'success' : undefined" />
       <el-alert v-if="job.status === 'waiting_rate_limit'" title="视觉服务限流，任务将自动重试" type="warning" show-icon :closable="false"><template #default>第 {{ job.retry_count }} 次等待 · {{ job.next_retry_at ? new Date(job.next_retry_at).toLocaleString() : '' }}</template></el-alert>
@@ -179,19 +191,20 @@ onBeforeUnmount(() => {
       </section>
 
       <section class="single-results">
-        <article v-for="slot in slots" :key="slot" class="result-item">
+        <article v-for="slot in slots" :key="slot" class="result-item" :class="{ 'is-square': productMainSlots.has(slot) }">
           <header><strong>{{ slotLabels[slot] }}</strong><el-tag v-if="fileFor(slot)" size="small" :type="fileFor(slot)?.public_verified ? 'success' : 'info'">{{ fileFor(slot)?.public_verified ? '公网' : '本地' }}</el-tag></header>
           <div class="result-media">
             <img v-if="fileFor(slot)" :src="fileFor(slot)!.url" :alt="slotLabels[slot]" />
+            <div v-else-if="!terminal" class="result-pending"><LoaderCircle :size="24" class="spinning" /></div>
             <div v-else-if="resultFor(slot)?.error" class="result-error"><span>{{ resultFor(slot)?.error }}</span></div>
-            <div v-else class="result-pending"><LoaderCircle :size="24" :class="{ spinning: !terminal }" /></div>
+            <div v-else class="result-error"><span>{{ job.status === 'cancelled' ? '任务已取消' : '生成已停止' }}</span></div>
           </div>
           <footer>
             <template v-if="fileFor(slot)">
               <el-button :icon="Clipboard" circle title="复制 URL" @click="copyUrl(fileFor(slot)!)" />
               <el-button :icon="Download" circle title="下载原图" tag="a" :href="`${fileFor(slot)!.url}?download=true`" />
             </template>
-            <el-button v-if="terminal" :icon="RotateCcw" circle title="重试此图片" :loading="retryingSlot === slot" @click="retry(slot)" />
+            <el-button v-if="terminal && resultFor(slot)?.ok === false" :icon="RotateCcw" circle title="重试此图片" :loading="retryingSlot === slot" @click="retry(slot)" />
           </footer>
         </article>
       </section>

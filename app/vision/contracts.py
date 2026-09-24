@@ -12,3 +12,8 @@ class VisionRateLimited(RuntimeError):
         super().__init__(message)
         self.retry_after = max(1.0, min(float(retry_after), 3600.0))
 
+
+class ExternalReferenceUnavailable(RuntimeError):
+    """候选池耗尽仍无可用外部商品图，允许任务层延迟重试一次。"""
+
+    code = "EXTERNAL_REFERENCE_UNAVAILABLE"

@@ -94,7 +94,7 @@ class PipelineLogicTests(unittest.TestCase):
     def test_image_prompt_template_hash_is_fixed(self) -> None:
         self.assertEqual(
             hashlib.sha256(IMAGE_PROMPT.read_bytes()).hexdigest(),
-            "eac316da62dd60bf31eee0d5de3a031c49a024980d264d6cdaf1f2d0dc76b09e",
+            "924926fa80c10aae87154ebe735b3e1c3ff92f46d539087726f2d2bbb5cd588c",
         )
 
     def test_image_prompt_template_is_selected_by_language(self) -> None:
@@ -216,7 +216,7 @@ class PipelineLogicTests(unittest.TestCase):
             "travel bottle", "Northwind Travel Bottle, Stainless Steel Drinkware"
         )
         self.assertIn("travel bottle stainless steel drinkware", queries)
-        self.assertEqual(queries[-1], "travel bottle best seller")
+        self.assertTrue(all("best seller" not in query for query in queries))
 
     def test_strict_relevance_requires_all_core_tokens(self) -> None:
         self.assertTrue(run_pipeline.strict_relevance({"title": "Insulated Travel Bottle"}, "travel bottle"))
@@ -292,15 +292,129 @@ class PipelineLogicTests(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "result.jpg"
+            reference = Path(directory) / "reference.jpg"
+            Image.new("RGB", (32, 32), "blue").save(reference)
             with patch.object(image_generation, "http_multipart_json", return_value={"data": [{"b64_json": encoded}]}), patch.object(image_generation, "http_json") as json_request:
                 result = run_pipeline.generate_detail_image(
-                    config, "prompt", output, [Path(directory) / "reference.jpg"]
+                    config, "prompt", output, [reference], external_reference_paths=[reference]
                 )
             self.assertTrue(result["ok"])
             self.assertEqual(result["route"], "/images/edits")
-            self.assertEqual(result["reference_mode"], "input_images")
+            self.assertEqual(result["reference_mode"], "external_reference_edit")
             self.assertTrue(output.is_file())
             json_request.assert_not_called()
+
+    def test_image_generation_rejects_empty_external_references(self) -> None:
+        """没有有效外部商品图时不得调用任何生图接口。"""
+        config = {
+            "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
+            "AIHUB_IMAGE_API_KEY": "test-key",
+            "AIHUB_TEXT_MODEL": "gpt-main",
+            "AIHUB_IMAGE_MODEL": "gpt-image-test",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(image_generation, "http_multipart_json") as edits, patch.object(
+                image_generation, "http_json",
+            ) as json_request:
+                result = image_generation.generate_detail_image(
+                    config, "prompt", Path(directory) / "result.jpg", [], external_reference_paths=[],
+                )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["attempts"], 0)
+        edits.assert_not_called()
+        json_request.assert_not_called()
+
+    def test_failed_edits_retry_once_without_prompt_only_route(self) -> None:
+        """编辑接口总调用不超过两次，并且失败不回退 generations/Responses。"""
+        config = {
+            "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
+            "AIHUB_IMAGE_API_KEY": "test-key",
+            "AIHUB_TEXT_MODEL": "gpt-main",
+            "AIHUB_IMAGE_MODEL": "gpt-image-test",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            reference = Path(directory) / "reference.jpg"
+            Image.new("RGB", (32, 32), "blue").save(reference)
+            with patch.object(image_generation, "http_multipart_json", side_effect=RuntimeError("upstream down")) as edits, patch.object(
+                image_generation, "http_json",
+            ) as json_request:
+                result = image_generation.generate_detail_image(
+                    config, "prompt", Path(directory) / "result.jpg", [reference],
+                    external_reference_paths=[reference],
+                )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["attempts"], 2)
+        self.assertEqual(edits.call_count, 2)
+        json_request.assert_not_called()
+
+    def test_local_input_image_does_not_satisfy_external_reference_gate(self) -> None:
+        """本地输入主图不能因未声明来源而被当作外部商品参考图。"""
+        config = {
+            "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
+            "AIHUB_IMAGE_API_KEY": "test-key",
+            "AIHUB_TEXT_MODEL": "gpt-main",
+            "AIHUB_IMAGE_MODEL": "gpt-image-test",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            input_image = Path(directory) / "input.jpg"
+            Image.new("RGB", (32, 32), "blue").save(input_image)
+            with patch.object(image_generation, "http_multipart_json") as edits:
+                result = image_generation.generate_detail_image(
+                    config, "prompt", Path(directory) / "result.jpg", [input_image],
+                )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["attempts"], 0)
+        edits.assert_not_called()
+
+    def test_product_main_image_uses_only_uploaded_input(self) -> None:
+        """独立商品主图请求只能上传用户输入图，并用白色适配非标准尺寸输出。"""
+
+        image_buffer = BytesIO()
+        Image.new("RGB", (32, 16), "red").save(image_buffer, format="PNG")
+        encoded = base64.b64encode(image_buffer.getvalue()).decode("ascii")
+        config = {
+            "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
+            "AIHUB_IMAGE_API_KEY": "test-key",
+            "AIHUB_TEXT_MODEL": "gpt-main",
+            "AIHUB_IMAGE_MODEL": "gpt-image-test",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            input_image = root / "input.jpg"
+            unrelated_reference = root / "downloaded-reference.jpg"
+            output = root / "product-main.jpg"
+            Image.new("RGB", (32, 32), "blue").save(input_image)
+            Image.new("RGB", (32, 32), "green").save(unrelated_reference)
+            with patch.object(
+                image_generation, "http_multipart_json", return_value={"data": [{"b64_json": encoded}]},
+            ) as edits:
+                result = image_generation.generate_product_main_image(
+                    config, "prompt", output, input_image,
+                )
+
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["reference_mode"], "input_main_only")
+            self.assertEqual(edits.call_args.kwargs["files"], [("image[]", input_image)])
+            self.assertEqual(edits.call_args.kwargs["fields"]["size"], "1024x1024")
+            self.assertNotIn(unrelated_reference, [item[1] for item in edits.call_args.kwargs["files"]])
+            with Image.open(output) as generated:
+                self.assertEqual(generated.size, image_generation.PRODUCT_MAIN_OUTPUT_SIZE)
+                self.assertEqual(generated.getpixel((0, 0)), (255, 255, 255))
+            self.assertLess(output.stat().st_size, image_generation.PRODUCT_MAIN_MAX_BYTES)
+
+    def test_product_main_prompt_has_three_minimal_white_sections(self) -> None:
+        """新主图提示词必须固定三段白底构图，并让可见文案跟随任务语言。"""
+
+        plain = image_generation.plain_product_main_image_prompt("太空火箭", "桌面摆件")
+        chinese = image_generation.product_main_image_prompt("太空火箭", "桌面摆件", "zh-CN")
+        english = image_generation.product_main_image_prompt("Space Rocket", "Desktop decor", "en")
+        for marker in ("顶部", "主要构成颜色", "中间区域至少占画面 80%", "背景限定为纯白色", "底部"):
+            self.assertIn(marker, chinese)
+        self.assertIn("整张画布必须是纯白色背景", plain)
+        self.assertIn("不得出现文字", plain)
+        self.assertIn("唯一视觉依据", chinese)
+        self.assertIn("所有可见文案必须使用简体中文", chinese)
+        self.assertIn("All visible copy must be in English", english)
 
     def test_excel_mapping_uses_local_paths_and_listing(self) -> None:
         listing = {

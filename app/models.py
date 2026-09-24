@@ -30,6 +30,11 @@ class Product:
     sponsored: bool = False
     text_similarity: float = 0.0
     image_similarity: float | None = None
+    image_similarity_max: float | None = None
+    image_similarity_top_k_mean: float | None = None
+    image_similarity_pair_count: int = 0
+    image_similarity_feature_version: str | None = None
+    image_similarity_audit: dict | None = None
     hot_score: float = 0.0
     final_score: float = 0.0
     confidence: str = "low"

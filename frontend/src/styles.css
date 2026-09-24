@@ -148,6 +148,7 @@ button, input, textarea { font: inherit; }
 .result-item > header { border-bottom: 1px solid #e4e9eb; }
 .result-item > footer { justify-content: flex-end; border-top: 1px solid #e4e9eb; }
 .result-media { position: relative; width: 100%; aspect-ratio: 16 / 9; overflow: hidden; background: #edf1f2; }
+.result-item.is-square .result-media { aspect-ratio: 1; }
 .result-media img { width: 100%; height: 100%; object-fit: contain; }
 .result-pending, .result-error { display: grid; width: 100%; height: 100%; place-items: center; padding: 20px; color: #738189; text-align: center; }
 .result-error { color: #b83d3d; font-size: 12px; overflow-wrap: anywhere; }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -10,49 +11,104 @@ from app.importers.vision import select_generation_references
 from app.io_utils import save_json
 from app.product_sources import ProductSourceKind
 from app.product_utils import normalize_product
-from app.single_image_generation.workflow import (
+from app.vision.contracts import ExternalReferenceUnavailable
+from app.vision.reference_download import (
     REFERENCE_COUNT,
-    _select_diverse_reference_indices,
     download_reference_candidates,
+    select_diverse_reference_indices as _select_diverse_reference_indices,
 )
 
 
 def ensure_generation_references(
     *, explicit_paths: list[Path], candidate_file: Path, destination: Path, config: dict[str, str],
     source: ProductSourceKind | str = ProductSourceKind.AMAZON,
+    input_images: list[Path] | None = None,
 ) -> list[Path]:
-    """优先使用用户风格图，否则从当前商品 Top1 的完整图片集中筛选。"""
+    """组合合格外部商品图；显式风格图仅作为补充，不替代商品来源门槛。"""
 
-    if explicit_paths:
-        selected = explicit_paths[:REFERENCE_COUNT]
-        save_json(destination / "reference_selection.json", {
-            "selection_mode": "user_style_reference",
-            "selected_files": [str(path.resolve()) for path in selected],
-        })
-        return selected
     if not candidate_file.is_file():
-        raise RuntimeError("缺少候选商品数据，无法自动补齐参考图")
+        destination.mkdir(parents=True, exist_ok=True)
+        save_json(destination / "reference_downloads.json", {
+            "attempted_candidates": [], "valid_external_image_count": 0,
+            "target_count": REFERENCE_COUNT, "selected_images": [],
+            "failures": [{"reason": "missing_candidate_file", "path": str(candidate_file)}],
+        })
+        raise ExternalReferenceUnavailable("缺少候选商品数据，无法自动补齐外部商品参考图")
     candidates: list[dict[str, Any]] = json.loads(candidate_file.read_text(encoding="utf-8"))
-    # 不再只按原始 URL 数量挑一个商品；下载服务会依次验证尺寸、响应和视觉
-    # 重复，并在当前候选不足三张时继续尝试候选池中的下一名。
-    top = next((item for item in candidates if normalize_product(item).image_urls), None)
-    if top is None:
-        raise RuntimeError("候选商品没有可下载的参考图片")
+    # 从完整排序池首项开始，确保无图候选也进入耗尽审计。
+    if not candidates:
+        destination.mkdir(parents=True, exist_ok=True)
+        save_json(destination / "reference_downloads.json", {
+            "attempted_candidates": [], "valid_external_image_count": 0,
+            "target_count": REFERENCE_COUNT, "selected_images": [],
+            "failures": [{"reason": "empty_candidate_pool"}],
+        })
+        raise ExternalReferenceUnavailable("候选池为空，无法获取外部商品参考图")
+    top = candidates[0]
     top = dict(top)
     top["_reference_candidate_pool"] = [dict(item) for item in candidates if isinstance(item, dict)]
+    intent_path = candidate_file.parent / "retrieval_intent.json"
+    if intent_path.is_file():
+        intent_data = json.loads(intent_path.read_text(encoding="utf-8"))
+        if isinstance(intent_data, dict):
+            top["_retrieval_intent"] = {
+                key: intent_data.get(key)
+                for key in (
+                    "category_hypotheses", "must_have_terms", "optional_terms", "hard_exclusions",
+                    "approximate_reference_categories", "core_queries", "synonym_queries",
+                    "scenario_queries", "language",
+                )
+            }
     downloaded = download_reference_candidates(
-        top, destination / "reference_candidates", source=source,
+        top, destination / "reference_candidates", source=source, input_images=input_images,
     )
+    count = min(REFERENCE_COUNT, len(downloaded))
     try:
-        selection = select_generation_references(downloaded, config, count=REFERENCE_COUNT)
-        selection["selection_mode"] = "llm_role_coverage"
+        selection = select_generation_references(downloaded, config, count=count)
     except Exception as error:
         selection = {
-            "selected_indices": _select_diverse_reference_indices(downloaded, REFERENCE_COUNT),
+            "selected_indices": _select_diverse_reference_indices(downloaded, count),
             "selection_mode": "local_visual_diversity_fallback",
             "warnings": [f"视觉筛选不可用，已按清晰度和感知差异降级：{str(error)[:300]}"],
         }
-    selected = [downloaded[index - 1] for index in selection["selected_indices"]]
+    selected_product_paths = [downloaded[index - 1] for index in selection["selected_indices"]]
+    selected = list(selected_product_paths)
+    if explicit_paths and selected_product_paths:
+        style_paths = [path for path in explicit_paths if path.is_file() and path not in selected_product_paths]
+        style_paths = style_paths[:min(len(style_paths), REFERENCE_COUNT - 1)]
+        selected_product_paths = selected_product_paths[:REFERENCE_COUNT - len(style_paths)]
+        selected = style_paths + selected_product_paths
+        if style_paths:
+            selection["selection_mode"] = "explicit_style_plus_external_product"
+    selected_external_count = len(selected_product_paths)
     selection["selected_files"] = [str(path.resolve()) for path in selected]
+    source_by_path = {
+        item["file"]: item for item in top.get("_reference_selected_images", [])
+        if isinstance(item, dict) and item.get("file")
+    }
+    selection["selected_sources"] = [
+        source_by_path.get(str(path.resolve()), {"file": str(path.resolve()), "source": "explicit_style_reference"})
+        for path in selected
+    ]
+    selection["external_product_reference_count"] = selected_external_count
+    selected_product_sources = [
+        item for item in selection["selected_sources"]
+        if item.get("candidate_id") and item.get("url")
+    ]
+    top["_reference_selected_images"] = selected_product_sources
+    top1_payload = {
+        **asdict(normalize_product(top)),
+        "source": ProductSourceKind(source).value,
+        "_retrieval_score": top.get("_retrieval_score"),
+        "final_score": top.get("final_score", top.get("_retrieval_score", 0)),
+        "image_similarity": top.get("image_similarity"),
+        "image_similarity_audit": top.get("image_similarity_audit"),
+        "reference_composite_score": top.get("_reference_composite_score"),
+        "reference_visual_score": top.get("_reference_visual_score"),
+        "reference_fallback_reason": top.get("_reference_fallback_reason"),
+        "reference_selected_images": selected_product_sources,
+        "valid_reference_image_count": selected_external_count,
+    }
+    save_json(destination / "top1.json", top1_payload)
     save_json(destination / "reference_selection.json", selection)
     return selected

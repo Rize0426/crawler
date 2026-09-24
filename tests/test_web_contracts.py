@@ -27,6 +27,7 @@ from app.importers.service import import_content_sha256
 from app.pipeline.context import PipelineContext, context_from_product
 from app.pipeline.stages import validate_input
 from app.api import routes as api_routes
+from app.api.schemas import SingleImageRetryRequest
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -142,6 +143,30 @@ class ContractTests(unittest.TestCase):
         response = api_routes._single_job_response(EmptyDb(), job)
         self.assertEqual(response.stage_snapshot["description"]["product_title_zh"], "保温水壶")
         self.assertNotIn("product_title_en", response.stage_snapshot["description"])
+
+    def test_manual_image_retry_is_not_blocked_by_previous_attempt_count(self) -> None:
+        """人工点击重试应重新入队，不把历史自动重试次数当作永久上限。"""
+
+        job = SimpleNamespace(
+            id=uuid4(), status="failed", retry_slot=None, next_retry_at=None,
+            error_code="IMAGE_RETRY_EXHAUSTED", error_message="failed",
+            stage_snapshot={"image_attempt_counts": {"00_product_main_plain": 2}},
+        )
+        db = SimpleNamespace(commit=lambda: None)
+        with patch.object(api_routes, "_owned_single_job", return_value=job), patch.object(
+            api_routes.run_single_image_job, "send",
+        ) as send:
+            response = api_routes.retry_single_image_job(
+                job.id,
+                SingleImageRetryRequest(slot="00_product_main_plain"),
+                db,
+                "test-user",
+            )
+
+        self.assertEqual(response.message, "任务已重新入队")
+        self.assertEqual(job.status, "queued")
+        self.assertEqual(job.retry_slot, "00_product_main_plain")
+        send.assert_called_once_with(str(job.id))
 
     def test_fixture_counts_distinguish_products_and_skus(self) -> None:
         expected = [(1, 1), (1, 2), (3, 4)]

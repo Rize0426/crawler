@@ -27,7 +27,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
-    """运行一次单图任务，并用退出码标识四图是否完整生成。"""
+    """运行一次单图任务，并用退出码标识六图是否完整生成。"""
 
     args = build_parser().parse_args()
     requested_output = Path(args.output_dir).resolve() if args.output_dir else None

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.product_sources import TaobaoCollectionError
 
@@ -18,7 +18,17 @@ from app.assets.oss import OssAssetStore
 from app.config import configured_es_url, load_dotenv, oss_is_configured
 from app.db.models import ManagedFileRecord, SingleImageJobRecord
 from app.db.session import SessionLocal
-from app.generation.images import generate_detail_image, image_prompt, load_image_modules
+from app.generation.images import (
+    PRODUCT_MAIN_PLAIN_SLOT,
+    PRODUCT_MAIN_SLOTS,
+    PRODUCT_MAIN_TEXT_SLOT,
+    generate_detail_image,
+    generate_product_main_image,
+    image_prompt,
+    load_image_modules,
+    plain_product_main_image_prompt,
+    product_main_image_prompt,
+)
 from app.importers.vision import describe_single_product_image, select_generation_references
 from app.io_utils import save_json
 from app.paths import IMAGE_MODULES_CONFIG, ROOT, image_prompt_path
@@ -30,7 +40,7 @@ from app.single_image_generation.workflow import (
     collect_top_product,
     download_reference_candidates,
 )
-from app.vision.contracts import VisionRateLimited
+from app.vision.contracts import ExternalReferenceUnavailable, VisionRateLimited
 
 
 def _utc_now() -> datetime:
@@ -92,41 +102,66 @@ def execute_single_image_job(job_id: UUID) -> None:
 
     with SessionLocal() as db:
         job = db.get(SingleImageJobRecord, job_id)
-        if not job or job.status in {"completed", "cancelled"}:
+        if not job or job.status != "queued":
             return
-        output_dir = Path(job.input_path).resolve().parent.parent
-        input_path = Path(job.input_path).resolve()
-        config = load_dotenv(ROOT / ".env")
-        route = source_route_for_language(job.image_text_language)
-        retry_slot = job.retry_slot
+        advisory_lock_key = None
+        if db.bind and db.bind.dialect.name == "postgresql":
+            lock_key = int.from_bytes(job.id.bytes[:8], byteorder="big", signed=True)
+            if not db.scalar(text("SELECT pg_try_advisory_lock(:key)"), {"key": lock_key}):
+                return
+            advisory_lock_key = lock_key
         try:
+            output_dir = Path(job.input_path).resolve().parent.parent
+            input_path = Path(job.input_path).resolve()
+            config = load_dotenv(ROOT / ".env")
+            route = source_route_for_language(job.image_text_language)
+            retry_slot = job.retry_slot
             snapshot = dict(job.stage_snapshot or {})
             description = snapshot.get("description")
             selected_paths = [Path(value) for value in snapshot.get("selected_reference_paths", [])]
             source = str(snapshot.get("source") or "")
             top1 = snapshot.get("top1") or {}
 
-            if not description or not selected_paths:
+            if not description:
                 _set_stage(db, job, "recognizing", progress=10)
                 description = describe_single_product_image(input_path, config, job.image_text_language)
                 _check_cancelled(db, job)
 
-                _set_stage(db, job, "collecting", progress=30, description=description)
-                raw_top, source, _ = collect_top_product(
-                    description, input_path, output_dir,
-                    es_url=configured_es_url(config), config=config, headed=False,
-                    image_text_language=job.image_text_language,
-                )
+            if not selected_paths:
+                saved_pool = snapshot.get("reference_candidate_pool")
+                saved_top = snapshot.get("reference_candidate_top")
+                if isinstance(saved_pool, list) and isinstance(saved_top, dict):
+                    raw_top = dict(saved_top)
+                    raw_top["_reference_candidate_pool"] = saved_pool
+                    source = str(snapshot.get("source") or "")
+                else:
+                    _set_stage(db, job, "collecting", progress=30, description=description)
+                    raw_top, source, _ = collect_top_product(
+                        description, input_path, output_dir,
+                        es_url=configured_es_url(config), config=config, headed=False,
+                        image_text_language=job.image_text_language,
+                    )
+                    saved_pool = raw_top.get("_reference_candidate_pool", [])
+                    saved_top = {key: value for key, value in raw_top.items() if key != "_reference_candidate_pool"}
+                    job.stage_snapshot = {
+                        **(job.stage_snapshot or {}), "description": description, "source": source,
+                        "reference_candidate_pool": saved_pool, "reference_candidate_top": saved_top,
+                    }
+                    db.commit()
                 _check_cancelled(db, job)
 
                 _set_stage(db, job, "selecting_references", progress=50, description=description, source=source)
                 candidates = download_reference_candidates(
-                    raw_top, output_dir / "reference_candidates", source=route.source,
+                    raw_top, output_dir / "reference_candidates", source=route.source, input_images=[input_path],
                 )
                 # 下载验证可能切换候选，保证运行目录中的 Top1 与任务快照一致。
                 save_json(output_dir / "top1.json", {
                     **asdict(normalize_product(raw_top)), "source": source,
                     "reference_fallback_reason": raw_top.get("_reference_fallback_reason"),
+                    "reference_selected_images": raw_top.get("_reference_selected_images", []),
+                    "reference_composite_score": raw_top.get("_reference_composite_score"),
+                    "reference_visual_score": raw_top.get("_reference_visual_score"),
+                    "valid_reference_image_count": len(raw_top.get("_reference_selected_images", [])),
                 })
                 try:
                     selection = select_generation_references(candidates, config, count=REFERENCE_COUNT)
@@ -138,6 +173,27 @@ def execute_single_image_job(job_id: UUID) -> None:
                         "warnings": [f"视觉筛选不可用，已本地降级：{str(error)[:300]}"],
                     }
                 selected_paths = [candidates[index - 1] for index in selection["selected_indices"]]
+                if not selected_paths:
+                    raise ExternalReferenceUnavailable("没有选择到有效外部商品参考图")
+                source_by_file = {
+                    item.get("file"): item for item in raw_top.get("_reference_selected_images", [])
+                    if isinstance(item, dict) and item.get("file")
+                }
+                selected_sources = [
+                    source_by_file[str(path.resolve())]
+                    for path in selected_paths if str(path.resolve()) in source_by_file
+                ]
+                selection["selected_files"] = [str(path.resolve()) for path in selected_paths]
+                selection["selected_sources"] = selected_sources
+                save_json(output_dir / "reference_selection.json", selection)
+                save_json(output_dir / "top1.json", {
+                    **asdict(normalize_product(raw_top)), "source": source,
+                    "reference_fallback_reason": raw_top.get("_reference_fallback_reason"),
+                    "reference_selected_images": selected_sources,
+                    "reference_composite_score": raw_top.get("_reference_composite_score"),
+                    "reference_visual_score": raw_top.get("_reference_visual_score"),
+                    "valid_reference_image_count": len(selected_sources),
+                })
                 reference_ids = []
                 for index, path in enumerate(selected_paths, 1):
                     reference_ids.append(str(_register_file(db, job, path, kind="reference", slot=str(index)).id))
@@ -145,6 +201,11 @@ def execute_single_image_job(job_id: UUID) -> None:
                     "asin": str(raw_top.get("id") or raw_top.get("asin") or ""),
                     "title": str(raw_top.get("title") or raw_top.get("name") or ""),
                     "source": source,
+                    "reference_fallback_reason": raw_top.get("_reference_fallback_reason"),
+                    "reference_selected_images": selected_sources,
+                    "reference_composite_score": raw_top.get("_reference_composite_score"),
+                    "reference_visual_score": raw_top.get("_reference_visual_score"),
+                    "valid_reference_image_count": len(selected_sources),
                 }
                 job.stage_snapshot = {
                     **(job.stage_snapshot or {}), "description": description, "source": source,
@@ -156,27 +217,70 @@ def execute_single_image_job(job_id: UUID) -> None:
             _check_cancelled(db, job)
             _set_stage(db, job, "generating", progress=65)
             template = image_prompt_path(job.image_text_language).read_text(encoding="utf-8-sig")
-            modules = load_image_modules(IMAGE_MODULES_CONFIG)
+            modules = [
+                {"slot": PRODUCT_MAIN_PLAIN_SLOT},
+                {"slot": PRODUCT_MAIN_TEXT_SLOT},
+                *load_image_modules(IMAGE_MODULES_CONFIG),
+            ]
             if retry_slot:
-                modules = [module for module in modules if module["slot"] == retry_slot]
-                if not modules:
+                retry_index = next(
+                    (index for index, module in enumerate(modules) if module["slot"] == retry_slot),
+                    None,
+                )
+                if retry_index is None:
                     raise ValueError("待重试的图片槽位不存在")
+                # 从失败槽继续后续未完成项；已有成功结果会在循环中保留并跳过。
+                modules = modules[retry_index:]
             previous = {item.get("slot"): item for item in (job.result or {}).get("images", [])}
+            image_attempts = dict(snapshot.get("image_attempt_counts") or {})
             references = [input_path, *selected_paths]
             prompt_dir = output_dir / "prompts"
             prompt_dir.mkdir(parents=True, exist_ok=True)
             for module in modules:
                 _check_cancelled(db, job)
                 slot = module["slot"]
-                prompt = image_prompt(
-                    module["brief"], str(description[route.product_description_field]), template,
-                    job.image_text_language,
+                if retry_slot and slot != retry_slot and previous.get(slot, {}).get("ok"):
+                    continue
+                is_product_main = slot in PRODUCT_MAIN_SLOTS
+                product_copy = str(description[route.product_description_field]).strip()
+                prompt = (
+                    (
+                        plain_product_main_image_prompt(
+                            str(description[route.title_field]).strip(), product_copy,
+                        )
+                        if slot == PRODUCT_MAIN_PLAIN_SLOT
+                        else product_main_image_prompt(
+                            str(description[route.title_field]).strip(),
+                            product_copy,
+                            job.image_text_language,
+                        )
+                    )
+                    if is_product_main
+                    else image_prompt(
+                        module["brief"], product_copy, template, job.image_text_language,
+                    )
                 )
                 (prompt_dir / f"{slot}.txt").write_text(prompt, encoding="utf-8")
-                response = generate_detail_image(
-                    config, prompt, output_dir / "images" / f"{slot}.jpg", references,
+                response = (
+                    generate_product_main_image(
+                        config,
+                        prompt,
+                        output_dir / "images" / f"{slot}.jpg",
+                        input_path,
+                        retries=1,
+                    )
+                    if is_product_main
+                    else generate_detail_image(
+                        config,
+                        prompt,
+                        output_dir / "images" / f"{slot}.jpg",
+                        references,
+                        retries=1,
+                        external_reference_paths=selected_paths,
+                    )
                 )
                 response["slot"] = slot
+                used_attempts = max(1, int(response.get("attempts") or 1))
                 if response.get("ok") and response.get("output"):
                     file_record = _register_file(db, job, Path(response["output"]), kind="generated", slot=slot)
                     response = {
@@ -190,11 +294,21 @@ def execute_single_image_job(job_id: UUID) -> None:
                     }
                 previous[slot] = response
                 save_json(output_dir / f"{slot}.response.json", response)
+                image_attempts[slot] = int(image_attempts.get(slot) or 0) + used_attempts
                 job.result = {
                     **(job.result or {}), "images": list(previous.values()),
                     "top1": top1, "source": source,
                 }
+                job.stage_snapshot = {**(job.stage_snapshot or {}), "image_attempt_counts": image_attempts}
                 db.commit()
+                if not response.get("ok"):
+                    job.status = "failed"
+                    job.retry_slot = None
+                    job.next_retry_at = None
+                    job.error_code = "IMAGE_RETRY_EXHAUSTED"
+                    job.error_message = f"图片槽位 {slot} 重试一次后仍失败，任务中止：{response.get('error', '')}"[:1000]
+                    db.commit()
+                    return
 
             if job.upload_to_oss:
                 if not oss_is_configured(config):
@@ -216,7 +330,7 @@ def execute_single_image_job(job_id: UUID) -> None:
 
             images = list(previous.values())
             success_count = sum(bool(item.get("ok")) for item in images)
-            expected_count = len(load_image_modules(IMAGE_MODULES_CONFIG))
+            expected_count = len(load_image_modules(IMAGE_MODULES_CONFIG)) + len(PRODUCT_MAIN_SLOTS)
             job.status = "completed" if success_count == expected_count else "partial"
             job.retry_slot = None
             job.next_retry_at = None
@@ -234,7 +348,27 @@ def execute_single_image_job(job_id: UUID) -> None:
             job.error_code = error.code
             job.error_message = str(error)
             db.commit()
-            raise
+        except ExternalReferenceUnavailable as error:
+            retries = int((job.stage_snapshot or {}).get("external_reference_retry_count") or 0)
+            if retries < 1:
+                delay = min(60 * (2 ** retries), 3600)
+                job.status = "waiting_rate_limit"
+                job.stage_snapshot = {
+                    **(job.stage_snapshot or {}),
+                    "stage": "waiting_external_reference",
+                    "external_reference_retry_count": retries + 1,
+                    "retry_reason": str(error)[:1000],
+                }
+                job.retry_count += 1
+                job.next_retry_at = _utc_now() + timedelta(seconds=delay)
+                job.error_code = error.code
+                job.error_message = str(error)[:1000]
+            else:
+                job.status = "failed"
+                job.next_retry_at = None
+                job.error_code = error.code
+                job.error_message = f"单次延迟重试后仍无外部商品参考图，任务中止：{str(error)}"[:1000]
+            db.commit()
         except InterruptedError:
             db.rollback()
         except TaobaoCollectionError as error:
@@ -243,7 +377,14 @@ def execute_single_image_job(job_id: UUID) -> None:
             job.error_message = str(error)[:1000]
             db.commit()
         except Exception as error:
+            images = list((job.result or {}).get("images", []))
             job.status = "failed"
             job.error_code = type(error).__name__[:100]
             job.error_message = str(error)[:1000]
+            job.retry_slot = None
+            job.next_retry_at = None
+            job.result = {**(job.result or {}), "images": images}
             db.commit()
+        finally:
+            if advisory_lock_key is not None:
+                db.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": advisory_lock_key})

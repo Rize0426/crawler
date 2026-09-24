@@ -1,23 +1,30 @@
-"""编排单图识别、Top1 采集、参考图筛选和四图生成。"""
+"""编排单图识别、Top1 采集、参考图筛选和六图生成。"""
 
 from __future__ import annotations
 
 import json
 import re
 import shutil
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime
-from io import BytesIO
 from pathlib import Path
 from typing import Any
-from urllib.request import Request, urlopen
 
-from PIL import Image, ImageOps
+from PIL import Image
 
 from app.config import configured_es_url, load_dotenv, validate_service_config
 from app.domain.contracts import ImageTextLanguage
-from app.generation.images import generate_detail_image, image_prompt, load_image_modules
-from app.http_client import USER_AGENT
+from app.generation.images import (
+    PRODUCT_MAIN_PLAIN_SLOT,
+    PRODUCT_MAIN_SLOTS,
+    PRODUCT_MAIN_TEXT_SLOT,
+    generate_detail_image,
+    generate_product_main_image,
+    image_prompt,
+    load_image_modules,
+    plain_product_main_image_prompt,
+    product_main_image_prompt,
+)
 from app.importers.vision import describe_single_product_image, review_product_candidates, select_generation_references
 from app.io_utils import save_json
 from app.paths import IMAGE_MODULES_CONFIG, ROOT, image_prompt_path
@@ -30,6 +37,17 @@ from app.product_sources import (
     source_route_for_language,
 )
 from app.product_utils import normalize_product
+from app.vision.candidate_retrieval import RetrievalIntent, candidate_is_eligible
+from app.vision.contracts import ExternalReferenceUnavailable
+from app.vision.reference_download import (
+    REFERENCE_COUNT,
+    amazon_original_image_url as _shared_amazon_original_image_url,
+    average_hash as _shared_average_hash,
+    download_reference_candidates as _shared_download_reference_candidates,
+    download_single_reference_candidate as _shared_download_single_reference_candidate,
+    download_single_reference_candidate as _download_single_reference_candidate,
+    select_diverse_reference_indices as _shared_select_diverse_reference_indices,
+)
 from app.validation import raise_for_startup_errors
 from run_pipeline import (
     dedupe_products,
@@ -42,8 +60,6 @@ from run_pipeline import (
 SUPPORTED_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
 DEFAULT_INPUT_DIR = ROOT / "resources" / "single-image-input"
 DEFAULT_OUTPUT_ROOT = ROOT / "output" / "single-image"
-MAX_REFERENCE_CANDIDATES = 12
-REFERENCE_COUNT = 3
 REVIEW_SHORTLIST_COUNT = 24
 REVIEW_DETAIL_COUNT = 12
 
@@ -121,19 +137,7 @@ def _description_queries(
     language: ImageTextLanguage | str = ImageTextLanguage.EN,
 ) -> list[str]:
     """合并精确与参考型检索词，保留所有高价值同义查询。"""
-    route = source_route_for_language(language)
-    suffix = "zh" if route.language == ImageTextLanguage.ZH_CN else "en"
-    queries: list[str] = [str(description.get(route.search_keyword_field) or "").strip()]
-    for key in (route.exact_queries_field, route.reference_queries_field, f"search_queries_{suffix}"):
-        values = description.get(key)
-        if isinstance(values, list):
-            queries.extend(str(value).strip() for value in values)
-    normalized: list[str] = []
-    for query in queries:
-        if not query:
-            continue
-        normalized.extend([query, query.replace("-", " ")])
-    return list(dict.fromkeys(value for value in normalized if value))[:12]
+    return RetrievalIntent.from_description(description, language).queries()
 
 
 def _broad_relevance(
@@ -222,15 +226,22 @@ def _candidate_shortlist(
     language: ImageTextLanguage | str = ImageTextLanguage.EN,
 ) -> list[dict[str, Any]]:
     """合并严格与近似候选，按召回价值排序后保留 LLM 复核短名单。"""
+    intent = RetrievalIntent.from_description(description, language)
+    intent = replace(
+        intent,
+        synonym_queries=tuple(dict.fromkeys((*intent.synonym_queries, *queries))),
+    )
     route = source_route_for_language(language)
-    hard_exclusions = description.get(route.hard_exclusions_field)
-    hard_exclusions = [str(value) for value in hard_exclusions] if isinstance(hard_exclusions, list) else []
     selected: list[dict[str, Any]] = []
     for item in dedupe_products(records):
-        searchable = " ".join([str(item.get("title") or ""), str(item.get("summary") or "")]).lower()
-        if any(term.lower() in searchable for term in hard_exclusions if term.strip()):
+        if not candidate_is_eligible(
+            item, intent,
+            strict_match=lambda candidate, query: strict_relevance(candidate, query, language=language),
+        ):
             continue
-        if any(strict_relevance(item, query, language=language) for query in queries) or _broad_relevance(item, queries, hard_exclusions, language):
+        if any(strict_relevance(item, query, language=language) for query in queries) or _broad_relevance(
+            item, queries, list(intent.hard_exclusions), language,
+        ):
             candidate = dict(item)
             candidate["_retrieval_score"] = round(_candidate_retrieval_score(item, description, queries, language), 6)
             selected.append(candidate)
@@ -279,13 +290,28 @@ def collect_top_product(
     ecom_query_audit: list[dict[str, Any]] = []
     if route.source == ProductSourceKind.AMAZON and es_url:
         for query in llm_queries:
-            found = fetch_es_candidates(es_url, query)
-            indexed.extend(found)
-            ecom_query_audit.append({"query": query, "count": len(found)})
+            started_at = datetime.now().astimezone().isoformat()
+            try:
+                found = fetch_es_candidates(es_url, query)
+                indexed.extend(found)
+                ecom_query_audit.append({
+                    "source": "amazon_es", "query": query, "level": "core_or_alternative",
+                    "started_at": started_at, "finished_at": datetime.now().astimezone().isoformat(),
+                    "count": len(found), "status": "success", "error": None,
+                })
+            except Exception as error:
+                ecom_query_audit.append({
+                    "source": "amazon_es", "query": query, "level": "core_or_alternative",
+                    "started_at": started_at, "finished_at": datetime.now().astimezone().isoformat(),
+                    "count": 0, "status": "failed", "error": str(error)[:500],
+                })
     indexed = dedupe_products(indexed)
     save_json(output_dir / "ecom_query_audit.json", ecom_query_audit)
     preliminary = _candidate_shortlist(indexed, description, llm_queries, language=image_text_language)
     save_json(output_dir / "ecom_shortlist.json", preliminary)
+    selected_keys = {_candidate_key(item) for item in preliminary}
+    save_json(output_dir / "all_candidates.json", indexed)
+    save_json(output_dir / "rejected_candidates.json", [item for item in indexed if _candidate_key(item) not in selected_keys])
     records = _review_candidates(preliminary, description, output_dir, config, "ecom")
     source = "ecom_amazon" if route.source == ProductSourceKind.AMAZON else "taobao"
     save_json(output_dir / "ecom_candidates.json", indexed)
@@ -336,8 +362,14 @@ def collect_top_product(
     if not records:
         # 采集器已经返回脱敏审计；即使没有候选，也要先落盘浏览器启动、验证码或超时原因。
         save_json(output_dir / "collection_audits.json", audits)
+        save_json(output_dir / "reference_downloads.json", {
+            "attempted_candidates": [], "valid_external_image_count": 0,
+            "target_count": REFERENCE_COUNT, "selected_images": [],
+            "candidate_pool_size": len(indexed),
+            "failures": [{"reason": "no_eligible_product_candidates", "query": core_phrase}],
+        })
         source_name = _source_display_name(route.source)
-        raise RuntimeError(f"{source_name}未找到经文本及候选复核的同类商品：{core_phrase}")
+        raise ExternalReferenceUnavailable(f"{source_name}未找到经文本及候选复核的同类商品：{core_phrase}")
 
     if any(item.get("_reference_review_score") is not None for item in records):
         records.sort(key=lambda item: float(item.get("_reference_review_score") or 0), reverse=True)
@@ -386,17 +418,26 @@ def collect_top_product(
             else:
                 records.sort(key=lambda item: float(item.get("_retrieval_score") or 0), reverse=True)
 
-    # 先选择已补全且原始图片集达到最低数量的候选；下载阶段还会继续按实际
-    # 尺寸、HTTP 和视觉去重结果轮换，不能只相信 URL 数量。
-    raw_top = next(
-        (item for item in records if len(normalize_product(item).image_urls) >= REFERENCE_COUNT),
-        records[0],
-    )
+    # 先按综合排名选择首选；有效图不足时由下载器跨合格候选补齐。
+    raw_top = records[0]
     top = normalize_product(raw_top)
-    if _candidate_key(raw_top) != _candidate_key(records[0]):
-        raw_top["_reference_fallback_reason"] = "首选商品详情图不足，改用下一名素材完整的近似商品"
-    # 将已按排名补抓过的候选交给下载阶段；下载器会用实际 accepted 数继续轮换。
+    # 下载器再次执行统一硬排除/最低相关性校验，并记录跨商品拼图来源。
     raw_top["_reference_candidate_pool"] = [dict(item) for item in records]
+    intent = RetrievalIntent.from_description(description, image_text_language)
+    intent = replace(
+        intent, synonym_queries=tuple(dict.fromkeys((*intent.synonym_queries, *llm_queries))),
+    )
+    raw_top["_retrieval_intent"] = {
+        "category_hypotheses": intent.category_hypotheses,
+        "must_have_terms": intent.must_have_terms,
+        "optional_terms": intent.optional_terms,
+        "hard_exclusions": intent.hard_exclusions,
+        "approximate_reference_categories": intent.approximate_reference_categories,
+        "core_queries": intent.core_queries,
+        "synonym_queries": intent.synonym_queries,
+        "scenario_queries": intent.scenario_queries,
+        "language": intent.language,
+    }
 
     save_json(output_dir / "top1.json", {
         **asdict(top), "source": source,
@@ -404,6 +445,7 @@ def collect_top_product(
         "reference_review_score": raw_top.get("_reference_review_score"),
         "reference_review": raw_top.get("_reference_review"),
         "reference_fallback_reason": raw_top.get("_reference_fallback_reason"),
+        "reference_selected_images": raw_top.get("_reference_selected_images", []),
     })
     save_json(output_dir / "collection_audits.json", audits)
     return raw_top, source, audits
@@ -414,136 +456,37 @@ def download_reference_candidates(
     destination: Path,
     *,
     source: ProductSourceKind | str = ProductSourceKind.AMAZON,
+    input_images: list[Path] | None = None,
 ) -> list[Path]:
-    """逐候选下载详情图，以实际可用数量决定是否切换商品。"""
+    """兼容入口，委托给单图与批次共用的外部参考下载服务。"""
 
-    source_kind = ProductSourceKind(source)
-    pool = raw_top.get("_reference_candidate_pool")
-    candidates = [raw_top]
-    if isinstance(pool, list):
-        # raw_top 可能是补抓后挑出的第二名，必须优先尝试它，再按原排名补位。
-        candidates.extend(item for item in pool if isinstance(item, dict))
-    unique_candidates: list[dict[str, Any]] = []
-    seen_keys: set[str] = set()
-    for candidate in candidates:
-        key = _candidate_key(candidate) or f"anonymous-{len(unique_candidates)}"
-        if key not in seen_keys:
-            seen_keys.add(key)
-            unique_candidates.append(candidate)
-
-    all_audits: list[dict[str, Any]] = []
-    for candidate_index, candidate in enumerate(unique_candidates, 1):
-        candidate_destination = destination if candidate_index == 1 else destination / f"candidate_{candidate_index:02d}"
-        audit = _download_single_reference_candidate(candidate, candidate_destination, source_kind)
-        audit["candidate_index"] = candidate_index
-        audit["candidate_id"] = _candidate_key(candidate)
-        all_audits.append(audit)
-        if len(audit["downloaded"]) >= REFERENCE_COUNT:
-            if candidate_index > 1:
-                # 只有最终下载验证通过的候选才是实际 Top1；更新调用方持有的
-                # 原始字典，避免 top1.json、任务快照仍指向失败商品。
-                candidate_pool = raw_top.get("_reference_candidate_pool")
-                raw_top.clear()
-                raw_top.update(candidate)
-                if isinstance(candidate_pool, list):
-                    raw_top["_reference_candidate_pool"] = candidate_pool
-                raw_top["_reference_fallback_reason"] = "前序候选可用参考图不足，按实际下载结果切换候选"
-            save_json(destination.parent / "reference_downloads.json", {
-                "attempted_candidates": all_audits,
-                **audit,
-            })
-            return [Path(path) for path in audit["downloaded"]]
-
-    last = all_audits[-1] if all_audits else {"candidate_url_count": 0, "downloaded": [], "failures": []}
-    save_json(destination.parent / "reference_downloads.json", {
-        "attempted_candidates": all_audits,
-        "candidate_url_count": last.get("candidate_url_count", 0),
-        "downloaded": last.get("downloaded", []),
-        "accepted": last.get("accepted", []),
-        "failures": last.get("failures", []),
-    })
-    total = len(last.get("downloaded", []))
-    raise RuntimeError(f"候选商品均无法提供 {REFERENCE_COUNT} 张可用详情图，最后候选成功下载 {total} 张")
+    return _shared_download_reference_candidates(
+        raw_top, destination, source=source, input_images=input_images,
+        download_one=_download_single_reference_candidate,
+    )
 
 
 def _download_single_reference_candidate(
     raw_top: dict[str, Any], destination: Path, source_kind: ProductSourceKind,
 ) -> dict[str, Any]:
-    """下载一个候选商品并返回可审计的尺寸、去重和网络失败明细。"""
+    """兼容测试和旧调用方的单候选适配，实际实现位于公共参考图层。"""
 
-    product = normalize_product(raw_top)
-    adapter = default_adapters()[source_kind]
-    urls = list(dict.fromkeys(adapter.normalize_image_url(url) for url in product.image_urls))
-    destination.mkdir(parents=True, exist_ok=True)
-    downloaded: list[Path] = []
-    signatures: list[int] = []
-    failures: list[dict[str, Any]] = []
-    accepted: list[dict[str, Any]] = []
-    for index, url in enumerate(urls, 1):
-        if len(downloaded) >= MAX_REFERENCE_CANDIDATES:
-            break
-        target = destination / f"candidate_{index:02d}.jpg"
-        try:
-            request = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "image/*"})
-            with urlopen(request, timeout=30) as response:
-                payload = response.read()
-            with Image.open(BytesIO(payload)) as source:
-                image = source.convert("RGB")
-                width, height = image.size
-                if min(width, height) < 280:
-                    raise ValueError(f"图片尺寸过小：{width}x{height}")
-                signature = _average_hash(image)
-                if any((signature ^ previous).bit_count() <= 4 for previous in signatures):
-                    failures.append({"url": url, "error": "视觉重复图片", "width": width, "height": height})
-                    continue
-                image.save(target, format="JPEG", quality=94)
-            signatures.append(signature)
-            downloaded.append(target)
-            accepted.append({"url": url, "file": str(target.resolve()), "width": width, "height": height})
-        except Exception as error:
-            target.unlink(missing_ok=True)
-            failures.append({"url": url, "error": str(error)[:300]})
-    return {
-        "candidate_url_count": len(urls),
-        "downloaded": [str(path.resolve()) for path in downloaded],
-        "accepted": accepted,
-        "failures": failures,
-    }
+    return _shared_download_single_reference_candidate(raw_top, destination, source_kind)
 
 
 def _amazon_original_image_url(url: str) -> str:
     """移除 Amazon 缩略图尺寸修饰符，优先请求原始分辨率图片。"""
-    return re.sub(r"\._[^./]+_\.(?=[A-Za-z0-9]+(?:\?|$))", ".", str(url).strip())
+    return _shared_amazon_original_image_url(url)
 
 
 def _average_hash(image: Image.Image) -> int:
     """计算轻量感知哈希，用于识别同图不同尺寸或轻微压缩版本。"""
-    gray = ImageOps.fit(image.convert("L"), (8, 8), method=Image.Resampling.LANCZOS)
-    pixels = list(gray.getdata())
-    average = sum(pixels) / len(pixels)
-    value = 0
-    for pixel in pixels:
-        value = (value << 1) | int(pixel >= average)
-    return value
+    return _shared_average_hash(image)
 
 
 def _select_diverse_reference_indices(paths: list[Path], count: int) -> list[int]:
     """视觉服务不可用时按清晰度和感知差异选择互补参考图。"""
-    features: list[tuple[int, int, int]] = []
-    for index, path in enumerate(paths, 1):
-        with Image.open(path) as image:
-            features.append((index, image.width * image.height, _average_hash(image)))
-    first = max(features, key=lambda value: value[1])
-    selected = [first]
-    remaining = [value for value in features if value[0] != first[0]]
-    while remaining and len(selected) < count:
-        next_item = max(
-            remaining,
-            key=lambda value: (min((value[2] ^ chosen[2]).bit_count() for chosen in selected), value[1]),
-        )
-        selected.append(next_item)
-        remaining.remove(next_item)
-    return [value[0] for value in selected]
+    return _shared_select_diverse_reference_indices(paths, count)
 
 
 def run_single_image_generation(
@@ -593,7 +536,7 @@ def run_single_image_generation(
 
     print("[3/5] 下载并识图筛选 3 张生图参考图", flush=True)
     candidates = download_reference_candidates(
-        raw_top, destination / "reference_candidates", source=route.source,
+        raw_top, destination / "reference_candidates", source=route.source, input_images=[input_image],
     )
     # 下载阶段可能按实际可用图数切换候选，重新落盘最终实际使用的 Top1。
     selected_top = normalize_product(raw_top)
@@ -603,6 +546,7 @@ def run_single_image_generation(
         "reference_review_score": raw_top.get("_reference_review_score"),
         "reference_review": raw_top.get("_reference_review"),
         "reference_fallback_reason": raw_top.get("_reference_fallback_reason"),
+        "reference_selected_images": raw_top.get("_reference_selected_images", []),
     })
     try:
         selection = select_generation_references(candidates, config, count=REFERENCE_COUNT)
@@ -615,11 +559,32 @@ def run_single_image_generation(
         }
     selected = [candidates[index - 1] for index in selection["selected_indices"]]
     selection["selected_files"] = [str(path.resolve()) for path in selected]
+    source_by_file = {
+        item.get("file"): item for item in raw_top.get("_reference_selected_images", [])
+        if isinstance(item, dict) and item.get("file")
+    }
+    selected_sources = [source_by_file[str(path.resolve())] for path in selected if str(path.resolve()) in source_by_file]
+    selection["selected_sources"] = selected_sources
     save_json(destination / "reference_selection.json", selection)
+    save_json(destination / "top1.json", {
+        **asdict(selected_top), "source": source,
+        "selection_mode": "llm_reference_value" if raw_top.get("_reference_review_score") is not None else "local_ranking",
+        "reference_review_score": raw_top.get("_reference_review_score"),
+        "reference_review": raw_top.get("_reference_review"),
+        "reference_fallback_reason": raw_top.get("_reference_fallback_reason"),
+        "reference_selected_images": selected_sources,
+        "reference_composite_score": raw_top.get("_reference_composite_score"),
+        "reference_visual_score": raw_top.get("_reference_visual_score"),
+        "valid_reference_image_count": len(selected_sources),
+    })
 
-    print("[4/5] 使用现有提示词模板生成四张图片", flush=True)
+    print("[4/5] 生成两张商品主图和四张详情图", flush=True)
     prompt_template = image_prompt_path(language).read_text(encoding="utf-8-sig")
-    modules = load_image_modules(IMAGE_MODULES_CONFIG)
+    modules = [
+        {"slot": PRODUCT_MAIN_PLAIN_SLOT},
+        {"slot": PRODUCT_MAIN_TEXT_SLOT},
+        *load_image_modules(IMAGE_MODULES_CONFIG),
+    ]
     prompt_dir = destination / "prompts"
     prompt_dir.mkdir()
     results: list[dict[str, Any]] = []
@@ -627,21 +592,46 @@ def run_single_image_generation(
     product_copy = str(description[route.product_description_field]).strip()
     for module in modules:
         slot = module["slot"]
-        prompt = image_prompt(module["brief"], product_copy, prompt_template, language)
+        is_product_main = slot in PRODUCT_MAIN_SLOTS
+        prompt = (
+            (
+                plain_product_main_image_prompt(
+                    str(description[route.title_field]).strip(), product_copy,
+                )
+                if slot == PRODUCT_MAIN_PLAIN_SLOT
+                else product_main_image_prompt(
+                    str(description[route.title_field]).strip(), product_copy, language,
+                )
+            )
+            if is_product_main
+            else image_prompt(module["brief"], product_copy, prompt_template, language)
+        )
         (prompt_dir / f"{slot}.txt").write_text(prompt, encoding="utf-8")
         result = (
             {"ok": False, "skipped": True, "error": "由 --skip-images 跳过生图请求"}
             if skip_images
-            else generate_detail_image(
-                config,
-                prompt,
-                destination / "images" / f"{slot}.jpg",
-                references,
+            else (
+                generate_product_main_image(
+                    config,
+                    prompt,
+                    destination / "images" / f"{slot}.jpg",
+                    input_image,
+                )
+                if is_product_main
+                else generate_detail_image(
+                    config,
+                    prompt,
+                    destination / "images" / f"{slot}.jpg",
+                    references,
+                    external_reference_paths=selected,
+                )
             )
         )
         result["slot"] = slot
         results.append(result)
         save_json(destination / f"{slot}.response.json", result)
+        if not result.get("ok") and not result.get("skipped"):
+            raise RuntimeError(f"图片槽位 {slot} 重试一次后仍失败，任务中止：{result.get('error', '')}")
 
     report = {
         "status": "completed" if all(item.get("ok") for item in results) else ("prepared" if skip_images else "partial"),
@@ -653,6 +643,7 @@ def run_single_image_generation(
         "top1_selection_mode": "llm_reference_value" if raw_top.get("_reference_review_score") is not None else "local_ranking",
         "top1_reference_review": raw_top.get("_reference_review"),
         "selected_references": [str(path.resolve()) for path in selected],
+        "selected_reference_sources": selected_sources,
         "images": results,
         "images_ok": sum(bool(item.get("ok")) for item in results),
         "output_dir": str(destination.resolve()),

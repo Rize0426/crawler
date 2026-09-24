@@ -114,8 +114,9 @@ def classify_images(paths: list[Path]) -> dict[str, Any]:
 
 def select_local_references(paths: list[Path], count: int = 3) -> list[int]:
     """按角色优先级串行选择互补图片，返回 1 开始的序号。"""
-    if len(paths) < count:
-        raise ValueError(f"参考图候选不足：需要 {count} 张，当前 {len(paths)} 张")
+    if not paths:
+        raise ValueError("没有可选择的参考图")
+    count = min(max(int(count), 1), len(paths))
     priority = {"main": 0, "spec_2_image": 1, "detail": 2, "other": 3}
     classified = [(index, classify_image(path)) for index, path in enumerate(paths, 1)]
     classified.sort(key=lambda item: priority.get(item[1]["role"], 9))

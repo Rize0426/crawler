@@ -46,7 +46,7 @@ from app.pipeline.context import context_from_product
 from app.pipeline.stages import collect_candidates, export_product, generate_copy, generate_images, rank_candidates, upload_assets
 from app.settings import get_settings
 from app.worker.broker import broker  # noqa: F401  导入即完成 broker 注册
-from app.vision.contracts import VisionRateLimited
+from app.vision.contracts import ExternalReferenceUnavailable, VisionRateLimited
 
 
 def _utc_now() -> datetime:
@@ -572,11 +572,21 @@ def run_product(product_id: str) -> None:
         product = db.get(ProductRecord, UUID(product_id))
         if not product or product.status in {ProductStatus.COMPLETED.value, ProductStatus.CANCELLED.value}:
             return
+        batch = db.get(BatchRecord, product.batch_id)
+        lock_key = None
+        lock_held = False
         if db.bind and db.bind.dialect.name == "postgresql":
             lock_key = int.from_bytes(product.id.bytes[:8], byteorder="big", signed=True)
             if not db.scalar(text("SELECT pg_try_advisory_lock(:key)"), {"key": lock_key}):
                 return
-        batch = db.get(BatchRecord, product.batch_id)
+            lock_held = True
+
+        def release_product_lock() -> None:
+            nonlocal lock_held
+            if lock_held and lock_key is not None:
+                db.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": lock_key})
+                lock_held = False
+
         step = None
         attempt_record = None
         try:
@@ -602,6 +612,15 @@ def run_product(product_id: str) -> None:
                 ))
                 if existing and existing.status == "succeeded":
                     continue
+                if existing and existing.status == "pending":
+                    deferred_attempt = db.scalar(select(JobAttemptRecord).where(
+                        JobAttemptRecord.step_id == existing.id,
+                        JobAttemptRecord.status == "waiting_rate_limit",
+                        JobAttemptRecord.lease_expires_at > _utc_now(),
+                    ).order_by(JobAttemptRecord.attempt.desc()))
+                    if deferred_attempt is not None:
+                        release_product_lock()
+                        return
                 step = existing or PipelineStepRecord(
                     product_id=product.id, name=stage_name, status="pending",
                     attempt=0, idempotency_key=key, config_version=config_version,
@@ -641,7 +660,7 @@ def run_product(product_id: str) -> None:
                 result = _STAGE_HANDLERS[stage_name](context)
                 if result.status == StepStatus.FAILED:
                     messages = "; ".join(issue.message for issue in result.issues) or "阶段执行失败"
-                    permanent_codes = {"TOP10_INCOMPLETE", "INPUT_FILE_MISSING", "INVALID_IMAGE"}
+                    permanent_codes = {"TOP10_INCOMPLETE", "INPUT_FILE_MISSING", "INVALID_IMAGE", "IMAGE_GENERATION_FAILED"}
                     error_type = PermanentPipelineError if any(issue.code in permanent_codes for issue in result.issues) else RuntimeError
                     raise error_type(messages)
                 _apply_stage_data(db, product, stage_name, result.data)
@@ -660,7 +679,7 @@ def run_product(product_id: str) -> None:
                 step.finished_at = None
             if attempt_record is not None:
                 attempt_record.status = "waiting_rate_limit"
-                attempt_record.lease_expires_at = None
+                attempt_record.lease_expires_at = _utc_now() + timedelta(seconds=error.retry_after)
                 attempt_record.error = {"type": error.code, "message": str(error)[:1000]}
             product.status = ProductStatus.QUEUED.value
             draft = ProductDraft.model_validate(product.draft)
@@ -673,7 +692,54 @@ def run_product(product_id: str) -> None:
                 ).all()]
                 batch.status = aggregate_batch_status(statuses).value
             db.commit()
-            raise
+            release_product_lock()
+            return
+        except ExternalReferenceUnavailable as error:
+            if step is not None and attempt_record is not None and step.name == "generate_images" and step.attempt < 2:
+                retry_at = _utc_now() + timedelta(seconds=60)
+                step.status = "pending"
+                step.error_code = error.code
+                step.error_message = str(error)[:1000]
+                step.finished_at = None
+                attempt_record.status = "waiting_rate_limit"
+                attempt_record.lease_expires_at = retry_at
+                attempt_record.error = {"type": error.code, "message": str(error)[:1000]}
+                product.status = ProductStatus.QUEUED.value
+                draft = ProductDraft.model_validate(product.draft)
+                draft.status = ProductStatus.QUEUED
+                draft.last_error = str(error)[:1000]
+                product.draft = draft.model_dump(mode="json")
+                if batch:
+                    statuses = [ProductStatus(value) for value in db.scalars(
+                        select(ProductRecord.status).where(ProductRecord.batch_id == batch.id)
+                    ).all()]
+                    batch.status = aggregate_batch_status(statuses).value
+                db.commit()
+                release_product_lock()
+                return
+
+            if step is not None:
+                step.status = "failed"
+                step.error_code = error.code
+                step.error_message = f"单次延迟重试后仍无外部商品参考图：{str(error)}"[:1000]
+                step.finished_at = _utc_now()
+            if attempt_record is not None:
+                attempt_record.status = "failed"
+                attempt_record.lease_expires_at = None
+                attempt_record.error = {"type": error.code, "message": str(error)[:1000]}
+            product.status = ProductStatus.FAILED.value
+            draft = ProductDraft.model_validate(product.draft)
+            draft.status = ProductStatus.FAILED
+            draft.last_error = str(error)[:1000]
+            product.draft = draft.model_dump(mode="json")
+            if batch:
+                statuses = [ProductStatus(value) for value in db.scalars(
+                    select(ProductRecord.status).where(ProductRecord.batch_id == batch.id)
+                ).all()]
+                batch.status = aggregate_batch_status(statuses).value
+            db.commit()
+            release_product_lock()
+            return
         except Exception as error:
             # 失败阶段保留错误信息，重试时可从该阶段重新执行，而不是留下 running 孤儿记录。
             if step is not None:
@@ -697,6 +763,7 @@ def run_product(product_id: str) -> None:
                 ).all()]
                 batch.status = aggregate_batch_status(statuses).value
             db.commit()
+            release_product_lock()
             raise
 
         db.refresh(product)
@@ -726,12 +793,18 @@ def run_product(product_id: str) -> None:
             ).all()]
             batch.status = aggregate_batch_status(statuses).value
         db.commit()
+        release_product_lock()
 
 
 @dramatiq.actor(queue_name="maintenance", max_retries=2, min_backoff=5000)
 def recover_stale_jobs() -> int:
     """依据 PostgreSQL 恢复 Redis 丢失的导入、排队任务和过期租约。"""
 
+    try:
+        recover_stale_jobs.send_with_options(delay=15_000)
+    except Exception:
+        # 当前维护轮次仍照常处理；API 重启时还会再次投递扫描任务。
+        pass
     now = _utc_now()
     product_ids: set[UUID] = set()
     import_ids: set[UUID] = set()
@@ -744,6 +817,9 @@ def recover_stale_jobs() -> int:
             SingleImageJobRecord.status == "waiting_rate_limit",
             (SingleImageJobRecord.next_retry_at.is_(None)) | (SingleImageJobRecord.next_retry_at <= now),
         )).all()
+        for job in waiting_single_jobs:
+            job.status = "queued"
+            job.next_retry_at = None
         queued_single_jobs.extend(waiting_single_jobs)
         single_job_ids.update(item.id for item in queued_single_jobs)
         pending_imports = db.scalars(select(ImportRecord).where(ImportRecord.status == "pending")).all()
@@ -758,7 +834,23 @@ def recover_stale_jobs() -> int:
             item.error_message = "解析进程中断，任务已自动重新入队"
             import_ids.add(item.id)
         queued = db.scalars(select(ProductRecord).where(ProductRecord.status == ProductStatus.QUEUED.value)).all()
-        product_ids.update(item.id for item in queued)
+        for product in queued:
+            pending_steps = db.scalars(select(PipelineStepRecord).where(
+                PipelineStepRecord.product_id == product.id,
+                PipelineStepRecord.status == "pending",
+            )).all()
+            deferred = False
+            for step in pending_steps:
+                waiting = db.scalars(select(JobAttemptRecord).where(
+                    JobAttemptRecord.step_id == step.id,
+                    JobAttemptRecord.status == "waiting_rate_limit",
+                    JobAttemptRecord.lease_expires_at.is_not(None),
+                )).all()
+                if any(item.lease_expires_at > now for item in waiting):
+                    deferred = True
+                    break
+            if not deferred:
+                product_ids.add(product.id)
         expired_attempts = db.scalars(select(JobAttemptRecord).where(
             JobAttemptRecord.status == "running",
             JobAttemptRecord.lease_expires_at.is_not(None),
@@ -792,9 +884,9 @@ def recover_stale_jobs() -> int:
     return len(import_ids) + len(product_ids) + len(single_job_ids)
 
 
-@dramatiq.actor(queue_name="single-image", max_retries=5, min_backoff=15000, max_backoff=60000)
+@dramatiq.actor(queue_name="single-image", max_retries=0, min_backoff=15000, max_backoff=60000)
 def run_single_image_job(job_id: str) -> None:
-    """执行可恢复单图任务；限流异常交给 Dramatiq 延迟重试。"""
+    """执行可恢复单图任务；延迟重试由数据库 next_retry_at 扫描恢复。"""
 
     from app.single_image_generation.service import execute_single_image_job
 

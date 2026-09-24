@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import datetime
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -132,6 +133,7 @@ def collect_candidates(context: PipelineContext) -> StageResult:
             extract_core_phrase, fetch_es_candidates, is_digital_product,
             needs_browser_fallback, rank_products, run_browser_collection, strict_relevance,
         )
+        from app.vision.candidate_retrieval import RetrievalIntent, candidate_is_eligible
 
         issues: list[ValidationIssue] = []
         route = source_route_for_language(current.image_text_language)
@@ -140,22 +142,45 @@ def collect_candidates(context: PipelineContext) -> StageResult:
         )
         core_phrase = extract_core_phrase(seed["title"], current.image_text_language)
         queries = build_search_queries(core_phrase, seed["title"], current.image_text_language)
+        intent = RetrievalIntent.from_listing(
+            core_phrase, seed["title"], seed.get("search_terms", ""), current.image_text_language,
+        )
+        queries = list(dict.fromkeys([*queries, *intent.queries()]))[:12]
         seed_is_digital = is_digital_product(" ".join(seed.values()))
         config = load_dotenv(Path(__file__).resolve().parents[2] / ".env")
         es_raw: list[dict[str, Any]] = []
+        query_audit: list[dict[str, Any]] = []
         if route.source == ProductSourceKind.AMAZON and not current.service_options.offline:
-            try:
-                es_raw = fetch_es_candidates(configured_es_url(config), core_phrase)
-            except Exception as error:
+            for query in queries:
+                started_at = datetime.now().astimezone().isoformat()
+                try:
+                    found = fetch_es_candidates(configured_es_url(config), query)
+                    es_raw.extend(found)
+                    query_audit.append({
+                        "source": "amazon_es", "query": query, "started_at": started_at,
+                        "finished_at": datetime.now().astimezone().isoformat(), "count": len(found),
+                        "status": "success", "error": None,
+                    })
+                except Exception as error:
+                    query_audit.append({
+                        "source": "amazon_es", "query": query, "started_at": started_at,
+                        "finished_at": datetime.now().astimezone().isoformat(), "count": 0,
+                        "status": "failed", "error": str(error)[:500],
+                    })
+            if query_audit and not any(item["status"] == "success" for item in query_audit):
                 issues.append(ValidationIssue(
                     level=IssueLevel.WARNING, code="ES_COLLECTION_FAILED",
-                    message=f"内网候选采集失败：{str(error)[:500]}", product_id=current.product_id,
+                    message="所有内网候选查询均失败，详见查询级审计", product_id=current.product_id,
                 ))
-        es_relevant = [
-            item for item in es_raw
-            if strict_relevance(item, core_phrase, seed_is_digital=seed_is_digital, language=current.image_text_language)
-        ]
+        eligible = lambda item: candidate_is_eligible(
+            item, intent,
+            strict_match=lambda candidate, query: strict_relevance(
+                candidate, query, seed_is_digital=seed_is_digital, language=current.image_text_language,
+            ),
+        )
+        es_relevant = [item for item in es_raw if eligible(item)]
         browser_relevant: list[dict[str, Any]] = []
+        browser_source_raw: list[dict[str, Any]] = []
         browser_audits: list[dict[str, Any]] = []
         taobao_collection_failed = False
         if (
@@ -168,10 +193,8 @@ def collect_candidates(context: PipelineContext) -> StageResult:
                     current.output_dir, queries, details=0, pages=2, headed=False,
                 )
                 browser_audits.append(search_audit)
-                browser_relevant = [
-                    item for item in browser_raw
-                    if strict_relevance(item, core_phrase, seed_is_digital=seed_is_digital, language=current.image_text_language)
-                ]
+                browser_source_raw.extend(browser_raw)
+                browser_relevant = [item for item in browser_raw if eligible(item)]
                 preliminary_raw = dedupe_products([*es_relevant, *browser_relevant])
                 preliminary_ranked = rank_products(
                     [normalize_product(item) for item in preliminary_raw], seed["title"],
@@ -190,7 +213,8 @@ def collect_candidates(context: PipelineContext) -> StageResult:
                     details=len(detail_raw), pages=1, headed=False,
                 )
                 browser_audits.append(detail_audit)
-                browser_relevant = enriched
+                browser_source_raw.extend(enriched)
+                browser_relevant = dedupe_products([*browser_relevant, *[item for item in enriched if eligible(item)]])
             except Exception as error:
                 issues.append(ValidationIssue(
                     level=IssueLevel.WARNING, code="BROWSER_COLLECTION_FAILED",
@@ -203,6 +227,7 @@ def collect_candidates(context: PipelineContext) -> StageResult:
                 queries=tuple(queries), output_dir=current.output_dir, pages=2, headed=False,
             ))
             browser_audits.append(search_result.audit)
+            browser_source_raw.extend(search_result.records)
             try:
                 ensure_taobao_search_succeeded(search_result.audit)
             except TaobaoCollectionError as error:
@@ -213,13 +238,7 @@ def collect_candidates(context: PipelineContext) -> StageResult:
                 ))
             if not taobao_collection_failed:
                 taobao_raw = dedupe_products(search_result.records)
-                browser_relevant = [
-                    item for item in taobao_raw
-                    if strict_relevance(
-                        item, core_phrase, seed_is_digital=seed_is_digital,
-                        language=current.image_text_language,
-                    )
-                ]
+                browser_relevant = [item for item in taobao_raw if eligible(item)]
                 preliminary_ranked = rank_products(
                     [normalize_product(item) for item in browser_relevant], seed["title"], core_phrase,
                     current.seed_images, use_visuals=False, language=current.image_text_language,
@@ -238,24 +257,58 @@ def collect_candidates(context: PipelineContext) -> StageResult:
                         limit=len(detail_raw), headed=False,
                     ))
                     browser_audits.append(detail_result.audit)
-                    browser_relevant = detail_result.records
+                    browser_source_raw.extend(detail_result.records)
+                    browser_relevant = [item for item in detail_result.records if eligible(item)]
 
-        combined = [
-            item for item in dedupe_products([*es_relevant, *browser_relevant])
-            if strict_relevance(
-                item, core_phrase, seed_is_digital=seed_is_digital,
-                language=current.image_text_language,
+        detail_pool = dedupe_products([*es_relevant, *browser_relevant])
+        if route.source == ProductSourceKind.AMAZON and not current.service_options.offline:
+            ranked_detail_pool = rank_products(
+                [normalize_product(item) for item in detail_pool], seed["title"], core_phrase,
+                current.seed_images, use_visuals=False, language=current.image_text_language,
             )
-        ]
+            raw_by_key = {str(item.get("id") or item.get("asin") or ""): item for item in detail_pool}
+            detail_raw = [
+                raw_by_key[item.asin] for item in ranked_detail_pool[:DETAIL_CANDIDATES]
+                if item.asin in raw_by_key and raw_by_key[item.asin].get("detail_status") != "success"
+            ]
+            if detail_raw:
+                detail_input = current.output_dir / "detail_candidates.json"
+                save_json(detail_input, detail_raw)
+                enriched, detail_audit = run_browser_collection(
+                    current.output_dir, queries, products_in=detail_input,
+                    details=len(detail_raw), pages=1, headed=False,
+                )
+                browser_audits.append(detail_audit)
+                if enriched:
+                    browser_source_raw.extend(enriched)
+                    browser_relevant = dedupe_products([*browser_relevant, *[item for item in enriched if eligible(item)]])
+
+        combined = [item for item in dedupe_products([*es_relevant, *browser_relevant]) if eligible(item)]
+        combined.sort(key=lambda item: (
+            float(item.get("_retrieval_score") or 0),
+            len(normalize_product(item).image_urls),
+            int(item.get("commentCount") or 0),
+        ), reverse=True)
         if not combined and not taobao_collection_failed:
             issues.append(ValidationIssue(
-                level=IssueLevel.ERROR, code="NO_RELEVANT_CANDIDATES",
-                message="未采集到严格相关商品，无法继续排序", product_id=current.product_id,
+                level=IssueLevel.WARNING, code="NO_RELEVANT_CANDIDATES",
+                message="未采集到满足最低相关性且未命中硬排除词的候选商品", product_id=current.product_id,
             ))
         save_json(current.output_dir / "es_candidates.json", es_raw)
         save_json(current.output_dir / "es_relevant.json", es_relevant)
         save_json(current.output_dir / "browser_audits.json", browser_audits)
+        save_json(current.output_dir / "ecom_query_audit.json", query_audit)
         save_json(current.output_dir / "relevant_candidates.json", combined)
+        combined_keys = {str(item.get("id") or item.get("asin") or "") for item in combined}
+        all_candidates = dedupe_products([*es_raw, *browser_source_raw])
+        save_json(current.output_dir / "all_candidates.json", all_candidates)
+        save_json(current.output_dir / "rejected_candidates.json", [
+            item for item in all_candidates
+            if str(item.get("id") or item.get("asin") or "") not in combined_keys
+        ])
+        save_json(current.output_dir / "retrieval_intent.json", {
+            **intent.__dict__, "language": intent.language.value, "queries": intent.queries(),
+        })
         return {
             "source": route.source.value, "core_phrase": core_phrase, "queries": queries,
             "es_count": len(es_relevant), "browser_count": len(browser_relevant),
@@ -281,21 +334,42 @@ def rank_candidates(context: PipelineContext) -> StageResult:
             current.seed_listing_path.read_text(encoding="utf-8-sig"), current.image_text_language,
         )
         core_phrase = extract_core_phrase(seed["title"], current.image_text_language)
+        raw_by_key = {
+            str(item.get("id") or item.get("asin") or ""): item for item in raw
+        }
         ranked = rank_products(
             [normalize_product(item) for item in raw], seed["title"], core_phrase,
             current.seed_images,
             use_visuals=not current.service_options.skip_visuals and not current.service_options.offline,
             language=current.image_text_language,
         )
-        top = ranked[:MIN_TOP_COUNT]
+        reference_candidates: list[dict[str, Any]] = []
+        for item in ranked:
+            raw_item = raw_by_key.get(item.asin)
+            if raw_item is None:
+                continue
+            reference_candidate = dict(raw_item)
+            reference_candidate.update({
+                "_retrieval_score": item.final_score,
+                "final_score": item.final_score,
+                "image_similarity": item.image_similarity,
+                "image_similarity_audit": item.image_similarity_audit,
+            })
+            reference_candidates.append(reference_candidate)
+        top = ranked[:max(MIN_TOP_COUNT, min(15, len(ranked)))]
+        save_json(current.output_dir / "reference_candidate_pool.json", reference_candidates)
         write_top_csv(top, current.output_dir / "top10_current_public_signals.csv")
         save_json(current.output_dir / "top10.json", [asdict(item) for item in top])
+        save_json(current.output_dir / "visual_similarity_audit.json", {
+            "feature_version": next((item.image_similarity_feature_version for item in top if item.image_similarity_feature_version), None),
+            "seed_images": [str(path.resolve()) for path in current.seed_images],
+            "seed_boundary": "PipelineContext.seed_images only",
+            "candidates": [
+                {"asin": item.asin, "title": item.title, **(item.image_similarity_audit or {})}
+                for item in top
+            ],
+        })
         issues = []
-        if len(top) < MIN_TOP_COUNT:
-            issues.append(ValidationIssue(
-                level=IssueLevel.ERROR, code="TOP10_INCOMPLETE",
-                message=f"严格相关候选只有 {len(top)} 个，未达到 10 个", product_id=current.product_id,
-            ))
         return {"top_count": len(top), "ranking_file": str((current.output_dir / "top10.json").resolve())}, issues
 
     return _run_stage(context, StepName.RANK_CANDIDATES, handler)
@@ -360,16 +434,32 @@ def generate_images(context: PipelineContext) -> StageResult:
         template = current.image_prompt_path.read_text(encoding="utf-8-sig")
         modules = load_image_modules(current.image_modules_path)
         config = load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+        external_reference_paths: list[Path] = []
         if current.service_options.skip_images or current.service_options.offline:
             reference_paths = current.reference_images[:3]
         else:
             reference_paths = ensure_generation_references(
                 explicit_paths=current.reference_images,
-                candidate_file=current.output_dir / "top10.json",
+                candidate_file=current.output_dir / "reference_candidate_pool.json",
                 destination=current.output_dir,
                 config=config,
                 source=route.source,
+                input_images=current.seed_images,
             )
+            selection = json.loads((current.output_dir / "reference_selection.json").read_text(encoding="utf-8"))
+            external_reference_paths = [
+                Path(item["file"])
+                for item in selection.get("selected_sources", [])
+                if isinstance(item, dict) and item.get("candidate_id") and item.get("url")
+            ]
+            if not external_reference_paths:
+                from app.vision.contracts import ExternalReferenceUnavailable
+
+                raise ExternalReferenceUnavailable("参考图选择结果中没有有效外部商品图片")
+            if not reference_paths:
+                from app.vision.contracts import ExternalReferenceUnavailable
+
+                raise ExternalReferenceUnavailable("批次生图前没有有效外部商品参考图")
         references = [*current.seed_images[:1], *reference_paths]
         save_json(current.output_dir / "image_input_audit.json", {
             "main": str(current.seed_images[0].resolve()) if current.seed_images else None,
@@ -389,6 +479,7 @@ def generate_images(context: PipelineContext) -> StageResult:
                 result = generate_detail_image(
                     config, prompt, current.output_dir / "images" / f"{module['slot']}.jpg",
                     references,
+                    external_reference_paths=external_reference_paths,
                 )
             result["slot"] = module["slot"]
             results.append(result)
@@ -399,6 +490,7 @@ def generate_images(context: PipelineContext) -> StageResult:
                     message=f"图片槽位 {module['slot']} 生成失败：{result.get('error', '未知错误')}",
                     product_id=current.product_id, field="assets",
                 ))
+                break
         save_json(current.output_dir / "image_results.json", results)
         return {"images": results, "success_count": sum(bool(item.get("ok")) for item in results)}, issues
 

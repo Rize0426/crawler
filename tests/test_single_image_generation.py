@@ -295,8 +295,8 @@ class SingleImageGenerationTests(unittest.TestCase):
                 raw_top, _, _ = workflow.collect_top_product(
                     description, image, Path(directory), es_url="http://example.test/ecom_amazon"
                 )
-        self.assertEqual(raw_top["id"], "SECOND")
-        self.assertIn("详情图不足", raw_top["_reference_fallback_reason"])
+        self.assertEqual(raw_top["id"], "FIRST")
+        self.assertEqual(len(raw_top["_reference_candidate_pool"]), 2)
 
     def test_detail_enrichment_covers_multiple_candidates_before_selection(self) -> None:
         """首选详情被拦截时，备用候选也必须先补抓详情而不是只看缩略图。"""
@@ -330,29 +330,79 @@ class SingleImageGenerationTests(unittest.TestCase):
                 )
             browser.assert_called_once()
             self.assertEqual(browser.call_args.kwargs["details"], 2)
-            self.assertEqual(raw_top["id"], "SECOND")
+            self.assertEqual(raw_top["id"], "FIRST")
             self.assertEqual(len(raw_top["_reference_candidate_pool"]), 2)
 
     def test_reference_download_switches_after_actual_filtering(self) -> None:
-        """首选候选下载后不足三张时，应继续尝试候选池中的下一名。"""
+        """首选图片不足时，跨候选拼接达到正常三张目标。"""
         first = {"id": "FIRST", "designExtension": {"design_pictures": ["https://example.test/one.jpg"]}}
         second = {"id": "SECOND", "designExtension": {"design_pictures": [
             "https://example.test/a.jpg", "https://example.test/b.jpg", "https://example.test/c.jpg",
         ]}}
         with tempfile.TemporaryDirectory() as directory:
+            reference_paths = [Path(directory) / f"ref-{index}.jpg" for index in range(3)]
+            patterns = (
+                lambda x, y: x >= 32,
+                lambda x, y: y >= 32,
+                lambda x, y: (x >= 32) == (y >= 32),
+            )
+            for path, pattern in zip(reference_paths, patterns):
+                image = Image.new("RGB", (64, 64), "black")
+                for x in range(64):
+                    for y in range(64):
+                        if pattern(x, y):
+                            image.putpixel((x, y), (255, 255, 255))
+                image.save(path)
             with patch.object(
-                workflow, "_download_single_reference_candidate",
+                workflow, "_shared_download_single_reference_candidate",
                 side_effect=[
-                    {"candidate_url_count": 1, "downloaded": [str(Path(directory) / "one.jpg")], "accepted": [], "failures": [{"error": "blocked"}]},
-                    {"candidate_url_count": 3, "downloaded": [str(Path(directory) / f"ref-{index}.jpg") for index in range(3)], "accepted": [], "failures": []},
+                    {"candidate_url_count": 1, "downloaded": [], "accepted": [], "failures": [{"error": "blocked"}]},
+                    {"candidate_url_count": 3, "downloaded": [str(path) for path in reference_paths], "accepted": [], "failures": []},
                 ],
             ) as downloader:
                 paths = workflow.download_reference_candidates(
                     {**first, "_reference_candidate_pool": [first, second]},
                     Path(directory) / "reference_candidates",
                 )
-        self.assertEqual(len(paths), 3)
+        self.assertEqual(paths, reference_paths)
         self.assertEqual(downloader.call_count, 2)
+
+    def test_one_external_image_from_partial_pool_is_enough(self) -> None:
+        """候选池耗尽时至少一张有效外图即可继续，Top1 留在有图商品。"""
+        first = {"id": "FIRST", "title": "Turret Model", "_retrieval_score": 0.8}
+        second = {"id": "SECOND", "title": "Weapon Tower", "_retrieval_score": 0.7}
+        with tempfile.TemporaryDirectory() as directory:
+            image_path = Path(directory) / "reference.jpg"
+            Image.new("RGB", (64, 64), "blue").save(image_path)
+            with patch.object(
+                workflow, "_shared_download_single_reference_candidate",
+                side_effect=[
+                    {"candidate_url_count": 1, "downloaded": [], "accepted": [], "failures": [{"error": "blocked"}]},
+                    {"candidate_url_count": 1, "downloaded": [str(image_path)], "accepted": [{"file": str(image_path), "url": "https://example.test/ref.jpg"}], "failures": []},
+                ],
+            ):
+                result = workflow.download_reference_candidates(
+                    {**first, "_reference_candidate_pool": [first, second]},
+                    Path(directory) / "reference_candidates",
+                )
+        self.assertEqual(result, [image_path])
+
+    def test_excluded_candidate_is_not_used_to_complete_reference_pool(self) -> None:
+        """硬排除候选不进入跨商品参考图拼接。"""
+        first = {"id": "FIRST", "title": "Turret Model"}
+        excluded = {"id": "EXCLUDED", "title": "Baby bottle turret"}
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(workflow, "_shared_download_single_reference_candidate", return_value={
+                "candidate_url_count": 0, "downloaded": [], "accepted": [], "failures": [],
+            }) as downloader:
+                raw_top = {
+                    **first,
+                    "_hard_exclusions": ["baby bottle"],
+                    "_reference_candidate_pool": [first, excluded],
+                }
+                with self.assertRaises(RuntimeError):
+                    workflow.download_reference_candidates(raw_top, Path(directory) / "reference_candidates")
+        self.assertEqual(downloader.call_count, 1)
 
 
 if __name__ == "__main__":
