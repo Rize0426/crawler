@@ -18,6 +18,8 @@ from app.generation.images import (
     PRODUCT_MAIN_PLAIN_SLOT,
     PRODUCT_MAIN_SLOTS,
     PRODUCT_MAIN_TEXT_SLOT,
+    compose_product_copy,
+    detail_image_generation_options,
     generate_detail_image,
     generate_product_main_image,
     image_prompt,
@@ -35,6 +37,7 @@ from app.product_sources import (
     default_adapters,
     ensure_taobao_search_succeeded,
     source_route_for_language,
+    source_route_for_source,
 )
 from app.product_utils import normalize_product
 from app.vision.candidate_retrieval import RetrievalIntent, candidate_is_eligible
@@ -276,13 +279,20 @@ def collect_top_product(
     config: dict[str, str] | None = None,
     headed: bool = False,
     image_text_language: ImageTextLanguage | str = ImageTextLanguage.EN,
+    product_source: ProductSourceKind | str | None = None,
 ) -> tuple[dict[str, Any], str, list[dict[str, Any]]]:
-    """按语言选择 Amazon/淘宝数据源，并复用同一套候选过滤和图片排名。"""
+    """按显式来源采集商品；来源检索语言与图片文案语言彼此独立。"""
 
-    route = source_route_for_language(image_text_language)
+    language = ImageTextLanguage(image_text_language)
+    route = (
+        source_route_for_source(product_source)
+        if product_source is not None
+        else source_route_for_language(language)
+    )
+    retrieval_language = route.language
     title = str(description[route.title_field]).strip()
     core_phrase = str(description[route.search_keyword_field]).strip()
-    llm_queries = _description_queries(description, image_text_language)
+    llm_queries = _description_queries(description, retrieval_language)
     queries = llm_queries[:10]
     audits: list[dict[str, Any]] = []
 
@@ -307,7 +317,7 @@ def collect_top_product(
                 })
     indexed = dedupe_products(indexed)
     save_json(output_dir / "ecom_query_audit.json", ecom_query_audit)
-    preliminary = _candidate_shortlist(indexed, description, llm_queries, language=image_text_language)
+    preliminary = _candidate_shortlist(indexed, description, llm_queries, language=retrieval_language)
     save_json(output_dir / "ecom_shortlist.json", preliminary)
     selected_keys = {_candidate_key(item) for item in preliminary}
     save_json(output_dir / "all_candidates.json", indexed)
@@ -322,7 +332,7 @@ def collect_top_product(
         records, audit = run_browser_collection(output_dir, queries, details=0, pages=2, headed=headed)
         audits.append(audit)
         records = dedupe_products(records)
-        preliminary = _candidate_shortlist(records, description, llm_queries, language=image_text_language)
+        preliminary = _candidate_shortlist(records, description, llm_queries, language=retrieval_language)
         save_json(output_dir / "browser_shortlist.json", preliminary)
         if config is not None and preliminary:
             detail_input = output_dir / "browser_review_detail_input.json"
@@ -346,7 +356,7 @@ def collect_top_product(
         save_json(output_dir / "collection_audits.json", audits)
         ensure_taobao_search_succeeded(search_result.audit)
         records = dedupe_products(search_result.records)
-        preliminary = _candidate_shortlist(records, description, llm_queries, language=image_text_language)
+        preliminary = _candidate_shortlist(records, description, llm_queries, language=retrieval_language)
         save_json(output_dir / "taobao_candidates.json", records)
         save_json(output_dir / "taobao_shortlist.json", preliminary)
         if preliminary:
@@ -379,7 +389,7 @@ def collect_top_product(
         products = [normalize_product(item) for item in records]
         ranked = rank_products(
             products, title, core_phrase, [input_image], use_visuals=True,
-            language=image_text_language,
+            language=retrieval_language,
         )
         top = ranked[0]
         raw_top = _raw_product(records, top.asin)
@@ -423,7 +433,7 @@ def collect_top_product(
     top = normalize_product(raw_top)
     # 下载器再次执行统一硬排除/最低相关性校验，并记录跨商品拼图来源。
     raw_top["_reference_candidate_pool"] = [dict(item) for item in records]
-    intent = RetrievalIntent.from_description(description, image_text_language)
+    intent = RetrievalIntent.from_description(description, retrieval_language)
     intent = replace(
         intent, synonym_queries=tuple(dict.fromkeys((*intent.synonym_queries, *llm_queries))),
     )
@@ -496,11 +506,21 @@ def run_single_image_generation(
     headed: bool = False,
     skip_images: bool = False,
     image_text_language: ImageTextLanguage | str = ImageTextLanguage.EN,
+    product_source: ProductSourceKind | str = ProductSourceKind.AMAZON,
+    product_title: str = "",
+    product_name: str = "",
+    product_info: str = "",
 ) -> dict[str, Any]:
     """执行单图入口，并将全部判断依据和本地图片写入独立运行目录。"""
 
     language = ImageTextLanguage(image_text_language)
-    route = source_route_for_language(language)
+    source_kind = ProductSourceKind(product_source)
+    if source_kind == ProductSourceKind.TAOBAO and language != ImageTextLanguage.ZH_CN:
+        raise ValueError("淘宝来源只支持简体中文图片文案")
+    route = source_route_for_source(source_kind)
+    product_title = str(product_title or "").strip()
+    product_name = str(product_name or "").strip()
+    product_info = str(product_info or "").strip()
     started = datetime.now().astimezone()
     destination = output_dir or DEFAULT_OUTPUT_ROOT / f"run-{started:%Y%m%d-%H%M%S}"
     destination.mkdir(parents=True, exist_ok=False)
@@ -520,7 +540,15 @@ def run_single_image_generation(
     input_snapshot.parent.mkdir()
     shutil.copy2(input_image, input_snapshot)
     print(f"[1/5] 识别输入单图：{input_image.name}", flush=True)
-    description = describe_single_product_image(input_image, config, language)
+    description = describe_single_product_image(
+        input_image,
+        config,
+        language,
+        product_source=source_kind,
+        product_title=product_title,
+        product_name=product_name,
+        product_info=product_info,
+    )
     save_json(destination / "product_description.json", description)
 
     print(f"[2/5] 从 {route.source.value} 选择 Top1 商品", flush=True)
@@ -532,6 +560,7 @@ def run_single_image_generation(
         config=config,
         headed=headed,
         image_text_language=language,
+        product_source=source_kind,
     )
 
     print("[3/5] 下载并识图筛选 3 张生图参考图", flush=True)
@@ -579,7 +608,7 @@ def run_single_image_generation(
     })
 
     print("[4/5] 生成两张商品主图和四张详情图", flush=True)
-    prompt_template = image_prompt_path(language).read_text(encoding="utf-8-sig")
+    prompt_template = image_prompt_path(language, source_kind).read_text(encoding="utf-8-sig")
     modules = [
         {"slot": PRODUCT_MAIN_PLAIN_SLOT},
         {"slot": PRODUCT_MAIN_TEXT_SLOT},
@@ -589,18 +618,24 @@ def run_single_image_generation(
     prompt_dir.mkdir()
     results: list[dict[str, Any]] = []
     references = [input_image, *selected]
-    product_copy = str(description[route.product_description_field]).strip()
+    resolved_title = str(description.get("image_title") or product_title or description[route.title_field]).strip()
+    resolved_name = str(description.get("product_name") or product_name or resolved_title).strip()
+    resolved_info = str(
+        description.get("product_info") or product_info or description[route.product_description_field]
+    ).strip()
+    product_copy = compose_product_copy(resolved_title, resolved_name, resolved_info, language)
+    detail_options = detail_image_generation_options(source_kind, language)
     for module in modules:
         slot = module["slot"]
         is_product_main = slot in PRODUCT_MAIN_SLOTS
         prompt = (
             (
                 plain_product_main_image_prompt(
-                    str(description[route.title_field]).strip(), product_copy,
+                    resolved_title, product_copy,
                 )
                 if slot == PRODUCT_MAIN_PLAIN_SLOT
                 else product_main_image_prompt(
-                    str(description[route.title_field]).strip(), product_copy, language,
+                    resolved_title, resolved_name, resolved_info, language,
                 )
             )
             if is_product_main
@@ -624,6 +659,7 @@ def run_single_image_generation(
                     destination / "images" / f"{slot}.jpg",
                     references,
                     external_reference_paths=selected,
+                    **detail_options,
                 )
             )
         )
@@ -638,6 +674,7 @@ def run_single_image_generation(
         "input_image": str(input_image.resolve()),
         "input_snapshot": str(input_snapshot.resolve()),
         "source": source,
+        "product_source": source_kind.value,
         "product_description": description,
         "top1_asin": str(raw_top.get("id") or raw_top.get("asin") or ""),
         "top1_selection_mode": "llm_reference_value" if raw_top.get("_reference_review_score") is not None else "local_ranking",
@@ -649,6 +686,11 @@ def run_single_image_generation(
         "output_dir": str(destination.resolve()),
         "collection_audit_count": len(audits),
         "image_text_language": language.value,
+        "product_copy": {
+            "title": resolved_title,
+            "name": resolved_name,
+            "info": resolved_info,
+        },
         "oss_uploaded": False,
     }
     save_json(destination / "run_report.json", report)

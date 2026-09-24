@@ -153,7 +153,7 @@ class ContractTests(unittest.TestCase):
             stage_snapshot={"image_attempt_counts": {"00_product_main_plain": 2}},
         )
         db = SimpleNamespace(commit=lambda: None)
-        with patch.object(api_routes, "_owned_single_job", return_value=job), patch.object(
+        with patch.object(api_routes, "_owned_single_job", return_value=job) as owned_job, patch.object(
             api_routes.run_single_image_job, "send",
         ) as send:
             response = api_routes.retry_single_image_job(
@@ -166,7 +166,28 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(response.message, "任务已重新入队")
         self.assertEqual(job.status, "queued")
         self.assertEqual(job.retry_slot, "00_product_main_plain")
+        owned_job.assert_called_once_with(db, job.id, "test-user", for_update=True)
         send.assert_called_once_with(str(job.id))
+
+    def test_single_image_job_lookup_can_lock_row_for_retry(self) -> None:
+        """重试状态检查必须请求数据库行锁，阻止并发重复入队。"""
+
+        job_id = uuid4()
+        job = SimpleNamespace(id=job_id, owner_id="test-user")
+
+        class LockCheckingDb:
+            statement = None
+
+            def scalar(self, statement):
+                self.statement = statement
+                return job
+
+        db = LockCheckingDb()
+        self.assertIs(
+            api_routes._owned_single_job(db, job_id, "test-user", for_update=True),
+            job,
+        )
+        self.assertIsNotNone(db.statement._for_update_arg)
 
     def test_fixture_counts_distinguish_products_and_skus(self) -> None:
         expected = [(1, 1), (1, 2), (3, 4)]

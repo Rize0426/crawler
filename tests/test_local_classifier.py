@@ -104,6 +104,47 @@ Image order suggestion:
         self.assertEqual(result["model"], "gpt-5.5")
         self.assertEqual([call.kwargs["payload"]["model"] for call in request.call_args_list], ["gpt-5.6-sol", "gpt-5.5"])
 
+    def test_amazon_chinese_description_keeps_english_retrieval_and_user_copy(self) -> None:
+        """亚马逊来源维持英文检索，同时保留用户中文标题并补全文案。"""
+
+        response = {
+            "output_text": json.dumps({
+                "product_title_en": "3D Printed Rocket Desk Decor",
+                "search_keyword_en": "3D printed rocket decor",
+                "product_description_en": "A decorative 3D printed rocket model",
+                "exact_search_queries_en": ["3D printed rocket model"],
+                "reference_search_queries_en": ["rocket desk decor"],
+                "must_have_terms_en": ["rocket", "3D printed"],
+                "hard_exclusions_en": ["water bottle"],
+                "image_title": "3D打印创意桌面摆件",
+                "product_name": "太空火箭摆件",
+                "product_info": "3D打印工艺制作的火箭造型桌面装饰",
+            }, ensure_ascii=False),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "main.jpg"
+            Image.new("RGB", (32, 32), "white").save(path)
+            with patch.object(vision_module, "http_json", return_value=response) as request, patch.object(
+                vision_module, "vision_request_slot", return_value=nullcontext()
+            ):
+                result = describe_single_product_image(
+                    path,
+                    {"AIHUB_IMAGE_BASE_URL": "https://images.example/v1", "AIHUB_IMAGE_API_KEY": "image-key"},
+                    "zh-CN",
+                    product_source="amazon",
+                    product_title="自定义火箭摆件标题",
+                    product_name="太空火箭",
+                )
+        self.assertEqual(result["source"], "amazon")
+        self.assertEqual(result["image_text_language"], "zh-CN")
+        self.assertEqual(result["product_title_en"], "3D Printed Rocket Desk Decor")
+        self.assertEqual(result["image_title"], "自定义火箭摆件标题")
+        self.assertEqual(result["product_name"], "太空火箭")
+        self.assertEqual(result["product_copy_sources"]["image_title"], "user")
+        prompt = request.call_args.kwargs["payload"]["input"][0]["content"][0]["text"]
+        self.assertIn("image_title", prompt)
+        self.assertIn("自定义火箭摆件标题", prompt)
+
     def test_multi_image_analysis_extracts_groups_and_form_data(self) -> None:
         """多图视觉响应应归一化图片分组、风格图排除和 TXT 表单字段。"""
 

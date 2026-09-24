@@ -8,6 +8,8 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from app.domain.contracts import ImageTextLanguage
+from app.product_sources.contracts import ProductSourceKind
 from app.single_image_generation.workflow import DEFAULT_OUTPUT_ROOT, run_single_image_generation
 
 
@@ -23,6 +25,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-dir", default="", help="可选的固定输出目录")
     parser.add_argument("--headed", action="store_true", help="浏览器回退时显示 Chrome 窗口")
     parser.add_argument("--skip-images", action="store_true", help="完成采集、筛选和提示词，但不调用生图接口")
+    parser.add_argument("--source", choices=[source.value for source in ProductSourceKind], default="amazon")
+    parser.add_argument("--image-text-language", choices=[language.value for language in ImageTextLanguage], default="en")
+    parser.add_argument("--product-title", default="", help="可选的商品标题")
+    parser.add_argument("--product-name", default="", help="可选的商品名称")
+    parser.add_argument("--product-info", default="", help="可选的商品信息")
     return parser
 
 
@@ -37,6 +44,11 @@ def main() -> int:
             output_dir=requested_output,
             headed=args.headed,
             skip_images=args.skip_images,
+            product_source=args.source,
+            image_text_language=args.image_text_language,
+            product_title=args.product_title,
+            product_name=args.product_name,
+            product_info=args.product_info,
         )
         return 0 if report["status"] in {"completed", "prepared"} else 1
     except Exception as error:

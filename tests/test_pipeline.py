@@ -24,6 +24,7 @@ from app.export.excel import write_import_draft
 from app.export.excel import load_product_facts
 from app.generation import images as image_generation
 from app.generation import text as text_generation
+from app.http_client import HttpRequestError
 from app.paths import (
     IMAGE_MODULES_CONFIG,
     IMAGE_PROMPT,
@@ -94,7 +95,7 @@ class PipelineLogicTests(unittest.TestCase):
     def test_image_prompt_template_hash_is_fixed(self) -> None:
         self.assertEqual(
             hashlib.sha256(IMAGE_PROMPT.read_bytes()).hexdigest(),
-            "924926fa80c10aae87154ebe735b3e1c3ff92f46d539087726f2d2bbb5cd588c",
+            "e8059253694deff5b3c06baa60c0fe29e2a3120550e245e7dff799ffa25f4f10",
         )
 
     def test_image_prompt_template_is_selected_by_language(self) -> None:
@@ -102,8 +103,10 @@ class PipelineLogicTests(unittest.TestCase):
 
         self.assertEqual(image_prompt_path(ImageTextLanguage.EN), IMAGE_PROMPT)
         self.assertEqual(image_prompt_path("zh-CN"), IMAGE_PROMPT_CHINESE)
-        self.assertEqual(IMAGE_PROMPT.name, "image_prompt_template.txt")
-        self.assertEqual(IMAGE_PROMPT_CHINESE.name, "image_prompt_template_Chinese.txt")
+        self.assertEqual(image_prompt_path("zh-CN", "amazon").name, "image_prompt_template_亚马逊中文.txt")
+        self.assertEqual(image_prompt_path("zh-CN", "taobao").name, "image_prompt_template_淘宝.txt")
+        self.assertEqual(IMAGE_PROMPT.name, "image_prompt_template_亚马逊英文.txt")
+        self.assertEqual(IMAGE_PROMPT_CHINESE.name, "image_prompt_template_淘宝.txt")
 
     def test_default_cli_context_selects_chinese_prompt_template(self) -> None:
         """旧 CLI 入口也必须按语言选择中文模板，避免绕过批次路由。"""
@@ -366,6 +369,40 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertEqual(result["attempts"], 0)
         edits.assert_not_called()
 
+    def test_amazon_chinese_detail_images_use_portrait_size_and_three_mib_limit(self) -> None:
+        """亚马逊中文详情图固定输出 3:4，超过 480px 且不超过 3 MiB。"""
+
+        options = image_generation.detail_image_generation_options("amazon", "zh-CN")
+        self.assertEqual(options["output_size"], (960, 1280))
+        self.assertEqual(options["request_size"], "1024x1536")
+        self.assertEqual(options["max_output_bytes"], 3 * 1024 * 1024)
+        image_buffer = BytesIO()
+        Image.new("RGB", (32, 32), "blue").save(image_buffer, format="PNG")
+        encoded = base64.b64encode(image_buffer.getvalue()).decode("ascii")
+        config = {
+            "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
+            "AIHUB_IMAGE_API_KEY": "test-key",
+            "AIHUB_TEXT_MODEL": "gpt-main",
+            "AIHUB_IMAGE_MODEL": "gpt-image-test",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            reference = Path(directory) / "reference.jpg"
+            output = Path(directory) / "detail.jpg"
+            Image.new("RGB", (32, 32), "white").save(reference)
+            with patch.object(
+                image_generation,
+                "http_multipart_json",
+                return_value={"data": [{"b64_json": encoded}]},
+            ) as request:
+                result = image_generation.generate_detail_image(
+                    config, "prompt", output, [reference],
+                    external_reference_paths=[reference], **options,
+                )
+        self.assertTrue(result["ok"])
+        self.assertEqual((result["width"], result["height"]), (960, 1280))
+        self.assertLess(result["file_size_bytes"], 3 * 1024 * 1024)
+        self.assertEqual(request.call_args.kwargs["fields"]["size"], "1024x1536")
+
     def test_product_main_image_uses_only_uploaded_input(self) -> None:
         """独立商品主图请求只能上传用户输入图，并用白色适配非标准尺寸输出。"""
 
@@ -396,18 +433,89 @@ class PipelineLogicTests(unittest.TestCase):
             self.assertEqual(result["reference_mode"], "input_main_only")
             self.assertEqual(edits.call_args.kwargs["files"], [("image[]", input_image)])
             self.assertEqual(edits.call_args.kwargs["fields"]["size"], "1024x1024")
+            self.assertEqual(edits.call_args.kwargs["timeout"], image_generation.IMAGE_EDIT_TIMEOUT_SECONDS)
             self.assertNotIn(unrelated_reference, [item[1] for item in edits.call_args.kwargs["files"]])
             with Image.open(output) as generated:
                 self.assertEqual(generated.size, image_generation.PRODUCT_MAIN_OUTPUT_SIZE)
                 self.assertEqual(generated.getpixel((0, 0)), (255, 255, 255))
             self.assertLess(output.stat().st_size, image_generation.PRODUCT_MAIN_MAX_BYTES)
 
+    def test_transient_image_503_waits_before_second_attempt(self) -> None:
+        """图片服务 503 时遵守 Retry-After，再进行本轮唯一一次重试。"""
+
+        image_buffer = BytesIO()
+        Image.new("RGB", (32, 32), "red").save(image_buffer, format="PNG")
+        encoded = base64.b64encode(image_buffer.getvalue()).decode("ascii")
+        config = {
+            "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
+            "AIHUB_IMAGE_API_KEY": "test-key",
+            "AIHUB_TEXT_MODEL": "gpt-main",
+            "AIHUB_IMAGE_MODEL": "gpt-image-test",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            input_image = root / "input.jpg"
+            output = root / "product-main.jpg"
+            Image.new("RGB", (32, 32), "blue").save(input_image)
+            with patch.object(
+                image_generation,
+                "http_multipart_json",
+                side_effect=[
+                    HttpRequestError("HTTP 503", status_code=503, retry_after=7),
+                    {"data": [{"b64_json": encoded}]},
+                ],
+            ) as edits, patch.object(image_generation.time, "sleep") as sleep:
+                result = image_generation.generate_product_main_image(
+                    config, "prompt", output, input_image,
+                )
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["attempts"], 2)
+        self.assertEqual(edits.call_count, 2)
+        sleep.assert_called_once_with(7)
+
+    def test_transient_image_503_uses_bounded_default_delay(self) -> None:
+        """503 未给等待时间时退避 5 秒，且连续失败也不得超过两次请求。"""
+
+        config = {
+            "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
+            "AIHUB_IMAGE_API_KEY": "test-key",
+            "AIHUB_TEXT_MODEL": "gpt-main",
+            "AIHUB_IMAGE_MODEL": "gpt-image-test",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            input_image = root / "input.jpg"
+            Image.new("RGB", (32, 32), "blue").save(input_image)
+            with patch.object(
+                image_generation,
+                "http_multipart_json",
+                side_effect=[
+                    HttpRequestError("HTTP 503", status_code=503),
+                    HttpRequestError("HTTP 503", status_code=503),
+                ],
+            ) as edits, patch.object(image_generation.time, "sleep") as sleep:
+                result = image_generation.generate_product_main_image(
+                    config, "prompt", root / "product-main.jpg", input_image,
+                )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["attempts"], 2)
+        self.assertEqual(edits.call_count, 2)
+        sleep.assert_called_once_with(5.0)
+        self.assertEqual(
+            image_generation._image_retry_delay(
+                HttpRequestError("HTTP 503", status_code=503, retry_after=120), 1,
+            ),
+            image_generation.IMAGE_TRANSIENT_RETRY_MAX_DELAY,
+        )
+
     def test_product_main_prompt_has_three_minimal_white_sections(self) -> None:
         """新主图提示词必须固定三段白底构图，并让可见文案跟随任务语言。"""
 
         plain = image_generation.plain_product_main_image_prompt("太空火箭", "桌面摆件")
-        chinese = image_generation.product_main_image_prompt("太空火箭", "桌面摆件", "zh-CN")
-        english = image_generation.product_main_image_prompt("Space Rocket", "Desktop decor", "en")
+        chinese = image_generation.product_main_image_prompt("创意桌面摆件", "太空火箭摆件", "桌面装饰", "zh-CN")
+        english = image_generation.product_main_image_prompt("Rocket decor", "Space rocket", "Desk decoration", "en")
         for marker in ("顶部", "主要构成颜色", "中间区域至少占画面 80%", "背景限定为纯白色", "底部"):
             self.assertIn(marker, chinese)
         self.assertIn("整张画布必须是纯白色背景", plain)

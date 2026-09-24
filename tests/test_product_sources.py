@@ -16,6 +16,7 @@ from app.product_sources import (
     ProductSourceKind,
     adapter_for_language,
     source_route_for_language,
+    source_route_for_source,
 )
 from app.product_sources.amazon import AmazonPlaywrightAdapter
 from app.product_sources.taobao import (
@@ -57,6 +58,16 @@ class ProductSourceContractTests(unittest.TestCase):
         self.assertEqual(chinese.source, ProductSourceKind.TAOBAO)
         self.assertEqual(chinese.search_keyword_field, "search_keyword_zh")
         self.assertEqual(chinese.product_description_field, "product_description_zh")
+
+    def test_source_route_is_independent_from_copy_language(self) -> None:
+        """亚马逊中文文案任务仍使用亚马逊英文检索字段。"""
+
+        amazon = source_route_for_source(ProductSourceKind.AMAZON)
+        taobao = source_route_for_source(ProductSourceKind.TAOBAO)
+        self.assertEqual(amazon.language.value, "en")
+        self.assertEqual(amazon.search_keyword_field, "search_keyword_en")
+        self.assertEqual(taobao.language.value, "zh-CN")
+        self.assertEqual(taobao.search_keyword_field, "search_keyword_zh")
 
     def test_taobao_access_gate_is_detected_from_body_text(self) -> None:
         """淘宝正文停在登录或验证页时必须进入采集审计，而不是静默空结果。"""

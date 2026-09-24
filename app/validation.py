@@ -14,7 +14,7 @@ from app.generation.images import PROMPT_PLACEHOLDERS, load_image_modules
 from app.paths import (
     ASSET_GUIDE,
     IMAGE_MODULES_CONFIG,
-    IMAGE_PROMPTS,
+    IMAGE_PROMPTS_BY_SOURCE,
     IMPORT_MAPPING,
     IMPORT_TEMPLATE,
     PRODUCT_FACTS,
@@ -44,7 +44,15 @@ def validate_startup(
         "import_mapping": IMPORT_MAPPING,
         "product_facts": PRODUCT_FACTS,
     }
-    required_files.update({f"image_prompt:{language.value}": path for language, path in IMAGE_PROMPTS.items()})
+    image_prompts = {
+        (source, language): path
+        for source, prompts in IMAGE_PROMPTS_BY_SOURCE.items()
+        for language, path in prompts.items()
+    }
+    required_files.update({
+        f"image_prompt:{source.value}:{language.value}": path
+        for (source, language), path in image_prompts.items()
+    })
     for name, path in required_files.items():
         if not path.is_file():
             issues.append({"level": "error", "area": name, "message": f"Required file is missing: {path}"})
@@ -58,7 +66,7 @@ def validate_startup(
                 image.verify()
         except Exception as error:
             issues.append({"level": "error", "area": "images", "message": f"Invalid image {path.name}: {error}"})
-    for language, prompt_path in IMAGE_PROMPTS.items():
+    for (source, language), prompt_path in image_prompts.items():
         if not prompt_path.is_file():
             continue
         template = prompt_path.read_text(encoding="utf-8-sig")
@@ -66,9 +74,9 @@ def validate_startup(
         if missing:
             issues.append({
                 "level": "error",
-                "area": f"image_prompt:{language.value}",
+                "area": f"image_prompt:{source.value}:{language.value}",
                 "message": (
-                    f"Image prompt template for {language.value} is missing placeholders: "
+                    f"Image prompt template for {source.value}/{language.value} is missing placeholders: "
                     f"{', '.join(missing)}"
                 ),
             })

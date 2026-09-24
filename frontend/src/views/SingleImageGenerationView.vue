@@ -6,7 +6,11 @@ import { api, type ManagedFile, type SingleImageJob } from '../api/client'
 
 const selectedFile = ref<File | null>(null)
 const localPreview = ref('')
+const productSource = ref<'amazon' | 'taobao'>('amazon')
 const imageTextLanguage = ref<'zh-CN' | 'en'>('en')
+const productTitle = ref('')
+const productName = ref('')
+const productInfo = ref('')
 const uploadToOss = ref(false)
 const job = ref<SingleImageJob | null>(null)
 const submitting = ref(false)
@@ -38,6 +42,8 @@ const slots = Object.keys(slotLabels)
 const productMainSlots = new Set(['00_product_main_plain', '00_product_main_text'])
 const inputFile = computed(() => job.value?.files.find((item) => item.kind === 'input'))
 const referenceFiles = computed(() => job.value?.files.filter((item) => item.kind === 'reference') ?? [])
+// 淘宝固定走中文模板；亚马逊保留用户最后选择的中文或英文。
+const requestImageTextLanguage = computed(() => productSource.value === 'taobao' ? 'zh-CN' : imageTextLanguage.value)
 
 function onFileChange(file: UploadFile) {
   if (!file.raw) return
@@ -52,6 +58,13 @@ function fileFor(slot: string): ManagedFile | undefined {
 
 function resultFor(slot: string) {
   return job.value?.result.images?.find((item) => item.slot === slot)
+}
+
+function canRetrySlot(slot: string) {
+  if (!job.value || !terminal.value || job.value.status === 'cancelled' || fileFor(slot)) return false
+  if (resultFor(slot)?.ok === false) return true
+  const interruptedSlot = job.value.stage_snapshot.failed_image_slot ?? job.value.stage_snapshot.current_image_slot
+  return job.value.status === 'failed' && interruptedSlot === slot
 }
 
 function connectEvents(id: string) {
@@ -77,10 +90,17 @@ function connectEvents(id: string) {
 }
 
 async function start() {
-  if (!selectedFile.value) return
+  if (!selectedFile.value || submitting.value) return
   submitting.value = true
   try {
-    job.value = await api.createSingleImageJob(selectedFile.value, imageTextLanguage.value, uploadToOss.value)
+    job.value = await api.createSingleImageJob(selectedFile.value, {
+      productSource: productSource.value,
+      imageTextLanguage: requestImageTextLanguage.value,
+      productTitle: productTitle.value.trim(),
+      productName: productName.value.trim(),
+      productInfo: productInfo.value.trim(),
+      uploadToOss: uploadToOss.value,
+    })
     localStorage.setItem('single-image-job-id', job.value.id)
     connectEvents(job.value.id)
   } catch (error) {
@@ -91,7 +111,8 @@ async function start() {
 }
 
 async function retry(slot?: string) {
-  if (!job.value) return
+  // 页面内同一时间只允许一个重试请求，覆盖双击与跨槽位连续点击。
+  if (!job.value || retryingSlot.value) return
   retryingSlot.value = slot ?? '*'
   try {
     await api.retrySingleImageJob(job.value.id, slot)
@@ -127,6 +148,7 @@ async function copyUrl(file: ManagedFile) {
 function reset() {
   events?.close()
   window.clearInterval(pollTimer)
+  retryingSlot.value = ''
   job.value = null
   selectedFile.value = null
   if (localPreview.value) URL.revokeObjectURL(localPreview.value)
@@ -155,7 +177,7 @@ onBeforeUnmount(() => {
 <template>
   <section class="page single-image-page">
     <header class="page-header compact">
-      <div><h1>单图生图</h1><p v-if="job">{{ statusLabel[job.status] ?? job.status }} · {{ job.image_text_language === 'zh-CN' ? '中文' : 'English' }}</p></div>
+      <div><h1>单图生图</h1><p v-if="job">{{ statusLabel[job.status] ?? job.status }} · {{ job.product_source === 'taobao' ? '淘宝源' : '亚马逊源' }} · {{ job.image_text_language === 'zh-CN' ? '中文' : 'English' }}</p></div>
       <el-button v-if="job && terminal" :icon="ImagePlus" @click="reset">新建任务</el-button>
     </header>
 
@@ -167,7 +189,11 @@ onBeforeUnmount(() => {
         </el-upload>
       </section>
       <aside class="generation-controls">
-        <div class="control-group"><label>图片文案语言</label><el-segmented v-model="imageTextLanguage" :options="[{ label: '中文', value: 'zh-CN' }, { label: 'English', value: 'en' }]" /></div>
+        <div class="control-group"><label>商品来源</label><el-segmented v-model="productSource" :options="[{ label: '淘宝源', value: 'taobao' }, { label: '亚马逊源', value: 'amazon' }]" /></div>
+        <div v-if="productSource === 'amazon'" class="control-group"><label>图片文案语言</label><el-segmented v-model="imageTextLanguage" :options="[{ label: '中文', value: 'zh-CN' }, { label: 'English', value: 'en' }]" /></div>
+        <div class="control-group"><label for="single-product-title">商品标题</label><el-input id="single-product-title" v-model="productTitle" maxlength="200" /></div>
+        <div class="control-group"><label for="single-product-name">商品名称</label><el-input id="single-product-name" v-model="productName" maxlength="200" /></div>
+        <div class="control-group"><label for="single-product-info">商品信息</label><el-input id="single-product-info" v-model="productInfo" type="textarea" :rows="4" maxlength="2000" resize="vertical" /></div>
         <div class="control-line"><span><strong>上传 OSS</strong><small>{{ uploadToOss ? '公网 HTTPS' : '本地鉴权地址' }}</small></span><el-switch v-model="uploadToOss" /></div>
         <el-button type="primary" size="large" :icon="Play" :disabled="!selectedFile" :loading="submitting" @click="start">开始生成</el-button>
       </aside>
@@ -179,7 +205,7 @@ onBeforeUnmount(() => {
         <div><span>生成结果</span><strong>{{ job.result.images_ok ?? 0 }} / {{ slots.length }}</strong></div>
         <div><span>参考商品</span><strong>{{ job.stage_snapshot.top1?.title || '-' }}</strong></div>
         <el-button v-if="!terminal" :icon="Square" type="danger" plain @click="cancel">取消</el-button>
-        <el-button v-else-if="canRetryWholeJob" :icon="RotateCcw" :loading="retryingSlot === '*'" @click="retry()">重试任务</el-button>
+        <el-button v-else-if="canRetryWholeJob" :icon="RotateCcw" :loading="retryingSlot === '*'" :disabled="retryingSlot !== ''" @click="retry()">重试任务</el-button>
       </section>
       <el-progress :percentage="progress" :status="job.status === 'failed' ? 'exception' : job.status === 'completed' ? 'success' : undefined" />
       <el-alert v-if="job.status === 'waiting_rate_limit'" title="视觉服务限流，任务将自动重试" type="warning" show-icon :closable="false"><template #default>第 {{ job.retry_count }} 次等待 · {{ job.next_retry_at ? new Date(job.next_retry_at).toLocaleString() : '' }}</template></el-alert>
@@ -204,7 +230,7 @@ onBeforeUnmount(() => {
               <el-button :icon="Clipboard" circle title="复制 URL" @click="copyUrl(fileFor(slot)!)" />
               <el-button :icon="Download" circle title="下载原图" tag="a" :href="`${fileFor(slot)!.url}?download=true`" />
             </template>
-            <el-button v-if="terminal && resultFor(slot)?.ok === false" :icon="RotateCcw" circle title="重试此图片" :loading="retryingSlot === slot" @click="retry(slot)" />
+            <el-button v-if="canRetrySlot(slot)" :icon="RotateCcw" circle title="重试此图片" :loading="retryingSlot === slot" :disabled="retryingSlot !== ''" @click="retry(slot)" />
           </footer>
         </article>
       </section>

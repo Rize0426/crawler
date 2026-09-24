@@ -12,6 +12,7 @@ from app.product_sources.routing import (
     ProductSourceRoute,
     adapter_for_language,
     source_route_for_language,
+    source_route_for_source,
 )
 from app.product_sources.amazon import AmazonPlaywrightAdapter
 from app.product_sources.registry import default_adapters
@@ -33,6 +34,7 @@ __all__ = [
     "ProductSourceRoute",
     "adapter_for_language",
     "source_route_for_language",
+    "source_route_for_source",
     "AmazonPlaywrightAdapter",
     "TaobaoPlaywrightAdapter",
     "TaobaoAccessBlocked",

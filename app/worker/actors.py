@@ -884,7 +884,12 @@ def recover_stale_jobs() -> int:
     return len(import_ids) + len(product_ids) + len(single_job_ids)
 
 
-@dramatiq.actor(queue_name="single-image", max_retries=0, min_backoff=15000, max_backoff=60000)
+# 单图任务包含采集和六张图片生成，必须长于单次 HTTP 超时与图片级重试总和。
+# 图片请求自身仍有明确超时；这里防止 Dramatiq 默认 10 分钟在半途中异步终止任务。
+@dramatiq.actor(
+    queue_name="single-image", max_retries=0, min_backoff=15000, max_backoff=60000,
+    time_limit=90 * 60 * 1000,
+)
 def run_single_image_job(job_id: str) -> None:
     """执行可恢复单图任务；延迟重试由数据库 next_retry_at 扫描恢复。"""
 

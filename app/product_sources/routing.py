@@ -1,4 +1,4 @@
-"""按图片文案语言选择商品数据源及视觉描述字段。"""
+"""选择商品数据源及其检索语言、视觉描述字段。"""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from app.product_sources.contracts import ProductSourceAdapter, ProductSourceKin
 
 @dataclass(frozen=True, slots=True)
 class ProductSourceRoute:
-    """描述一种语言对应的平台及结构化描述字段。"""
+    """描述一个平台对应的检索语言及结构化描述字段。"""
 
     language: ImageTextLanguage
     source: ProductSourceKind
@@ -35,7 +35,7 @@ class ProductSourceRoute:
 
 
 _SOURCE_ROUTES = {
-    ImageTextLanguage.EN: ProductSourceRoute(
+    ProductSourceKind.AMAZON: ProductSourceRoute(
         language=ImageTextLanguage.EN,
         source=ProductSourceKind.AMAZON,
         title_field="product_title_en",
@@ -46,7 +46,7 @@ _SOURCE_ROUTES = {
         must_have_terms_field="must_have_terms_en",
         hard_exclusions_field="hard_exclusions_en",
     ),
-    ImageTextLanguage.ZH_CN: ProductSourceRoute(
+    ProductSourceKind.TAOBAO: ProductSourceRoute(
         language=ImageTextLanguage.ZH_CN,
         source=ProductSourceKind.TAOBAO,
         title_field="product_title_zh",
@@ -59,11 +59,22 @@ _SOURCE_ROUTES = {
     ),
 }
 
+_DEFAULT_SOURCE_BY_LANGUAGE = {
+    ImageTextLanguage.EN: ProductSourceKind.AMAZON,
+    ImageTextLanguage.ZH_CN: ProductSourceKind.TAOBAO,
+}
+
+
+def source_route_for_source(source: ProductSourceKind | str) -> ProductSourceRoute:
+    """按显式商品来源返回检索路由；文案语言不得改变抓取平台。"""
+
+    return _SOURCE_ROUTES[ProductSourceKind(source)]
+
 
 def source_route_for_language(language: ImageTextLanguage | str) -> ProductSourceRoute:
-    """把运行时语言收敛到唯一的数据源和字段契约。"""
+    """保留旧调用方按语言选择默认来源的兼容入口。"""
 
-    return _SOURCE_ROUTES[ImageTextLanguage(language)]
+    return source_route_for_source(_DEFAULT_SOURCE_BY_LANGUAGE[ImageTextLanguage(language)])
 
 
 def adapter_for_language(

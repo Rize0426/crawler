@@ -5,6 +5,7 @@ from uuid import UUID
 from pydantic import BaseModel, Field
 
 from app.domain.contracts import BatchStatus, ImageTextLanguage, ProductDraft, ValidationIssue
+from app.product_sources.contracts import ProductSourceKind
 
 
 class BatchCreate(BaseModel):
@@ -76,7 +77,11 @@ class ManagedFileResponse(BaseModel):
 class SingleImageJobResponse(BaseModel):
     id: UUID
     status: str
+    product_source: ProductSourceKind
     image_text_language: ImageTextLanguage
+    product_title: str | None = None
+    product_name: str | None = None
+    product_info: str | None = None
     upload_to_oss: bool
     stage_snapshot: dict = Field(default_factory=dict)
     result: dict = Field(default_factory=dict)

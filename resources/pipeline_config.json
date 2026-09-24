@@ -2,10 +2,15 @@
   "inputs": {
     "seed_listing": "initial-samples/Amazon_Listing_Copy_CN_EN.txt",
     "asset_guide": "initial-samples/Asset_Usage_Guide.txt",
-    "image_prompt": "image_prompt_template.txt",
+    "image_prompt": "image_prompt_template_亚马逊英文.txt",
     "image_prompts": {
-      "en": "image_prompt_template.txt",
-      "zh-CN": "image_prompt_template_Chinese.txt"
+      "amazon": {
+        "en": "image_prompt_template_亚马逊英文.txt",
+        "zh-CN": "image_prompt_template_亚马逊中文.txt"
+      },
+      "taobao": {
+        "zh-CN": "image_prompt_template_淘宝.txt"
+      }
     },
     "image_modules": "image_modules.json",
     "seed_image": "initial-samples/图片1.jpg",

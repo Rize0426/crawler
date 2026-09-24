@@ -2295,8 +2295,28 @@
             "format": "binary",
             "title": "Image"
           },
+          "product_source": {
+            "$ref": "#/components/schemas/ProductSourceKind",
+            "default": "amazon"
+          },
           "image_text_language": {
-            "$ref": "#/components/schemas/ImageTextLanguage"
+            "$ref": "#/components/schemas/ImageTextLanguage",
+            "default": "en"
+          },
+          "product_title": {
+            "type": "string",
+            "title": "Product Title",
+            "default": ""
+          },
+          "product_name": {
+            "type": "string",
+            "title": "Product Name",
+            "default": ""
+          },
+          "product_info": {
+            "type": "string",
+            "title": "Product Info",
+            "default": ""
           },
           "upload_to_oss": {
             "type": "boolean",
@@ -2306,8 +2326,7 @@
         },
         "type": "object",
         "required": [
-          "image",
-          "image_text_language"
+          "image"
         ],
         "title": "Body_create_single_image_job_api_v1_single_image_jobs_post"
       },
@@ -2479,6 +2498,27 @@
             },
             "type": "array",
             "title": "Warnings"
+          },
+          "public_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Public Url"
+          },
+          "public_verified": {
+            "type": "boolean",
+            "title": "Public Verified",
+            "default": false
+          },
+          "white_background": {
+            "type": "boolean",
+            "title": "White Background",
+            "default": false
           }
         },
         "type": "object",
@@ -2718,6 +2758,11 @@
           "listing": {
             "$ref": "#/components/schemas/ListingDraft-Input"
           },
+          "form_data": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Form Data"
+          },
           "assets": {
             "items": {
               "$ref": "#/components/schemas/InputAsset"
@@ -2835,6 +2880,11 @@
           "listing": {
             "$ref": "#/components/schemas/ListingDraft-Output"
           },
+          "form_data": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Form Data"
+          },
           "assets": {
             "items": {
               "$ref": "#/components/schemas/InputAsset"
@@ -2905,6 +2955,15 @@
         ],
         "title": "ProductPatch"
       },
+      "ProductSourceKind": {
+        "type": "string",
+        "enum": [
+          "amazon",
+          "taobao"
+        ],
+        "title": "ProductSourceKind",
+        "description": "受支持的公开商品数据源。"
+      },
       "ProductStatus": {
         "type": "string",
         "enum": [
@@ -2935,8 +2994,44 @@
             "type": "string",
             "title": "Status"
           },
+          "product_source": {
+            "$ref": "#/components/schemas/ProductSourceKind"
+          },
           "image_text_language": {
             "$ref": "#/components/schemas/ImageTextLanguage"
+          },
+          "product_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Product Title"
+          },
+          "product_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Product Name"
+          },
+          "product_info": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Product Info"
           },
           "upload_to_oss": {
             "type": "boolean",
@@ -3002,6 +3097,7 @@
         "required": [
           "id",
           "status",
+          "product_source",
           "image_text_language",
           "upload_to_oss"
         ],

@@ -177,7 +177,12 @@ class SingleImageJobRecord(TimestampMixin, Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     owner_id: Mapped[str] = mapped_column(String(120), index=True, default="local")
     status: Mapped[str] = mapped_column(String(40), index=True, default="queued")
+    # 来源和图片文案语言分开保存，便于亚马逊中文任务重试时复用同一检索来源。
+    product_source: Mapped[str] = mapped_column(String(20), default="amazon")
     image_text_language: Mapped[str] = mapped_column(String(10), default="en")
+    input_product_title: Mapped[str | None] = mapped_column(Text, nullable=True)
+    input_product_name: Mapped[str | None] = mapped_column(Text, nullable=True)
+    input_product_info: Mapped[str | None] = mapped_column(Text, nullable=True)
     upload_to_oss: Mapped[bool] = mapped_column(Boolean, default=False)
     input_path: Mapped[str] = mapped_column(Text)
     input_filename: Mapped[str] = mapped_column(String(255))

@@ -701,7 +701,25 @@ export interface components {
              * Format: binary
              */
             image: string;
+            /** @default amazon */
+            product_source: components["schemas"]["ProductSourceKind"];
+            /** @default en */
             image_text_language: components["schemas"]["ImageTextLanguage"];
+            /**
+             * Product Title
+             * @default
+             */
+            product_title: string;
+            /**
+             * Product Name
+             * @default
+             */
+            product_name: string;
+            /**
+             * Product Info
+             * @default
+             */
+            product_info: string;
             /**
              * Upload To Oss
              * @default false
@@ -780,6 +798,18 @@ export interface components {
             valid: boolean;
             /** Warnings */
             warnings?: string[];
+            /** Public Url */
+            public_url?: string | null;
+            /**
+             * Public Verified
+             * @default false
+             */
+            public_verified: boolean;
+            /**
+             * White Background
+             * @default false
+             */
+            white_background: boolean;
         };
         /**
          * IssueLevel
@@ -881,6 +911,10 @@ export interface components {
             package_height?: components["schemas"]["SourceField_float_"];
             size_template_id?: components["schemas"]["SourceField_str_"];
             listing?: components["schemas"]["ListingDraft-Input"];
+            /** Form Data */
+            form_data?: {
+                [key: string]: unknown;
+            };
             /** Assets */
             assets?: components["schemas"]["InputAsset"][];
             /** Skus */
@@ -936,6 +970,10 @@ export interface components {
             package_height?: components["schemas"]["SourceField_float_"];
             size_template_id?: components["schemas"]["SourceField_str_"];
             listing?: components["schemas"]["ListingDraft-Output"];
+            /** Form Data */
+            form_data?: {
+                [key: string]: unknown;
+            };
             /** Assets */
             assets?: components["schemas"]["InputAsset"][];
             /** Skus */
@@ -967,6 +1005,12 @@ export interface components {
             draft: components["schemas"]["ProductDraft-Input"];
         };
         /**
+         * ProductSourceKind
+         * @description 受支持的公开商品数据源。
+         * @enum {string}
+         */
+        ProductSourceKind: "amazon" | "taobao";
+        /**
          * ProductStatus
          * @enum {string}
          */
@@ -980,7 +1024,14 @@ export interface components {
             id: string;
             /** Status */
             status: string;
+            product_source: components["schemas"]["ProductSourceKind"];
             image_text_language: components["schemas"]["ImageTextLanguage"];
+            /** Product Title */
+            product_title?: string | null;
+            /** Product Name */
+            product_name?: string | null;
+            /** Product Info */
+            product_info?: string | null;
             /** Upload To Oss */
             upload_to_oss: boolean;
             /** Stage Snapshot */

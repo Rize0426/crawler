@@ -34,7 +34,8 @@ from app.domain.contracts import BatchStatus, FieldSource, ImageTextLanguage, Pr
 from app.domain.state_machine import ensure_product_transition
 from app.export.templates import TEMPLATES, get_platform_template
 from app.importers.service import import_content_sha256
-from app.product_sources.routing import source_route_for_language
+from app.product_sources.contracts import ProductSourceKind
+from app.product_sources.routing import source_route_for_language, source_route_for_source
 from app.settings import get_settings
 from app.worker.actors import parse_import, recover_stale_jobs, run_product, run_single_image_job
 
@@ -51,10 +52,15 @@ def _owned_batch(db: Session, batch_id: UUID, user_id: str) -> BatchRecord:
     return batch
 
 
-def _owned_single_job(db: Session, job_id: UUID, user_id: str) -> SingleImageJobRecord:
-    job = db.scalar(select(SingleImageJobRecord).where(
+def _owned_single_job(
+    db: Session, job_id: UUID, user_id: str, *, for_update: bool = False,
+) -> SingleImageJobRecord:
+    statement = select(SingleImageJobRecord).where(
         SingleImageJobRecord.id == job_id, SingleImageJobRecord.owner_id == user_id,
-    ))
+    )
+    if for_update:
+        statement = statement.with_for_update()
+    job = db.scalar(statement)
     if not job:
         raise HTTPException(status_code=404, detail="单图任务不存在")
     return job
@@ -72,7 +78,10 @@ def _single_job_response(db: Session, job: SingleImageJobRecord) -> SingleImageJ
     snapshot.pop("reference_candidate_top", None)
     description = snapshot.get("description")
     if isinstance(description, dict):
-        route = source_route_for_language(job.image_text_language)
+        product_source = getattr(job, "product_source", None) or source_route_for_language(
+            job.image_text_language
+        ).source
+        route = source_route_for_source(product_source)
         snapshot["description"] = {
             key: description.get(key) for key in (
                 route.title_field,
@@ -82,6 +91,7 @@ def _single_job_response(db: Session, job: SingleImageJobRecord) -> SingleImageJ
                 route.reference_queries_field,
                 route.must_have_terms_field,
                 route.hard_exclusions_field,
+                "image_title", "product_name", "product_info", "product_copy_sources",
                 "confidence", "uncertainties",
             ) if key in description
         }
@@ -93,7 +103,14 @@ def _single_job_response(db: Session, job: SingleImageJobRecord) -> SingleImageJ
     ) for item in records]
     return SingleImageJobResponse(
         id=job.id, status=job.status,
+        product_source=ProductSourceKind(
+            getattr(job, "product_source", None)
+            or source_route_for_language(job.image_text_language).source.value
+        ),
         image_text_language=ImageTextLanguage(job.image_text_language),
+        product_title=getattr(job, "input_product_title", None),
+        product_name=getattr(job, "input_product_name", None),
+        product_info=getattr(job, "input_product_info", None),
         upload_to_oss=job.upload_to_oss, stage_snapshot=snapshot,
         result=job.result or {}, retry_count=job.retry_count,
         next_retry_at=job.next_retry_at.isoformat() if job.next_retry_at else None,
@@ -710,11 +727,19 @@ def download_optimized_copy(product_id: UUID, db: Db, user_id: User) -> FileResp
 @router.post("/single-image-jobs", response_model=SingleImageJobResponse, status_code=202)
 def create_single_image_job(
     db: Db, user_id: User, image: UploadFile = File(...),
-    image_text_language: ImageTextLanguage = Form(...), upload_to_oss: bool = Form(False),
+    product_source: ProductSourceKind = Form(ProductSourceKind.AMAZON),
+    image_text_language: ImageTextLanguage = Form(ImageTextLanguage.EN),
+    product_title: str = Form(""), product_name: str = Form(""), product_info: str = Form(""),
+    upload_to_oss: bool = Form(False),
 ) -> SingleImageJobResponse:
     """校验并保存一张商品图，随后把耗时流程投入 worker。"""
 
     settings = get_settings()
+    if product_source == ProductSourceKind.TAOBAO and image_text_language != ImageTextLanguage.ZH_CN:
+        raise HTTPException(status_code=422, detail="淘宝来源只支持简体中文图片文案")
+    product_title = product_title.strip()
+    product_name = product_name.strip()
+    product_info = product_info.strip()
     suffix = Path(image.filename or "upload").suffix.lower()
     if suffix not in {".jpg", ".jpeg", ".png", ".webp"}:
         raise HTTPException(status_code=422, detail="仅支持 JPG、JPEG、PNG 或 WebP")
@@ -743,7 +768,9 @@ def create_single_image_job(
         raise HTTPException(status_code=422, detail=f"图片无法解码：{error}") from error
     job = SingleImageJobRecord(
         id=job_id, owner_id=user_id, status="queued",
-        image_text_language=image_text_language.value, upload_to_oss=upload_to_oss,
+        product_source=product_source.value, image_text_language=image_text_language.value,
+        input_product_title=product_title or None, input_product_name=product_name or None,
+        input_product_info=product_info or None, upload_to_oss=upload_to_oss,
         input_path=str(path.resolve()), input_filename=image.filename or path.name,
         input_mime_type=actual_mime or image.content_type or "application/octet-stream",
         stage_snapshot={"stage": "queued", "progress": 0}, result={},
@@ -787,7 +814,8 @@ async def single_image_events(job_id: UUID, db: Db, user_id: User) -> StreamingR
 def retry_single_image_job(
     job_id: UUID, payload: SingleImageRetryRequest, db: Db, user_id: User,
 ) -> MessageResponse:
-    job = _owned_single_job(db, job_id, user_id)
+    # 事务行锁使重试状态检查、入队状态写入在并发请求间原子化。
+    job = _owned_single_job(db, job_id, user_id, for_update=True)
     if job.status not in {"partial", "failed", "waiting_rate_limit", "completed"}:
         raise HTTPException(status_code=409, detail="当前任务状态不能重试")
     if (

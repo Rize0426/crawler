@@ -40,13 +40,14 @@ class SingleImageGenerationTests(unittest.TestCase):
                 workflow.resolve_input_image(str(root))
 
     def test_single_image_runtime_routes_template_copy_source_and_collection_language(self) -> None:
-        """单图执行入口必须把同一语言贯穿模板、描述字段、数据源和采集请求。"""
+        """单图执行入口必须显式拆分来源、模板文案语言和检索语言。"""
 
         source = inspect.getsource(workflow.run_single_image_generation)
-        self.assertIn("image_prompt_path(language)", source)
+        self.assertIn("image_prompt_path(language, source_kind)", source)
         self.assertIn("description[route.product_description_field]", source)
         self.assertIn("source=route.source", source)
         self.assertIn("image_text_language=language", source)
+        self.assertIn("product_source=source_kind", source)
 
     def test_ecom_result_prevents_browser_fallback(self) -> None:
         """内网已有严格相关候选时不启动本机浏览器搜索。"""

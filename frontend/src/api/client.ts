@@ -84,15 +84,28 @@ export interface ManagedFile {
 export interface SingleImageJob {
   id: string
   status: string
+  product_source: 'amazon' | 'taobao'
   image_text_language: 'zh-CN' | 'en'
+  product_title?: string | null
+  product_name?: string | null
+  product_info?: string | null
   upload_to_oss: boolean
-  stage_snapshot: Record<string, unknown> & { stage?: string; progress?: number; top1?: { title?: string; asin?: string } }
+  stage_snapshot: Record<string, unknown> & { stage?: string; progress?: number; current_image_slot?: string; failed_image_slot?: string; top1?: { title?: string; asin?: string } }
   result: Record<string, unknown> & { images?: Array<{ ok: boolean; slot: string; file_id?: string; url?: string; error?: string }>; images_ok?: number }
   retry_count: number
   next_retry_at?: string | null
   error_code?: string | null
   error_message?: string | null
   files: ManagedFile[]
+}
+
+export interface SingleImageJobCreateOptions {
+  productSource: 'amazon' | 'taobao'
+  imageTextLanguage: 'zh-CN' | 'en'
+  productTitle: string
+  productName: string
+  productInfo: string
+  uploadToOss: boolean
 }
 
 const headers = { 'Content-Type': 'application/json' }
@@ -141,11 +154,15 @@ export const api = {
     body.append('kind', 'auto')
     return request<{ import_ids: string[]; status: string }>(`/api/v1/batches/${id}/imports`, { method: 'POST', body })
   },
-  createSingleImageJob: (image: File, imageTextLanguage: 'zh-CN' | 'en', uploadToOss: boolean) => {
+  createSingleImageJob: (image: File, payload: SingleImageJobCreateOptions) => {
     const body = new FormData()
     body.append('image', image)
-    body.append('image_text_language', imageTextLanguage)
-    body.append('upload_to_oss', String(uploadToOss))
+    body.append('product_source', payload.productSource)
+    body.append('image_text_language', payload.imageTextLanguage)
+    body.append('product_title', payload.productTitle)
+    body.append('product_name', payload.productName)
+    body.append('product_info', payload.productInfo)
+    body.append('upload_to_oss', String(payload.uploadToOss))
     return request<SingleImageJob>('/api/v1/single-image-jobs', { method: 'POST', body })
   },
   getSingleImageJob: (id: string) => request<SingleImageJob>(`/api/v1/single-image-jobs/${id}`),

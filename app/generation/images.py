@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import json
+import math
+import time
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -11,7 +13,8 @@ from typing import Any
 from PIL import Image, ImageFilter, ImageOps
 
 from app.domain.contracts import ImageTextLanguage
-from app.http_client import http_json, http_multipart_json
+from app.http_client import HttpRequestError, http_json, http_multipart_json
+from app.product_sources.contracts import ProductSourceKind
 
 OUTPUT_SIZE = (1536, 864)
 REQUEST_SIZE = "1536x864"
@@ -22,6 +25,11 @@ PRODUCT_MAIN_SLOTS = (PRODUCT_MAIN_PLAIN_SLOT, PRODUCT_MAIN_TEXT_SLOT)
 PRODUCT_MAIN_OUTPUT_SIZE = (480, 480)
 PRODUCT_MAIN_REQUEST_SIZE = "1024x1024"
 PRODUCT_MAIN_MAX_BYTES = 3 * 1024 * 1024
+AMAZON_ZH_DETAIL_OUTPUT_SIZE = (960, 1280)
+AMAZON_ZH_DETAIL_REQUEST_SIZE = "1024x1536"
+DETAIL_MAX_BYTES = 3 * 1024 * 1024
+IMAGE_TRANSIENT_RETRY_MAX_DELAY = 60.0
+IMAGE_EDIT_TIMEOUT_SECONDS = 300
 
 
 def load_image_modules(path: Path) -> list[dict[str, str]]:
@@ -63,13 +71,54 @@ def image_prompt(
     language_instruction = (
         "生成图片中的标题、卖点、标签及其他可见文案必须使用简体中文；品牌名、型号和计量单位按商品事实原样保留，避免无意中英文混排。"
         if language == ImageTextLanguage.ZH_CN else
-        "生成图片中的标题、卖点、标签及其他可见文案必须使用简体中文；品牌名、型号和计量单位按商品事实原样保留，避免无意中英文混排。"
-        #"生成图片中的标题、卖点、标签及其他可见文案必须使用英文；品牌名、型号和计量单位按商品事实原样保留，避免无意中英文混排。"
+        "生成图片中的标题、卖点、标签及其他可见文案必须使用英文；品牌名、型号和计量单位按商品事实原样保留，避免无意中英文混排。"
     )
     return (
         template.replace("{{product_copy}}", str(product_copy or "").strip())
         + f"\n本次单张图片生成主题：{module_brief.strip()}\n图片文案语言：{language.value}。{language_instruction}\n"
     )
+
+
+def compose_product_copy(
+    product_title: str,
+    product_name: str,
+    product_info: str,
+    image_text_language: ImageTextLanguage | str,
+) -> str:
+    """把最终三项文案整理成模板 ``product_copy`` 的稳定结构。"""
+
+    language = ImageTextLanguage(image_text_language)
+    labels = (
+        ("商品标题", "商品名称", "商品信息")
+        if language == ImageTextLanguage.ZH_CN
+        else ("Product title", "Product name", "Product information")
+    )
+    values = (product_title, product_name, product_info)
+    return "\n".join(
+        f"{label}：{str(value or '').strip()}"
+        for label, value in zip(labels, values, strict=True)
+    )
+
+
+def detail_image_generation_options(
+    source: ProductSourceKind | str,
+    image_text_language: ImageTextLanguage | str,
+) -> dict[str, Any]:
+    """返回详情图输出约束；亚马逊中文使用 3:4 且限制为 3 MiB。"""
+
+    normalized_source = ProductSourceKind(source)
+    language = ImageTextLanguage(image_text_language)
+    if normalized_source == ProductSourceKind.AMAZON and language == ImageTextLanguage.ZH_CN:
+        return {
+            "output_size": AMAZON_ZH_DETAIL_OUTPUT_SIZE,
+            "request_size": AMAZON_ZH_DETAIL_REQUEST_SIZE,
+            "max_output_bytes": DETAIL_MAX_BYTES,
+        }
+    return {
+        "output_size": OUTPUT_SIZE,
+        "request_size": REQUEST_SIZE,
+        "max_output_bytes": None,
+    }
 
 
 def plain_product_main_image_prompt(
@@ -91,7 +140,8 @@ def plain_product_main_image_prompt(
 
 def product_main_image_prompt(
     product_title: str,
-    product_copy: str,
+    product_name: str,
+    product_info: str,
     image_text_language: ImageTextLanguage | str = ImageTextLanguage.EN,
 ) -> str:
     """构建独立商品主图提示词，不读取或改写现有详情图提示词模板。"""
@@ -101,14 +151,14 @@ def product_main_image_prompt(
         "所有可见文案必须使用简体中文。顶部标题不超过 12 个汉字，底部商品名称不超过 8 个汉字。"
         if language == ImageTextLanguage.ZH_CN
         else
-        "所有可见文案必须使用简体中文。顶部标题不超过 12 个汉字，底部商品名称不超过 8 个汉字。"
-        #"All visible copy must be in English. Use at most 5 words in the top title and 4 words in the bottom product name."
+        "All visible copy must be in English. Use at most 5 words in the top title and 4 words in the bottom product name."
     )
     return f"""仅依据随请求提供的唯一一张用户输入白底商品主图，生成一张新的 1:1 电商商品主图。
 这张输入图是唯一视觉依据；不得引用、模仿或引入任何抓取商品图、外部参考图及其构图、场景、配件或元素。严格保持输入商品的外形、结构、颜色、材质和可见细节，不得改变商品身份，不得增加商品部件。
 
-商品识别标题：{str(product_title or '').strip()}
-商品识别描述：{str(product_copy or '').strip()}
+顶部商品标题（必须原样使用，不得改写或与名称互换）：{str(product_title or '').strip()}
+底部商品名称（必须原样使用，不得改写或与标题互换）：{str(product_name or '').strip()}
+商品信息（仅作为商品事实和视觉设计依据）：{str(product_info or '').strip()}
 
 画面在垂直方向组织为三个横向区域：
 1. 顶部是一条高度不超过画面 10% 的极简文字色带。色带使用从输入商品主体主要构成颜色中提取的一种纯色，不使用渐变；根据商品事实提炼“品类 + 特征或用途”的短标题，例如“3D打印创意桌面摆件”，只写一行。
@@ -215,7 +265,7 @@ def _generate_image_from_references(
                         "size": request_size, "response_format": "b64_json",
                     },
                     files=[("image[]", path) for path in reference_paths],
-                    api_key=api_key, timeout=600, retries=0,
+                    api_key=api_key, timeout=IMAGE_EDIT_TIMEOUT_SECONDS, retries=0,
                 )
                 data = response.get("data") or []
                 encoded = data[0].get("b64_json", "") if data and isinstance(data[0], dict) else ""
@@ -243,6 +293,12 @@ def _generate_image_from_references(
             print(f"[!] 图片生成失败 ({attempt}/{retries + 1}): {last_error[:200]}")
             if "401" in last_error or "403" in last_error or "INVALID_API_KEY" in last_error:
                 break
+            # 本层统一控制“首次请求 + 一次重试”；HTTP 适配器保持 retries=0，避免请求次数被放大。
+            # 非瞬态错误沿用旧兼容行为，仍立即进入这唯一一次重试。
+            if attempt < retries + 1 and _is_transient_image_error(error):
+                delay = _image_retry_delay(error, attempt)
+                print(f"[!] 图片服务暂时不可用，将等待 {delay:g} 秒后重试", flush=True)
+                time.sleep(delay)
     return {
         "ok": False,
         "orchestrator_model": text_model,
@@ -253,9 +309,36 @@ def _generate_image_from_references(
     }
 
 
+def _is_transient_image_error(error: BaseException) -> bool:
+    """判断图片服务错误是否适合在同一轮生成中短暂退避后重试。"""
+
+    if isinstance(error, HttpRequestError):
+        status = error.status_code
+        return status is None or status == 429 or 500 <= status < 600
+    return isinstance(error, (TimeoutError, ConnectionError, OSError))
+
+
+def _image_retry_delay(error: BaseException, attempt: int) -> float:
+    """优先使用服务端 Retry-After，否则采用有限指数退避。"""
+
+    retry_after = getattr(error, "retry_after", None)
+    if retry_after is not None:
+        try:
+            value = float(retry_after)
+            if math.isfinite(value) and value > 0:
+                return min(value, IMAGE_TRANSIENT_RETRY_MAX_DELAY)
+        except (TypeError, ValueError):
+            pass
+    # 第一次失败默认等待 5 秒，后续轮次继续加倍但不超过 60 秒。
+    return min(5.0 * (2 ** max(0, attempt - 1)), IMAGE_TRANSIENT_RETRY_MAX_DELAY)
+
+
 def generate_detail_image(
     config: dict[str, str], prompt: str, output: Path, reference_paths: list[Path], retries: int = 1,
     *, external_reference_paths: list[Path] | None = None,
+    output_size: tuple[int, int] = OUTPUT_SIZE,
+    request_size: str = REQUEST_SIZE,
+    max_output_bytes: int | None = None,
 ) -> dict[str, Any]:
     """只用输入图和外部参考图生成详情图，并保留外部参考图门禁。"""
 
@@ -273,6 +356,9 @@ def generate_detail_image(
         reference_paths,
         retries,
         reference_mode="external_reference_edit",
+        output_size=output_size,
+        request_size=request_size,
+        max_output_bytes=max_output_bytes,
     )
 
 
