@@ -7,14 +7,17 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from app.config import image_api_connection
 from app.importers.vision import select_generation_references
 from app.io_utils import save_json
 from app.product_sources import ProductSourceKind, TOP_PRODUCT_COUNT
 from app.product_utils import normalize_product
 from app.vision.contracts import ExternalReferenceUnavailable
+from app.vision.candidate_semantics import review_candidate_thumbnails
 from app.vision.reference_download import (
     REFERENCE_COUNT,
     download_reference_candidates,
+    select_top_candidate_by_thumbnail,
     select_diverse_reference_indices as _select_diverse_reference_indices,
 )
 
@@ -47,21 +50,49 @@ def ensure_generation_references(
             "failures": [{"reason": "empty_candidate_pool"}],
         })
         raise ExternalReferenceUnavailable("候选池为空，无法获取外部商品参考图")
-    top = candidates[0]
-    top = dict(top)
-    top["_reference_candidate_pool"] = [dict(item) for item in candidates]
+    intent_data: dict[str, Any] = {}
     intent_path = candidate_file.parent / "retrieval_intent.json"
     if intent_path.is_file():
-        intent_data = json.loads(intent_path.read_text(encoding="utf-8"))
-        if isinstance(intent_data, dict):
-            top["_retrieval_intent"] = {
-                key: intent_data.get(key)
-                for key in (
-                    "category_hypotheses", "must_have_terms", "optional_terms", "hard_exclusions",
-                    "approximate_reference_categories", "core_queries", "synonym_queries",
-                    "scenario_queries", "language",
-                )
-            }
+        loaded_intent = json.loads(intent_path.read_text(encoding="utf-8"))
+        intent_data = loaded_intent if isinstance(loaded_intent, dict) else {}
+    semantic_reviewer = None
+    base_url, api_key = image_api_connection(config)
+    valid_inputs = [Path(path) for path in (input_images or []) if Path(path).is_file()]
+    if base_url and api_key and valid_inputs:
+        semantic_reviewer = lambda reviewable: review_candidate_thumbnails(
+            input_images=valid_inputs,
+            candidates=reviewable,
+            description=intent_data,
+            config=config,
+            destination=destination / "reference_top10_thumbnails",
+        )
+    if semantic_reviewer is not None:
+        top = select_top_candidate_by_thumbnail(
+            candidates,
+            valid_inputs,
+            destination / "reference_top10_thumbnails",
+            source=source,
+            semantic_reviewer=semantic_reviewer,
+        )
+        selected_key = str(top.get("id") or top.get("asin") or top.get("url") or "")
+        ordered_candidates = [top, *[
+            item for item in candidates
+            if str(item.get("id") or item.get("asin") or item.get("url") or "") != selected_key
+        ]]
+    else:
+        top = candidates[0]
+        ordered_candidates = candidates
+    top = dict(top)
+    top["_reference_candidate_pool"] = [dict(item) for item in ordered_candidates]
+    if intent_data:
+        top["_retrieval_intent"] = {
+            key: intent_data.get(key)
+            for key in (
+                "category_hypotheses", "must_have_terms", "optional_terms", "hard_exclusions",
+                "approximate_reference_categories", "core_queries", "synonym_queries",
+                "scenario_queries", "language",
+            )
+        }
     downloaded = download_reference_candidates(
         top, destination / "reference_candidates", source=source, input_images=input_images,
     )
@@ -108,6 +139,7 @@ def ensure_generation_references(
         "image_similarity_audit": top.get("image_similarity_audit"),
         "reference_composite_score": top.get("_reference_composite_score"),
         "reference_visual_score": top.get("_reference_visual_score"),
+        "reference_semantic_review": top.get("_reference_semantic_review"),
         "reference_fallback_reason": top.get("_reference_fallback_reason"),
         "reference_selected_images": selected_product_sources,
         "valid_reference_image_count": selected_external_count,

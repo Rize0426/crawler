@@ -12,7 +12,7 @@ from typing import Any
 
 from PIL import Image
 
-from app.config import configured_es_url, load_dotenv, validate_service_config
+from app.config import configured_es_url, image_api_connection, load_dotenv, validate_service_config
 from app.domain.contracts import ImageTextLanguage
 from app.generation.images import (
     PRODUCT_MAIN_PLAIN_SLOT,
@@ -43,7 +43,12 @@ from app.product_sources import (
     source_route_for_source,
 )
 from app.product_utils import normalize_product
-from app.vision.candidate_retrieval import RetrievalIntent, candidate_is_eligible
+from app.vision.candidate_retrieval import (
+    RetrievalIntent,
+    candidate_eligibility_decision,
+    candidate_relevance_score,
+)
+from app.vision.candidate_semantics import review_candidate_thumbnails
 from app.vision.contracts import ExternalReferenceUnavailable
 from app.vision.reference_download import (
     REFERENCE_COUNT,
@@ -124,7 +129,8 @@ def _merge_enriched_candidates(
         # 详情采集器通常复制原字典，但显式恢复内部排序字段，兼容外部适配器。
         for field in (
             "_retrieval_score", "_public_rank_score", "_reference_review_score", "_reference_review",
-            "_reference_composite_score", "_reference_visual_score", "_top1_selection_mode",
+            "_reference_composite_score", "_reference_visual_score", "_reference_semantic_review",
+            "_top1_selection_mode",
             "_reference_fallback_reason",
         ):
             if field in item and field not in updated:
@@ -183,22 +189,12 @@ def _candidate_retrieval_score(
         str(raw.get("title") or ""), str(raw.get("summary") or ""),
         " ".join(str(value) for value in raw.get("categories", []) if value),
     ]).lower().replace("-", " ")
-    query_score = 0.0
     language = ImageTextLanguage(language)
     route = source_route_for_language(language)
-    for query in queries:
-        tokens = (
-            list(dict.fromkeys(re.findall(r"[\u3400-\u9fff]{2,}", query)))
-            if language == ImageTextLanguage.ZH_CN
-            else list(dict.fromkeys(re.findall(r"[a-z0-9]+", query.lower().replace("-", " "))))
-        )
-        if tokens:
-            if language == ImageTextLanguage.ZH_CN:
-                compact = re.sub(r"\s+", "", searchable)
-                coverage = sum(token in compact for token in tokens) / len(tokens)
-            else:
-                coverage = sum(bool(re.search(rf"\b{re.escape(token)}\b", searchable)) for token in tokens) / len(tokens)
-            query_score = max(query_score, coverage)
+    query_score = candidate_relevance_score(
+        raw,
+        RetrievalIntent(core_queries=tuple(queries), language=language),
+    )
     must_terms = description.get(route.must_have_terms_field)
     must_terms = [str(value).lower() for value in must_terms] if isinstance(must_terms, list) else []
     generic_terms = {
@@ -213,7 +209,10 @@ def _candidate_retrieval_score(
             )
             if token not in generic_terms
         ]
-    must_score = sum(term in searchable for term in must_terms) / len(must_terms) if must_terms else 0.0
+    must_score = candidate_relevance_score(
+        raw,
+        RetrievalIntent(must_have_terms=tuple(must_terms), language=language),
+    ) if must_terms else 0.0
     discoveries = raw.get("discoveries")
     positions = [int(item.get("position") or 999) for item in discoveries if isinstance(item, dict)] if isinstance(discoveries, list) else []
     discovery_score = 1 / max(min(positions), 1) if positions else 0.0
@@ -235,10 +234,13 @@ def _candidate_shortlist(
     route = source_route_for_language(language)
     selected: list[dict[str, Any]] = []
     for item in dedupe_products(records):
-        if not candidate_is_eligible(
+        decision = candidate_eligibility_decision(
             item, intent,
             strict_match=lambda candidate, query: strict_relevance(candidate, query, language=language),
-        ):
+            allow_discovery_fallback=True,
+        )
+        item["_eligibility_audit"] = decision
+        if not decision["eligible"]:
             continue
         if any(strict_relevance(item, query, language=language) for query in queries) or _broad_relevance(
             item, queries, list(intent.hard_exclusions), language,
@@ -248,6 +250,12 @@ def _candidate_shortlist(
                 _candidate_retrieval_score(item, description, queries, language), 6,
             )
             selected.append(candidate)
+        else:
+            item["_eligibility_audit"] = {
+                **decision,
+                "eligible": False,
+                "reason": "broad_relevance_failed",
+            }
     if not selected:
         return []
     title = str(description.get(route.title_field) or queries[0]).strip()
@@ -336,6 +344,7 @@ def collect_top_product(
                     "count": 0, "status": "failed", "error": str(error)[:500],
                 })
     indexed = dedupe_products(indexed)
+    candidate_pool_size = len(indexed)
     save_json(output_dir / "ecom_query_audit.json", ecom_query_audit)
     preliminary = _candidate_shortlist(indexed, description, llm_queries, language=retrieval_language)
     save_json(output_dir / "ecom_shortlist.json", preliminary)
@@ -354,8 +363,14 @@ def collect_top_product(
         )
         audits.append(audit)
         records = dedupe_products(records)
+        candidate_pool_size = len(records)
         preliminary = _candidate_shortlist(records, description, llm_queries, language=retrieval_language)
         save_json(output_dir / "browser_shortlist.json", preliminary)
+        selected_keys = {_candidate_key(item) for item in preliminary}
+        save_json(
+            output_dir / "browser_rejected_candidates.json",
+            [item for item in records if _candidate_key(item) not in selected_keys],
+        )
         records = _review_candidates(preliminary, description, output_dir, config, "browser")
     elif not records and route.source == ProductSourceKind.TAOBAO:
         adapter = default_adapters()[route.source]
@@ -368,9 +383,15 @@ def collect_top_product(
         save_json(output_dir / "collection_audits.json", audits)
         ensure_taobao_search_succeeded(search_result.audit)
         records = dedupe_products(search_result.records)
+        candidate_pool_size = len(records)
         preliminary = _candidate_shortlist(records, description, llm_queries, language=retrieval_language)
         save_json(output_dir / "taobao_candidates.json", records)
         save_json(output_dir / "taobao_shortlist.json", preliminary)
+        selected_keys = {_candidate_key(item) for item in preliminary}
+        save_json(
+            output_dir / "taobao_rejected_candidates.json",
+            [item for item in records if _candidate_key(item) not in selected_keys],
+        )
         records = _review_candidates(preliminary, description, output_dir, config, "taobao")
     if not records:
         # 采集器已经返回脱敏审计；即使没有候选，也要先落盘浏览器启动、验证码或超时原因。
@@ -378,7 +399,7 @@ def collect_top_product(
         save_json(output_dir / "reference_downloads.json", {
             "attempted_candidates": [], "valid_external_image_count": 0,
             "target_count": REFERENCE_COUNT, "selected_images": [],
-            "candidate_pool_size": len(indexed),
+            "candidate_pool_size": candidate_pool_size,
             "failures": [{"reason": "no_eligible_product_candidates", "query": core_phrase}],
         })
         source_name = _source_display_name(route.source)
@@ -393,13 +414,25 @@ def collect_top_product(
         candidate.setdefault("_public_rank_score", float(candidate.get("_retrieval_score") or 0))
     save_json(output_dir / "top10_candidates.json", records)
 
-    # 搜索卡片阶段每件商品最多取一张缩略图，先完成 Top10 内的 40/60 视觉决选。
+    # 搜索卡片阶段每件商品最多取一张缩略图；生产配置存在时必须先做主体语义复核。
+    semantic_reviewer = None
+    if config:
+        base_url, api_key = image_api_connection(config)
+        if base_url and api_key:
+            semantic_reviewer = lambda candidates: review_candidate_thumbnails(
+                input_images=[input_image],
+                candidates=candidates,
+                description=description,
+                config=config,
+                destination=output_dir / "top10_thumbnails",
+            )
     raw_top = _shared_select_top_candidate_by_thumbnail(
         records,
         [input_image],
         output_dir / "top10_thumbnails",
         source=route.source,
         download_one=_download_single_reference_candidate,
+        semantic_reviewer=semantic_reviewer,
     )
 
     # 只有最终 Top1 可以访问详情页；任一终态（含启动失败或门禁）都不会在本轮重试。
@@ -449,8 +482,10 @@ def collect_top_product(
         "public_rank_score": raw_top.get("_public_rank_score"),
         "reference_composite_score": raw_top.get("_reference_composite_score"),
         "reference_visual_score": raw_top.get("_reference_visual_score"),
+        "reference_semantic_review": raw_top.get("_reference_semantic_review"),
         "reference_review_score": raw_top.get("_reference_review_score"),
         "reference_review": raw_top.get("_reference_review"),
+        "reference_semantic_review": raw_top.get("_reference_semantic_review"),
         "reference_fallback_reason": raw_top.get("_reference_fallback_reason"),
         "reference_selected_images": raw_top.get("_reference_selected_images", []),
     })
@@ -572,6 +607,7 @@ def run_single_image_generation(
         "public_rank_score": raw_top.get("_public_rank_score"),
         "reference_review_score": raw_top.get("_reference_review_score"),
         "reference_review": raw_top.get("_reference_review"),
+        "reference_semantic_review": raw_top.get("_reference_semantic_review"),
         "reference_fallback_reason": raw_top.get("_reference_fallback_reason"),
         "reference_selected_images": raw_top.get("_reference_selected_images", []),
     })
@@ -678,6 +714,7 @@ def run_single_image_generation(
         "top1_asin": str(raw_top.get("id") or raw_top.get("asin") or ""),
         "top1_selection_mode": raw_top.get("_top1_selection_mode", "public_rank_fallback"),
         "top1_reference_review": raw_top.get("_reference_review"),
+        "top1_semantic_review": raw_top.get("_reference_semantic_review"),
         "selected_references": [str(path.resolve()) for path in selected],
         "selected_reference_sources": selected_sources,
         "images": results,

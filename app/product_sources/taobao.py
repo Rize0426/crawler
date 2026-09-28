@@ -264,6 +264,10 @@ class _TaobaoRiskPause(RuntimeError):
         }
 
 
+class _TaobaoRiskStateError(RuntimeError):
+    """风控状态不可可靠读写时停止导航，避免保护逻辑失效。"""
+
+
 def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
     """读取非负整数配置，非法值回退到保守默认值。"""
 
@@ -307,9 +311,9 @@ def _load_risk_state(path: Path | None) -> dict[str, Any]:
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
-        raise RuntimeError(f"淘宝风控状态文件无法读取：{path}") from error
+        raise _TaobaoRiskStateError(f"淘宝风控状态文件无法读取：{path}") from error
     if not isinstance(state, dict):
-        raise RuntimeError(f"淘宝风控状态文件格式无效：{path}")
+        raise _TaobaoRiskStateError(f"淘宝风控状态文件格式无效：{path}")
     return state
 
 
@@ -319,11 +323,14 @@ def _write_risk_state(path: Path | None, state: dict[str, Any]) -> None:
     if not path:
         return
     temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True),
-        encoding="utf-8",
-    )
-    temporary.replace(path)
+    try:
+        temporary.write_text(
+            json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        temporary.replace(path)
+    except OSError as error:
+        raise _TaobaoRiskStateError(f"淘宝风控状态文件无法写入：{path}") from error
 
 
 def _prune_request_timestamps(state: dict[str, Any], now: datetime) -> list[str]:
@@ -373,6 +380,8 @@ def _check_risk_before_launch(profile_dir: Path | None) -> None:
     path = _risk_state_path(profile_dir)
     if not path:
         return
+    if profile_dir is None:
+        raise _TaobaoRiskStateError("共享淘宝风控状态需要配置持久 Profile 与文件锁")
     now = datetime.now(timezone.utc)
     state = _load_risk_state(path)
     _prune_request_timestamps(state, now)
@@ -401,18 +410,56 @@ def _reserve_navigation(profile_dir: Path | None, stage: str) -> dict[str, Any]:
     maximum = _env_int("TAOBAO_REQUEST_BUDGET_MAX", 10, minimum=1)
     if len(timestamps) >= maximum:
         raise _set_budget_pause(path, state, now)
+    # 导航间隔写入持久状态，使相邻任务也必须遵守同一节奏。
+    next_request_at = _parse_risk_timestamp(state.get("next_request_at"))
+    waited_seconds = 0.0
+    if next_request_at and next_request_at > now:
+        waited_seconds = max(0.0, (next_request_at - now).total_seconds())
+        time.sleep(waited_seconds)
+        now = datetime.now(timezone.utc)
+        timestamps = _prune_request_timestamps(state, now)
+    if len(timestamps) >= maximum:
+        raise _set_budget_pause(path, state, now)
     timestamps.append(now.isoformat())
+    delay_seconds = _request_delay_seconds(
+        risk_markers=list(state.get("last_risk_markers") or []),
+    )
     state.update({
         "request_timestamps": timestamps,
         "last_request_at": now.isoformat(),
         "last_request_stage": stage,
+        "last_request_delay_seconds": round(delay_seconds, 3),
+        "next_request_at": (now + timedelta(seconds=delay_seconds)).isoformat(),
     })
     _write_risk_state(path, state)
     return {
         "enabled": True,
         "request_count_in_window": len(timestamps),
         "request_budget_max": maximum,
+        "waited_seconds": round(waited_seconds, 3),
+        "next_request_at": state["next_request_at"],
     }
+
+
+def _record_navigation_markers(
+    profile_dir: Path | None, markers: list[str],
+) -> None:
+    """在页面完成后保存风险信号，并从完成时刻重新计算下一次导航时间。"""
+
+    path = _risk_state_path(profile_dir)
+    if not path:
+        return
+    state = _load_risk_state(path)
+    unique_markers = list(dict.fromkeys(markers))[:20]
+    state["last_risk_markers"] = unique_markers
+    now = datetime.now(timezone.utc)
+    delay_seconds = _request_delay_seconds(risk_markers=unique_markers)
+    completed_next = now + timedelta(seconds=delay_seconds)
+    current_next = _parse_risk_timestamp(state.get("next_request_at"))
+    if not current_next or completed_next > current_next:
+        state["next_request_at"] = completed_next.isoformat()
+        state["last_request_delay_seconds"] = round(delay_seconds, 3)
+    _write_risk_state(path, state)
 
 
 def _record_access_gate(
@@ -582,6 +629,8 @@ def _search_audit_status(
         "risk_cooldown_active", "request_budget_exhausted",
     }:
         return TaobaoCollectionStatus.BLOCKED
+    if stop_reason == "risk_state_error":
+        return TaobaoCollectionStatus.ERROR
     if "error" in statuses or "timeout" in statuses or len(page_audits) != planned_pages:
         if stop_reason in {
             "candidate_limit_reached", "pagination_duplicate_detected",
@@ -664,10 +713,8 @@ class TaobaoPlaywrightAdapter:
                                 # x5sec/secdev 只是常见安全脚本，不足以单独把正常零结果升级为门禁。
                                 combined_gate = bool(_has_strong_gate_marker(gate_markers) and not found)
                                 if strong_gate or combined_gate:
-                                    gate_state = _record_access_gate(
-                                        active_profile_dir, stage="search", markers=gate_markers,
-                                    )
-                                    risk_guard.update(gate_state)
+                                    # 先在内存中确定停止，状态文件写失败也不得继续下一个请求。
+                                    stop_reason = "access_gate"
                                     issues.append({
                                         "stage": "search", "query": query, "page": page_number,
                                         "issue": "captcha_or_login_page", "markers": gate_markers,
@@ -681,8 +728,20 @@ class TaobaoPlaywrightAdapter:
                                         "parsed_count": 0, "status": "access_gate",
                                         "gate_markers": gate_markers, "budget": budget,
                                     })
-                                    stop_reason = "access_gate"
+                                    try:
+                                        gate_state = _record_access_gate(
+                                            active_profile_dir, stage="search", markers=gate_markers,
+                                        )
+                                        risk_guard.update(gate_state)
+                                    except Exception as error:
+                                        risk_guard["state_write_error"] = type(error).__name__
+                                        issues.append({
+                                            "stage": "risk_guard",
+                                            "issue": "risk_state_write_failed",
+                                            "error": str(error)[:500],
+                                        })
                                     break
+                                _record_navigation_markers(active_profile_dir, gate_markers)
                                 current_ids = {str(item.get("id") or "") for item in found if item.get("id")}
                                 duplicate_reason = ""
                                 if page_number > 1:
@@ -749,6 +808,20 @@ class TaobaoPlaywrightAdapter:
                                     "remaining_seconds": pause.remaining_seconds,
                                 })
                                 stop_reason = pause.reason
+                            except _TaobaoRiskStateError as error:
+                                # 风控状态失效时立即失败关闭，不能换下一个关键词重试。
+                                issues.append({
+                                    "stage": "risk_guard", "query": query,
+                                    "page": page_number, "issue": "risk_state_error",
+                                    "error": str(error)[:500],
+                                })
+                                page_audits.append({
+                                    "query": query, "page": page_number,
+                                    "url": getattr(page, "url", url),
+                                    "parsed_count": 0, "status": "error",
+                                    "error": type(error).__name__,
+                                })
+                                stop_reason = "risk_state_error"
                             except PlaywrightTimeoutError:
                                 issues.append({
                                     "stage": "search", "query": query,
@@ -773,7 +846,11 @@ class TaobaoPlaywrightAdapter:
                                 page_number == effective_pages
                                 and query_index == len(request.queries) - 1
                             )
-                            if not stop_reason and not is_last_request:
+                            if (
+                                not stop_reason
+                                and not is_last_request
+                                and _risk_state_path(active_profile_dir) is None
+                            ):
                                 time.sleep(_request_delay_seconds(risk_markers=delay_markers))
                             if stop_reason:
                                 break
@@ -794,6 +871,12 @@ class TaobaoPlaywrightAdapter:
                 "remaining_seconds": pause.remaining_seconds,
             })
             stop_reason = pause.reason
+        except _TaobaoRiskStateError as error:
+            issues.append({
+                "stage": "risk_guard", "issue": "risk_state_error",
+                "error": str(error)[:500],
+            })
+            stop_reason = "risk_state_error"
         except Exception as error:
             issues.append({"stage": "browser", "issue": str(error)[:500]})
             stop_reason = stop_reason or "browser_error"
@@ -862,8 +945,8 @@ class TaobaoPlaywrightAdapter:
                 ) as context:
                     page = context.new_page()
                     for record_index, record in enumerate(records):
-                        # 第一条立即执行，后续商详只在真正发起导航前等待。
-                        if record_index:
+                        # 无持久风控状态时保留进程内节奏；持久模式由导航预约统一限速。
+                        if record_index and _risk_state_path(active_profile_dir) is None:
                             time.sleep(_request_delay_seconds(risk_markers=previous_detail_markers))
                         identifier = str(record.get("id") or record.get("asin") or "")
                         try:
@@ -889,10 +972,8 @@ class TaobaoPlaywrightAdapter:
                             previous_detail_markers = gate_markers
                             http_status = int(response.status) if response else None
                             if http_status in {403, 429} or _has_strong_gate_marker(gate_markers):
-                                gate_state = _record_access_gate(
-                                    active_profile_dir, stage="detail", markers=gate_markers,
-                                )
-                                risk_guard.update(gate_state)
+                                # 先终止详情循环，持久化异常不能退化为继续访问。
+                                detail_stop_reason = "access_gate"
                                 record["detail_status"] = "captcha_or_login_page"
                                 issues.append({
                                     "stage": "detail", "id": identifier,
@@ -903,9 +984,22 @@ class TaobaoPlaywrightAdapter:
                                     "http_status": http_status, "gate_markers": gate_markers,
                                     "budget": budget,
                                 })
-                                detail_stop_reason = "access_gate"
+                                try:
+                                    gate_state = _record_access_gate(
+                                        active_profile_dir, stage="detail", markers=gate_markers,
+                                    )
+                                    risk_guard.update(gate_state)
+                                except Exception as error:
+                                    risk_guard["state_write_error"] = type(error).__name__
+                                    issues.append({
+                                        "stage": "risk_guard",
+                                        "id": identifier,
+                                        "issue": "risk_state_write_failed",
+                                        "error": str(error)[:500],
+                                    })
                                 # 门禁代表当前 Profile 已进入风控，继续访问只会累积风险。
                                 break
+                            _record_navigation_markers(active_profile_dir, gate_markers)
                             data = _parse_detail_page(page)
                             record["title"] = _clean_text(data.get("title")) or record.get("title", "")
                             record["description"] = _clean_text(data.get("description"))
@@ -929,6 +1023,19 @@ class TaobaoPlaywrightAdapter:
                                 "remaining_seconds": pause.remaining_seconds,
                             })
                             detail_stop_reason = pause.reason
+                            break
+                        except _TaobaoRiskStateError as error:
+                            # 风控状态不可用时停止剩余详情，避免保护失效后继续访问。
+                            record["detail_status"] = "error"
+                            issues.append({
+                                "stage": "risk_guard", "id": identifier,
+                                "issue": "risk_state_error", "error": str(error)[:500],
+                            })
+                            detail_audits.append({
+                                "id": identifier, "status": "error",
+                                "error": type(error).__name__,
+                            })
+                            detail_stop_reason = "risk_state_error"
                             break
                         except PlaywrightTimeoutError:
                             record["detail_status"] = "timeout"
@@ -955,6 +1062,12 @@ class TaobaoPlaywrightAdapter:
                 "remaining_seconds": pause.remaining_seconds,
             })
             detail_stop_reason = pause.reason
+        except _TaobaoRiskStateError as error:
+            issues.append({
+                "stage": "risk_guard", "issue": "risk_state_error",
+                "error": str(error)[:500],
+            })
+            detail_stop_reason = "risk_state_error"
         except Exception as error:
             issues.append({"stage": "browser", "issue": str(error)[:500]})
             detail_stop_reason = detail_stop_reason or "browser_error"
@@ -963,6 +1076,8 @@ class TaobaoPlaywrightAdapter:
         } or any(item.get("status") == "access_gate" for item in detail_audits):
             status = TaobaoCollectionStatus.BLOCKED
         elif (
+            detail_stop_reason == "risk_state_error"
+            or
             any(item.get("status") in {"timeout", "error"} for item in detail_audits)
             or len(detail_audits) != len(records)
         ):

@@ -68,6 +68,65 @@ class ReferenceServiceTests(unittest.TestCase):
             self.assertEqual(top1["valid_reference_image_count"], 1)
             self.assertEqual(len(top1["reference_selected_images"]), 1)
 
+    def test_batch_reference_download_uses_shared_semantic_top1_selection(self) -> None:
+        """批次生图必须在完整候选池中执行与单图相同的语义 Top1 决选。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "run"
+            output.mkdir()
+            input_image = root / "input.jpg"
+            external = root / "external.jpg"
+            Image.new("RGB", (64, 64), "yellow").save(input_image)
+            Image.new("RGB", (64, 64), "blue").save(external)
+            first = {"id": "ROBOT", "title": "Robot", "image_urls": ["https://example.test/robot.jpg"]}
+            second = {"id": "MATCH", "title": "Cam Slider", "image_urls": ["https://example.test/match.jpg"]}
+            candidate_file = output / "reference_candidate_pool.json"
+            candidate_file.write_text(json.dumps([first, second]), encoding="utf-8")
+
+            selected_top = {
+                **second,
+                "_reference_composite_score": 0.88,
+                "_reference_semantic_review": {"same_product_type": True, "semantic_score": 0.9},
+                "_top1_selection_mode": "thumbnail_semantic_70_retrieval_20_visual_10",
+            }
+
+            def fake_download(raw_top, _destination, **_kwargs):
+                self.assertEqual(raw_top["id"], "MATCH")
+                self.assertEqual(
+                    [item["id"] for item in raw_top["_reference_candidate_pool"]],
+                    ["MATCH", "ROBOT"],
+                )
+                raw_top["_reference_selected_images"] = [{
+                    "file": str(external.resolve()), "url": "https://example.test/match.jpg",
+                    "candidate_id": "MATCH", "candidate_title": "Cam Slider",
+                }]
+                return [external]
+
+            with patch.object(
+                reference_service, "select_top_candidate_by_thumbnail", return_value=selected_top,
+            ) as selector, patch.object(
+                reference_service, "download_reference_candidates", side_effect=fake_download,
+            ), patch.object(
+                reference_service, "select_generation_references", return_value={"selected_indices": [1]},
+            ):
+                selected = reference_service.ensure_generation_references(
+                    explicit_paths=[], candidate_file=candidate_file, destination=output,
+                    config={
+                        "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
+                        "AIHUB_IMAGE_API_KEY": "test-key",
+                    },
+                    input_images=[input_image],
+                )
+
+            top1 = json.loads((output / "top1.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(selected, [external])
+        selector.assert_called_once()
+        self.assertIsNotNone(selector.call_args.kwargs["semantic_reviewer"])
+        self.assertEqual(top1["asin"], "MATCH")
+        self.assertEqual(top1["reference_semantic_review"]["semantic_score"], 0.9)
+
 
 if __name__ == "__main__":
     unittest.main()

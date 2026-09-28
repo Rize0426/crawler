@@ -19,14 +19,32 @@ from app.vision.contracts import ExternalReferenceUnavailable
 
 REFERENCE_COUNT = 3
 MAX_REFERENCE_CANDIDATES = 12
-PUBLIC_RANK_WEIGHT = 0.40
-VISUAL_SIMILARITY_WEIGHT = 0.60
+PUBLIC_RANK_WEIGHT = 0.20
+VISUAL_SIMILARITY_WEIGHT = 0.10
+SEMANTIC_SIMILARITY_WEIGHT = 0.70
+FALLBACK_PUBLIC_RANK_WEIGHT = 0.40
+FALLBACK_VISUAL_SIMILARITY_WEIGHT = 0.60
 
 
 def candidate_key(raw: dict[str, Any]) -> str:
     """返回候选的稳定键，避免同一商品因多个查询重复下载。"""
 
     return str(raw.get("id") or raw.get("asin") or raw.get("url") or "").strip()
+
+
+def _selection_score_weights(selection_mode: str) -> dict[str, float]:
+    """返回与实际选择模式一致的权重审计。"""
+
+    if selection_mode == "thumbnail_semantic_70_retrieval_20_visual_10":
+        return {
+            "semantic_similarity": SEMANTIC_SIMILARITY_WEIGHT,
+            "public_rank": PUBLIC_RANK_WEIGHT,
+            "visual_similarity": VISUAL_SIMILARITY_WEIGHT,
+        }
+    return {
+        "public_rank": FALLBACK_PUBLIC_RANK_WEIGHT,
+        "visual_similarity": FALLBACK_VISUAL_SIMILARITY_WEIGHT,
+    }
 
 
 def select_top_candidate_by_thumbnail(
@@ -36,8 +54,9 @@ def select_top_candidate_by_thumbnail(
     *,
     source: ProductSourceKind | str = ProductSourceKind.AMAZON,
     download_one: Callable[[dict[str, Any], Path, ProductSourceKind], dict[str, Any]] | None = None,
+    semantic_reviewer: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """在热门相似 Top10 内各取一张搜索缩略图，以 40/60 权重选出 Top1。"""
+    """下载 Top10 缩略图，并优先按主体语义、检索证据和低层视觉选择 Top1。"""
 
     ranked_candidates = candidates[:TOP_PRODUCT_COUNT]
     if not ranked_candidates:
@@ -92,12 +111,15 @@ def select_top_candidate_by_thumbnail(
         visual_score: dict[str, Any] | None = None
         thumbnail_file = ""
         downloaded = audit.get("downloaded", [])
-        if input_features and downloaded:
+        if downloaded:
             path = Path(str(downloaded[0]))
+            if path.is_file():
+                thumbnail_file = str(path.resolve())
+        if input_features and thumbnail_file:
+            path = Path(thumbnail_file)
             try:
                 with Image.open(path) as image:
                     visual_score = compare_image_sets(input_features, [extract_image_features(image)])
-                thumbnail_file = str(path.resolve())
             except Exception as error:
                 audit.setdefault("failures", []).append({
                     "file": str(path), "error": f"缩略图特征提取失败：{str(error)[:300]}",
@@ -116,48 +138,153 @@ def select_top_candidate_by_thumbnail(
         })
 
     visually_scored = [item for item in score_records if isinstance(item["visual_score"], dict)]
-    selection_mode = "thumbnail_visual_40_60" if input_features and visually_scored else "public_rank_fallback"
-    eligible = visually_scored if selection_mode == "thumbnail_visual_40_60" else score_records
-    for item in score_records:
-        visual = item["visual_score"]
-        item["composite_score"] = (
-            PUBLIC_RANK_WEIGHT * item["public_rank_normalized"]
-            + VISUAL_SIMILARITY_WEIGHT * float(visual["score"])
-            if selection_mode == "thumbnail_visual_40_60" and isinstance(visual, dict)
-            else item["public_rank_normalized"]
+    semantic_audit: dict[str, Any] | None = None
+    semantic_by_index: dict[int, dict[str, Any]] = {}
+
+    def save_selection_audit(
+        mode: str, selected_record: dict[str, Any] | None = None, error: str = "",
+    ) -> None:
+        """无论成功或失败都保存逐候选分项，避免只留下空结果。"""
+
+        ordered_scores = sorted(
+            score_records,
+            key=lambda item: float(item["composite_score"])
+            if item.get("composite_score") is not None else -1.0,
+            reverse=True,
         )
+        selected_candidate = selected_record.get("candidate") if selected_record else None
+        save_json(destination.parent / "top1_selection.json", {
+            "selection_mode": mode,
+            "candidate_limit": TOP_PRODUCT_COUNT,
+            "candidate_count": len(ranked_candidates),
+            "thumbnail_limit_per_candidate": 1,
+            "score_weights": _selection_score_weights(mode),
+            "top1_candidate_id": candidate_key(selected_candidate) if selected_candidate else None,
+            "top1_composite_score": selected_record.get("composite_score") if selected_record else None,
+            "top1_visual_score": selected_record.get("visual_score") if selected_record else None,
+            "top1_semantic_review": selected_record.get("semantic_review") if selected_record else None,
+            "semantic_review": semantic_audit,
+            "selection_error": error or None,
+            "input_feature_failures": input_feature_failures,
+            "candidate_scores": [
+                {key: value for key, value in item.items() if key != "candidate"}
+                for item in ordered_scores
+            ],
+        })
+
+    if semantic_reviewer is not None:
+        reviewable = [
+            {
+                "candidate_index": item["candidate_index"],
+                "candidate_id": item["candidate_id"],
+                "candidate_title": item["candidate_title"],
+                "candidate_categories": item["candidate"].get("categories", []),
+                "thumbnail_file": item["thumbnail_file"],
+            }
+            for item in score_records
+            if item["thumbnail_file"]
+        ]
+        if not reviewable:
+            for item in score_records:
+                item["semantic_review"] = None
+                item["composite_score"] = None
+            save_selection_audit(
+                "thumbnail_semantic_70_retrieval_20_visual_10",
+                error="Top1 候选均没有可供视觉语义复核的缩略图",
+            )
+            raise ExternalReferenceUnavailable("Top1 候选均没有可供视觉语义复核的缩略图")
+        try:
+            semantic_audit = semantic_reviewer(reviewable)
+        except Exception as error:
+            for item in score_records:
+                item["semantic_review"] = None
+                item["composite_score"] = None
+            save_selection_audit(
+                "thumbnail_semantic_70_retrieval_20_visual_10",
+                error=f"{type(error).__name__}: {str(error)[:500]}",
+            )
+            raise
+        semantic_by_index = {
+            int(item["candidate_index"]): item
+            for item in semantic_audit.get("candidates", [])
+            if isinstance(item, dict) and item.get("candidate_index") is not None
+        }
+        selection_mode = "thumbnail_semantic_70_retrieval_20_visual_10"
+        eligible = []
+        for item in score_records:
+            semantic = semantic_by_index.get(item["candidate_index"])
+            item["semantic_review"] = semantic
+            gate_reasons: list[str] = []
+            if not semantic:
+                gate_reasons.append("missing_semantic_review")
+            else:
+                if not semantic.get("same_product_type"):
+                    gate_reasons.append("different_product_type")
+                if not semantic.get("reference_usable"):
+                    gate_reasons.append("reference_not_usable")
+                if semantic.get("hard_conflict"):
+                    gate_reasons.append("hard_conflict")
+                if float(semantic.get("category_match") or 0) < 0.60:
+                    gate_reasons.append("category_match_below_0_60")
+                if float(semantic.get("structure_match") or 0) < 0.50:
+                    gate_reasons.append("structure_match_below_0_50")
+                if float(semantic.get("semantic_score") or 0) < 0.60:
+                    gate_reasons.append("semantic_score_below_0_60")
+            item["semantic_gate"] = {
+                "passed": not gate_reasons,
+                "reasons": gate_reasons,
+            }
+            if gate_reasons:
+                item["composite_score"] = None
+                continue
+            visual = item["visual_score"]
+            visual_score = float(visual["score"]) if isinstance(visual, dict) else 0.0
+            visual_weight = VISUAL_SIMILARITY_WEIGHT if isinstance(visual, dict) else 0.0
+            weight_total = SEMANTIC_SIMILARITY_WEIGHT + PUBLIC_RANK_WEIGHT + visual_weight
+            item["composite_score"] = (
+                SEMANTIC_SIMILARITY_WEIGHT * float(semantic["semantic_score"])
+                + PUBLIC_RANK_WEIGHT * item["public_rank_normalized"]
+                + visual_weight * visual_score
+            ) / weight_total
+            eligible.append(item)
+        if not eligible:
+            save_selection_audit(
+                selection_mode,
+                error="视觉语义复核未找到主体品类与结构可用的参考商品",
+            )
+            raise ExternalReferenceUnavailable("视觉语义复核未找到主体品类与结构可用的参考商品")
+    else:
+        selection_mode = "thumbnail_visual_40_60" if input_features and visually_scored else "public_rank_fallback"
+        eligible = visually_scored if selection_mode == "thumbnail_visual_40_60" else score_records
+        for item in score_records:
+            visual = item["visual_score"]
+            item["semantic_review"] = None
+            item["semantic_gate"] = None
+            item["composite_score"] = (
+                FALLBACK_PUBLIC_RANK_WEIGHT * item["public_rank_normalized"]
+                + FALLBACK_VISUAL_SIMILARITY_WEIGHT * float(visual["score"])
+                if selection_mode == "thumbnail_visual_40_60" and isinstance(visual, dict)
+                else item["public_rank_normalized"]
+            )
     eligible.sort(key=lambda item: item["composite_score"], reverse=True)
     selected_record = eligible[0]
     selected = selected_record["candidate"]
     selected["_public_rank_score"] = selected_record["public_rank_score"]
     selected["_reference_composite_score"] = selected_record["composite_score"]
     selected["_reference_visual_score"] = selected_record["visual_score"]
+    selected["_reference_semantic_review"] = selected_record.get("semantic_review")
     selected["_top1_selection_mode"] = selection_mode
     selected["_reference_fallback_reason"] = (
-        "在热门相似 Top10 内以一张搜索缩略图比较，按公开排名 40%、视觉相似度 60% 选择 Top1"
-        if selection_mode == "thumbnail_visual_40_60"
-        else "搜索缩略图无法完成视觉比较，按公开排名选择 Top1"
+        "在候选池内以主体语义 70%、检索证据 20%、低层视觉 10% 选择 Top1"
+        if selection_mode == "thumbnail_semantic_70_retrieval_20_visual_10"
+        else (
+            "未配置语义复核，按检索证据 40%、低层视觉 60% 选择 Top1"
+            if selection_mode == "thumbnail_visual_40_60"
+            else "未配置语义复核且缩略图无法比较，按检索证据选择 Top1"
+        )
     )
 
-    ordered_scores = sorted(score_records, key=lambda item: item["composite_score"], reverse=True)
-    save_json(destination.parent / "top1_selection.json", {
-        "selection_mode": selection_mode,
-        "candidate_limit": TOP_PRODUCT_COUNT,
-        "candidate_count": len(ranked_candidates),
-        "thumbnail_limit_per_candidate": 1,
-        "score_weights": {
-            "public_rank": PUBLIC_RANK_WEIGHT,
-            "visual_similarity": VISUAL_SIMILARITY_WEIGHT,
-        },
-        "top1_candidate_id": candidate_key(selected),
-        "top1_composite_score": selected_record["composite_score"],
-        "top1_visual_score": selected_record["visual_score"],
-        "input_feature_failures": input_feature_failures,
-        "candidate_scores": [
-            {key: value for key, value in item.items() if key != "candidate"}
-            for item in ordered_scores
-        ],
-    })
+    save_selection_audit(selection_mode, selected_record)
     return selected
 
 
@@ -227,21 +354,22 @@ def download_reference_candidates(
     save_json(destination.parent / "reference_downloads.json", {
         "attempted_candidates": [audit],
         "candidate_limit": 1,
-        "score_weights": {
-            "public_rank": PUBLIC_RANK_WEIGHT,
-            "visual_similarity": VISUAL_SIMILARITY_WEIGHT,
-        },
+        "score_weights": _selection_score_weights(
+            str(raw_top.get("_top1_selection_mode") or "public_rank_fallback")
+        ),
         "valid_external_image_count": len(selected),
         "target_count": REFERENCE_COUNT,
         "selected_images": selected_sources,
         "top1_candidate_id": candidate_key(raw_top),
         "top1_composite_score": raw_top.get("_reference_composite_score"),
         "top1_visual_score": raw_top.get("_reference_visual_score"),
+        "top1_semantic_review": raw_top.get("_reference_semantic_review"),
         "candidate_scores": [{
             "candidate_id": candidate_key(raw_top),
             "candidate_title": str(raw_top.get("title") or ""),
             "public_rank_score": raw_top.get("_public_rank_score", raw_top.get("_retrieval_score")),
             "visual_score": raw_top.get("_reference_visual_score"),
+            "semantic_review": raw_top.get("_reference_semantic_review"),
             "composite_score": raw_top.get("_reference_composite_score"),
             "valid_image_count": len(selected),
         }],

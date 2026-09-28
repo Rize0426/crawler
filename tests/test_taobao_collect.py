@@ -384,6 +384,95 @@ class TaobaoCollectBudgetTests(unittest.TestCase):
         self.assertEqual(page.goto.call_count, 1)
         self.assertEqual(context.new_page.call_count, 1)
 
+    def test_persistent_profile_enforces_delay_between_separate_tasks(self) -> None:
+        """两个独立成功任务之间也必须遵守写入 Profile 的导航间隔。"""
+
+        page = _page_mock()
+        context = MagicMock()
+        context.new_page.return_value = page
+        manager = _playwright_manager()
+
+        with tempfile.TemporaryDirectory() as directory:
+            profile_dir = Path(directory) / "profile"
+            profile_dir.mkdir()
+            risk_state = profile_dir / ".crawler-risk-state.json"
+            open_context = _profile_browser_context(context, profile_dir)
+            with (
+                patch.dict(
+                    "os.environ",
+                    {
+                        "TAOBAO_RISK_STATE_FILE": str(risk_state),
+                        "TAOBAO_REQUEST_BUDGET_MAX": "10",
+                        "TAOBAO_REQUEST_DELAY_MIN_MS": "7000",
+                        "TAOBAO_REQUEST_DELAY_MAX_MS": "7000",
+                    },
+                    clear=False,
+                ),
+                patch("app.product_sources.taobao.sync_playwright", return_value=manager),
+                patch(
+                    "app.product_sources.taobao.taobao_browser_context",
+                    side_effect=open_context,
+                ),
+                patch(
+                    "app.product_sources.taobao.taobao_authentication_mode",
+                    return_value="persistent_profile",
+                ),
+                patch(
+                    "app.product_sources.taobao._parse_search_page",
+                    return_value=[_product(1, query="主关键词", page=1)],
+                ),
+                patch("app.product_sources.taobao.time.sleep") as sleep,
+            ):
+                adapter = TaobaoPlaywrightAdapter()
+                first = adapter.collect_candidates(ProductSearchRequest(
+                    queries=("主关键词",), output_dir=Path(directory), pages=1,
+                ))
+                second = adapter.collect_candidates(ProductSearchRequest(
+                    queries=("主关键词",), output_dir=Path(directory), pages=1,
+                ))
+
+        self.assertEqual(first.audit["status"], TaobaoCollectionStatus.SUCCESS)
+        self.assertEqual(second.audit["status"], TaobaoCollectionStatus.SUCCESS)
+        self.assertEqual(page.goto.call_count, 2)
+        sleep.assert_called_once()
+        self.assertGreaterEqual(float(sleep.call_args.args[0]), 6.0)
+
+    def test_access_gate_stops_when_risk_state_write_fails(self) -> None:
+        """门禁状态持久化失败时仍须失败关闭，不能继续后续关键词。"""
+
+        page = _page_mock()
+        page.goto.side_effect = lambda url, **_kwargs: (
+            setattr(page, "url", url) or SimpleNamespace(status=429)
+        )
+        context = MagicMock()
+        context.new_page.return_value = page
+        manager = _playwright_manager()
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("app.product_sources.taobao.sync_playwright", return_value=manager),
+            patch("app.product_sources.taobao.taobao_browser_context", return_value=nullcontext(context)),
+            patch("app.product_sources.taobao.taobao_authentication_mode", return_value="persistent_profile"),
+            patch(
+                "app.product_sources.taobao._record_access_gate",
+                side_effect=OSError("risk state is read-only"),
+            ),
+            patch("app.product_sources.taobao.time.sleep") as sleep,
+        ):
+            result = TaobaoPlaywrightAdapter().collect_candidates(ProductSearchRequest(
+                queries=("主关键词", "近义词"), output_dir=Path(directory), pages=1,
+            ))
+
+        self.assertEqual(page.goto.call_count, 1)
+        sleep.assert_not_called()
+        self.assertEqual(result.audit["status"], TaobaoCollectionStatus.BLOCKED)
+        self.assertEqual(result.audit["stop_reason"], "access_gate")
+        self.assertEqual(result.audit["risk_guard"]["state_write_error"], "OSError")
+        self.assertTrue(any(
+            item.get("issue") == "risk_state_write_failed"
+            for item in result.audit["issues"]
+        ))
+
     def test_search_browser_start_failure_has_no_attempted_pages(self) -> None:
         """Profile 或 Chromium 启动失败不能误报为已尝试搜索页面。"""
 

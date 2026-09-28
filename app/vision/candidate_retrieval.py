@@ -107,59 +107,123 @@ def candidate_text(raw: dict[str, Any]) -> str:
     )).lower().replace("-", " ")
 
 
+def query_tokens(value: str, language: ImageTextLanguage | str) -> list[str]:
+    """按检索语言提取稳定词元；中文长串按二字词组拆分，避免整句硬匹配。"""
+
+    language = ImageTextLanguage(language)
+    if language != ImageTextLanguage.ZH_CN:
+        return list(dict.fromkeys(re.findall(r"[a-z0-9]+", value.lower().replace("-", " "))))
+
+    tokens: list[str] = []
+    for run in re.findall(r"[\u3400-\u9fff]+", value):
+        if len(run) <= 2:
+            tokens.append(run)
+            continue
+        tokens.extend(run[index:index + 2] for index in range(0, len(run) - 1, 2))
+        if len(run) % 2:
+            tokens.append(run[-2:])
+    return list(dict.fromkeys(tokens))
+
+
 def candidate_relevance_score(raw: dict[str, Any], intent: RetrievalIntent) -> float:
     """返回候选对全部查询层级的最高词元覆盖率。"""
 
     text = candidate_text(raw)
     if intent.language == ImageTextLanguage.ZH_CN:
         compact = re.sub(r"\s+", "", text)
-        token_pattern = r"[\u3400-\u9fff]{2,}"
 
         def matched(token: str) -> bool:
             return token in compact
     else:
-        token_pattern = r"[a-z0-9]+"
-
         def matched(token: str) -> bool:
             return bool(re.search(rf"\b{re.escape(token)}\b", text))
 
     scores = []
     for query in intent.queries():
-        tokens = list(dict.fromkeys(re.findall(token_pattern, query.lower())))
+        tokens = query_tokens(query, intent.language)
         if tokens:
             scores.append(sum(matched(token) for token in tokens) / len(tokens))
     if intent.must_have_terms:
-        tokens = [token.lower() for token in intent.must_have_terms]
+        tokens = list(dict.fromkeys(
+            token
+            for value in intent.must_have_terms
+            for token in query_tokens(value, intent.language)
+        ))
         scores.append(sum(matched(token) for token in tokens) / len(tokens))
     return max(scores, default=0.0)
 
 
-def candidate_is_eligible(
+def candidate_eligibility_decision(
     raw: dict[str, Any], intent: RetrievalIntent, *, minimum_score: float = 0.5,
     strict_match: Callable[[dict[str, Any], str], bool] | None = None,
-) -> bool:
-    """硬排除优先；严格同类或最低词元覆盖候选均可进入后续复核。"""
+    allow_discovery_fallback: bool = False,
+) -> dict[str, Any]:
+    """返回候选资格和证据，供短名单及拒绝审计复用。"""
 
     text = candidate_text(raw)
-    if any(term.strip().lower() in text for term in intent.hard_exclusions if term.strip()):
-        return False
+    exclusions = [
+        term.strip() for term in intent.hard_exclusions
+        if term.strip() and term.strip().lower() in text
+    ]
+    relevance_score = candidate_relevance_score(raw, intent)
+    discoveries = raw.get("discoveries")
+    positions = [
+        int(item.get("position") or 999)
+        for item in discoveries
+        if isinstance(item, dict)
+    ] if isinstance(discoveries, list) else []
+    best_position = min(positions) if positions else None
     anchor_queries = tuple(dict.fromkeys((
         *intent.core_queries,
         *intent.category_hypotheses,
         *intent.synonym_queries,
     )))
-    if strict_match and any(
-        strict_match(raw, query)
-        for query in anchor_queries
-        if len(re.findall(
-            r"[\u3400-\u9fff]{2,}" if intent.language == ImageTextLanguage.ZH_CN else r"[a-z0-9]+",
-            query.lower(),
-        )) >= 2
-    ):
-        return True
-    anchored = RetrievalIntent(
-        must_have_terms=intent.must_have_terms,
-        core_queries=anchor_queries,
-        language=intent.language,
-    )
-    return candidate_relevance_score(raw, anchored) >= minimum_score
+    strict_queries = [
+        query for query in anchor_queries
+        if strict_match
+        and len(query_tokens(query, intent.language)) >= 2
+        and strict_match(raw, query)
+    ]
+
+    if exclusions:
+        eligible = False
+        reason = "hard_exclusion"
+    elif strict_queries:
+        eligible = True
+        reason = "strict_match"
+    elif relevance_score >= minimum_score:
+        eligible = True
+        reason = "token_relevance"
+    elif allow_discovery_fallback and best_position is not None and best_position <= 20:
+        # 搜索前排本身是召回证据；只放行到后续语义复核，不能直接成为 Top1。
+        eligible = True
+        reason = "search_discovery_fallback"
+    else:
+        eligible = False
+        reason = "insufficient_relevance"
+
+    return {
+        "eligible": eligible,
+        "reason": reason,
+        "minimum_score": minimum_score,
+        "relevance_score": round(relevance_score, 6),
+        "strict_queries": strict_queries,
+        "matched_hard_exclusions": exclusions,
+        "best_discovery_position": best_position,
+    }
+
+
+def candidate_is_eligible(
+    raw: dict[str, Any], intent: RetrievalIntent, *, minimum_score: float = 0.5,
+    strict_match: Callable[[dict[str, Any], str], bool] | None = None,
+    allow_discovery_fallback: bool = False,
+) -> bool:
+    """硬排除优先；严格同类或最低词元覆盖候选均可进入后续复核。"""
+
+    return bool(candidate_eligibility_decision(
+        raw,
+        intent,
+        minimum_score=minimum_score,
+        strict_match=strict_match,
+        allow_discovery_fallback=allow_discovery_fallback,
+    )["eligible"])

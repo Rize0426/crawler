@@ -338,8 +338,8 @@ def rank_candidates(context: PipelineContext) -> StageResult:
                 ))
 
         save_json(current.output_dir / "detail_navigation_audit.json", detail_budget_audit)
-        # Top10 仅用于排名审计；参考图下载只能看到已经确定并补全的最终 Top1。
-        save_json(current.output_dir / "reference_candidate_pool.json", reference_candidates[:1])
+        # 生图前由共享视觉语义服务在 Top10 中重新确认 Top1，不能只传公开排名首项。
+        save_json(current.output_dir / "reference_candidate_pool.json", reference_candidates[:TOP_PRODUCT_COUNT])
         write_top_csv(top, current.output_dir / "top10_current_public_signals.csv")
         save_json(current.output_dir / "top10.json", [asdict(item) for item in top])
         save_json(current.output_dir / "visual_similarity_audit.json", {

@@ -282,7 +282,7 @@ class PipelineLogicTests(unittest.TestCase):
 
         self.assertEqual(result["top_count"], 10)
         self.assertEqual(len(top), 10)
-        self.assertEqual(len(reference_pool), 1)
+        self.assertEqual(len(reference_pool), 10)
 
     def test_detail_navigation_budget_is_shared_across_dispatches(self) -> None:
         """多阶段详情调用共享十次导航预算，已派发失败项不得同轮重试。"""
@@ -384,7 +384,7 @@ class PipelineLogicTests(unittest.TestCase):
 
         detail.assert_called_once()
         self.assertEqual(detail.call_args.args[0]["id"], "ITEM-0")
-        self.assertEqual(len(pool), 1)
+        self.assertEqual(len(pool), 10)
         self.assertEqual(pool[0]["description"], "Top1 detail")
         self.assertEqual(pool[0]["_public_rank_score"], 0.6)
         self.assertEqual(pool[0]["final_score"], 0.9)

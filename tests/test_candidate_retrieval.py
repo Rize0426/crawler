@@ -6,6 +6,7 @@ import unittest
 from dataclasses import asdict
 
 from app.models import Product
+from app.domain.contracts import ImageTextLanguage
 from app.vision.candidate_retrieval import RetrievalIntent, candidate_is_eligible
 
 
@@ -53,6 +54,34 @@ class CandidateRetrievalTests(unittest.TestCase):
 
         self.assertTrue(candidate_is_eligible(relevant, intent))
         self.assertFalse(candidate_is_eligible(excluded, intent))
+
+    def test_chinese_compound_query_is_split_into_meaningful_two_character_tokens(self) -> None:
+        """中文长复合词不能要求整串连续出现，否则淘宝正常候选会被全部清空。"""
+
+        intent = RetrievalIntent(
+            core_queries=("黄色四足科幻炮塔模型",),
+            language=ImageTextLanguage.ZH_CN,
+        )
+        candidate = {"id": "TURRET", "title": "科幻防御炮塔模型摆件"}
+
+        self.assertTrue(candidate_is_eligible(candidate, intent))
+
+    def test_search_discovery_fallback_never_overrides_hard_exclusion(self) -> None:
+        """搜索前排可进入语义复核，但数字素材等硬排除仍必须优先生效。"""
+
+        intent = RetrievalIntent(
+            core_queries=("黄色四足科幻炮塔模型",),
+            hard_exclusions=("数字素材",),
+            language=ImageTextLanguage.ZH_CN,
+        )
+        candidate = {
+            "id": "DIGITAL", "title": "不相关数字素材",
+            "discoveries": [{"query": "黄色四足科幻炮塔模型", "position": 1}],
+        }
+
+        self.assertFalse(candidate_is_eligible(
+            candidate, intent, allow_discovery_fallback=True,
+        ))
 
 
 if __name__ == "__main__":

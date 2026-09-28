@@ -619,6 +619,108 @@ class SingleImageGenerationTests(unittest.TestCase):
             [0.4, 0.6],
         )
 
+    def test_semantic_gate_rejects_unrelated_public_rank_winner(self) -> None:
+        """公开排名和低层视觉都更高的异类商品不能击败同品类候选。"""
+
+        unrelated = {
+            "id": "ROBOT", "title": "Poseable Robot", "_retrieval_score": 1.0,
+            "designExtension": {"design_pictures": ["https://example.test/robot.jpg"]},
+        }
+        matching = {
+            "id": "MECHANISM", "title": "Mechanical Cam Slider", "_retrieval_score": 0.0,
+            "designExtension": {"design_pictures": ["https://example.test/mechanism.jpg"]},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            input_image = root / "input.jpg"
+            Image.new("RGB", (64, 64), "gray").save(input_image)
+            paths = {}
+            for candidate, color in ((unrelated, "black"), (matching, "yellow")):
+                path = root / f"{candidate['id']}.jpg"
+                Image.new("RGB", (64, 64), color).save(path)
+                paths[candidate["id"]] = path
+
+            def fake_download(candidate, _destination, _source):
+                path = paths[candidate["id"]]
+                return {
+                    "candidate_url_count": 1, "downloaded": [str(path)],
+                    "accepted": [{"file": str(path.resolve()), "url": f"https://example.test/{path.name}"}],
+                    "failures": [],
+                }
+
+            def semantic_review(_records):
+                return {"available": True, "candidates": [
+                    {
+                        "candidate_index": 1, "category_match": 0.1, "structure_match": 0.2,
+                        "appearance_match": 0.8, "semantic_score": 0.21,
+                        "same_product_type": False, "reference_usable": False,
+                        "hard_conflict": True, "reason": "robot is a different product class",
+                    },
+                    {
+                        "candidate_index": 2, "category_match": 0.9, "structure_match": 0.8,
+                        "appearance_match": 0.7, "semantic_score": 0.84,
+                        "same_product_type": True, "reference_usable": True,
+                        "hard_conflict": False, "reason": "same mechanical product type",
+                    },
+                ]}
+
+            with patch(
+                "app.vision.image_features.extract_image_features", return_value={"feature": "stub"},
+            ), patch(
+                "app.vision.image_features.compare_image_sets",
+                side_effect=[{"score": 1.0}, {"score": 0.0}],
+            ):
+                selected = workflow._shared_select_top_candidate_by_thumbnail(
+                    [unrelated, matching], [input_image], root / "top10_thumbnails",
+                    download_one=fake_download, semantic_reviewer=semantic_review,
+                )
+
+            audit = json.loads((root / "top1_selection.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(selected["id"], "MECHANISM")
+        self.assertEqual(audit["selection_mode"], "thumbnail_semantic_70_retrieval_20_visual_10")
+        self.assertEqual(audit["score_weights"], {
+            "semantic_similarity": 0.7, "public_rank": 0.2, "visual_similarity": 0.1,
+        })
+        rejected = next(item for item in audit["candidate_scores"] if item["candidate_id"] == "ROBOT")
+        self.assertFalse(rejected["semantic_gate"]["passed"])
+        self.assertIsNone(rejected["composite_score"])
+
+    def test_semantic_gate_failure_is_audited_before_stopping(self) -> None:
+        """全部候选异类时必须失败关闭，并在抛错前保存逐候选原因。"""
+
+        candidate = {
+            "id": "ROBOT", "title": "Poseable Robot", "_retrieval_score": 1.0,
+            "designExtension": {"design_pictures": ["https://example.test/robot.jpg"]},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            image = root / "image.jpg"
+            Image.new("RGB", (64, 64), "black").save(image)
+
+            def fake_download(*_args):
+                return {
+                    "candidate_url_count": 1, "downloaded": [str(image)],
+                    "accepted": [{"file": str(image.resolve()), "url": "https://example.test/robot.jpg"}],
+                    "failures": [],
+                }
+
+            semantic = lambda _records: {"available": True, "candidates": [{
+                "candidate_index": 1, "category_match": 0.1, "structure_match": 0.1,
+                "appearance_match": 0.5, "semantic_score": 0.14,
+                "same_product_type": False, "reference_usable": False,
+                "hard_conflict": True, "reason": "different product class",
+            }]}
+            with self.assertRaisesRegex(ExternalReferenceUnavailable, "主体品类"):
+                workflow._shared_select_top_candidate_by_thumbnail(
+                    [candidate], [image], root / "top10_thumbnails",
+                    download_one=fake_download, semantic_reviewer=semantic,
+                )
+            audit = json.loads((root / "top1_selection.json").read_text(encoding="utf-8"))
+
+        self.assertIn("未找到主体品类", audit["selection_error"])
+        self.assertEqual(audit["candidate_scores"][0]["semantic_gate"]["reasons"][0], "different_product_type")
+
     def test_one_external_image_from_top1_is_enough(self) -> None:
         """已选 Top1 只要有一张有效外图即可继续，不需要向备用商品补图。"""
         first = {"id": "FIRST", "title": "Turret Model", "_retrieval_score": 0.8}

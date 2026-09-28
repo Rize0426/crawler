@@ -57,7 +57,7 @@ from app.product_utils import (
     percentile_ranks,
 )
 from app.seed import extract_seed_content
-from app.vision.candidate_retrieval import RetrievalIntent, candidate_is_eligible
+from app.vision.candidate_retrieval import RetrievalIntent, candidate_is_eligible, query_tokens
 from app.vision.image_features import (
     FEATURE_VERSION,
     ImageFeatures,
@@ -164,7 +164,7 @@ def strict_relevance(
     ).lower().replace("-", " ")
     if language == ImageTextLanguage.ZH_CN:
         normalized_searchable = re.sub(r"\s+", "", searchable)
-        required_cjk = re.findall(r"[\u3400-\u9fff]{2,}", core_phrase)
+        required_cjk = query_tokens(core_phrase, language)
         if required_cjk and not all(token in normalized_searchable for token in required_cjk):
             return False
         return seed_is_digital or not is_digital_product(searchable)
@@ -831,8 +831,8 @@ def run(args: argparse.Namespace, context: PipelineContext | None = None) -> int
 
     save_json(output_dir / "detail_navigation_audit.json", detail_budget_audit)
     save_json(output_dir / "browser_audits.json", browser_audits)
-    # Top10 保留在排名产物中；参考下载器仅接收已经确定的最终 Top1。
-    save_json(output_dir / "reference_candidate_pool.json", reference_candidate_pool[:1])
+    # 生图前由共享视觉语义服务在 Top10 中重新确认 Top1，不能只传公开排名首项。
+    save_json(output_dir / "reference_candidate_pool.json", reference_candidate_pool[:TOP_PRODUCT_COUNT])
     write_top_csv(top_products, output_dir / "top10_current_public_signals.csv")
     save_json(output_dir / "top10.json", [asdict(item) for item in top_products])
     save_json(output_dir / "visual_similarity_audit.json", {
