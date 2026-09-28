@@ -35,7 +35,10 @@ def candidate_key(raw: dict[str, Any]) -> str:
 def _selection_score_weights(selection_mode: str) -> dict[str, float]:
     """返回与实际选择模式一致的权重审计。"""
 
-    if selection_mode == "thumbnail_semantic_70_retrieval_20_visual_10":
+    if selection_mode in {
+        "thumbnail_semantic_70_retrieval_20_visual_10",
+        "thumbnail_semantic_best_available_degraded",
+    }:
         return {
             "semantic_similarity": SEMANTIC_SIMILARITY_WEIGHT,
             "public_rank": PUBLIC_RANK_WEIGHT,
@@ -55,8 +58,13 @@ def select_top_candidate_by_thumbnail(
     source: ProductSourceKind | str = ProductSourceKind.AMAZON,
     download_one: Callable[[dict[str, Any], Path, ProductSourceKind], dict[str, Any]] | None = None,
     semantic_reviewer: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
+    require_semantic_review: bool = False,
 ) -> dict[str, Any]:
-    """下载 Top10 缩略图，并优先按主体语义、检索证据和低层视觉选择 Top1。"""
+    """下载 Top10 缩略图，并按主体语义、检索证据和低层视觉选择 Top1。
+
+    在线生图且有输入商品图时，调用方应设置 ``require_semantic_review``，
+    防止视觉服务配置缺失时静默退回旧的低层特征排序。
+    """
 
     ranked_candidates = candidates[:TOP_PRODUCT_COUNT]
     if not ranked_candidates:
@@ -81,11 +89,9 @@ def select_top_candidate_by_thumbnail(
         )
         for candidate in ranked_candidates
     ]
-    low, high = min(public_scores), max(public_scores)
-    rank_normalized = [
-        (score - low) / (high - low) if high > low else 1.0
-        for score in public_scores
-    ]
+    # 检索分是排序证据而非概率；直接限制到 0~1，避免候选池内部 min-max
+    # 把很小的实际差异放大成决定 Top1 的假信号。
+    rank_normalized = [min(1.0, max(0.0, score)) for score in public_scores]
 
     downloader = download_one or download_single_reference_candidate
     score_records: list[dict[str, Any]] = []
@@ -172,6 +178,17 @@ def select_top_candidate_by_thumbnail(
             ],
         })
 
+    if semantic_reviewer is None and require_semantic_review:
+        for item in score_records:
+            item["semantic_review"] = None
+            item["semantic_gate"] = {"passed": False, "reasons": ["semantic_review_unavailable"]}
+            item["composite_score"] = None
+        save_selection_audit(
+            "thumbnail_semantic_70_retrieval_20_visual_10",
+            error="在线输入商品图存在，但未配置可用的 Top1 视觉语义复核服务",
+        )
+        raise ExternalReferenceUnavailable("缺少 Top1 视觉语义复核服务，已停止选择低置信度参考商品")
+
     if semantic_reviewer is not None:
         reviewable = [
             {
@@ -248,11 +265,35 @@ def select_top_candidate_by_thumbnail(
             ) / weight_total
             eligible.append(item)
         if not eligible:
-            save_selection_audit(
-                selection_mode,
-                error="视觉语义复核未找到主体品类与结构可用的参考商品",
-            )
-            raise ExternalReferenceUnavailable("视觉语义复核未找到主体品类与结构可用的参考商品")
+            # 召回池可能只有近似品，不能因严格门槛把整个 Top10 变成空集。
+            # 只在每个候选都已完成语义复核后启用降级，并把风险写入审计，
+            # 让后续生图知道这是“最佳可用”而非严格同品类参考。
+            fallback = [item for item in score_records if item.get("semantic_review")]
+            if not fallback:
+                save_selection_audit(
+                    selection_mode,
+                    error="视觉语义复核未返回任何可评分候选",
+                )
+                raise ExternalReferenceUnavailable("视觉语义复核未返回任何可评分候选")
+            selection_mode = "thumbnail_semantic_best_available_degraded"
+            for item in fallback:
+                semantic = item["semantic_review"]
+                visual = item["visual_score"]
+                visual_score = float(visual["score"]) if isinstance(visual, dict) else 0.0
+                visual_weight = VISUAL_SIMILARITY_WEIGHT if isinstance(visual, dict) else 0.0
+                weight_total = SEMANTIC_SIMILARITY_WEIGHT + PUBLIC_RANK_WEIGHT + visual_weight
+                item["composite_score"] = (
+                    SEMANTIC_SIMILARITY_WEIGHT * float(semantic["semantic_score"])
+                    + PUBLIC_RANK_WEIGHT * item["public_rank_normalized"]
+                    + visual_weight * visual_score
+                ) / weight_total
+                gate = item.setdefault("semantic_gate", {"passed": False, "reasons": []})
+                gate["passed"] = False
+                reasons = list(gate.get("reasons") or [])
+                if "degraded_best_available" not in reasons:
+                    reasons.append("degraded_best_available")
+                gate["reasons"] = reasons
+            eligible = fallback
     else:
         selection_mode = "thumbnail_visual_40_60" if input_features and visually_scored else "public_rank_fallback"
         eligible = visually_scored if selection_mode == "thumbnail_visual_40_60" else score_records
@@ -278,9 +319,13 @@ def select_top_candidate_by_thumbnail(
         "在候选池内以主体语义 70%、检索证据 20%、低层视觉 10% 选择 Top1"
         if selection_mode == "thumbnail_semantic_70_retrieval_20_visual_10"
         else (
-            "未配置语义复核，按检索证据 40%、低层视觉 60% 选择 Top1"
-            if selection_mode == "thumbnail_visual_40_60"
-            else "未配置语义复核且缩略图无法比较，按检索证据选择 Top1"
+            "严格语义门槛无候选，已从复核完成的 Top10 以最高综合分选择最佳可用 Top1；请关注降级审计"
+            if selection_mode == "thumbnail_semantic_best_available_degraded"
+            else (
+                "未配置语义复核，按检索证据 40%、低层视觉 60% 选择 Top1"
+                if selection_mode == "thumbnail_visual_40_60"
+                else "未配置语义复核且缩略图无法比较，按检索证据选择 Top1"
+            )
         )
     )
 

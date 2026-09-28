@@ -208,7 +208,8 @@ onBeforeUnmount(() => {
         <el-button v-else-if="canRetryWholeJob" :icon="RotateCcw" :loading="retryingSlot === '*'" :disabled="retryingSlot !== ''" @click="retry()">重试任务</el-button>
       </section>
       <el-progress :percentage="progress" :status="job.status === 'failed' ? 'exception' : job.status === 'completed' ? 'success' : undefined" />
-      <el-alert v-if="job.status === 'waiting_rate_limit'" title="视觉服务限流，任务将自动重试" type="warning" show-icon :closable="false"><template #default>第 {{ job.retry_count }} 次等待 · {{ job.next_retry_at ? new Date(job.next_retry_at).toLocaleString() : '' }}</template></el-alert>
+      <el-alert v-if="job.status === 'waiting_rate_limit' && job.error_code === 'VISION_RATE_LIMITED'" title="视觉服务限流，任务将自动重试" type="warning" show-icon :closable="false"><template #default>第 {{ job.retry_count }} 次等待 · {{ job.next_retry_at ? new Date(job.next_retry_at).toLocaleString() : '' }}</template></el-alert>
+      <el-alert v-else-if="job.status === 'waiting_rate_limit' && job.error_code === 'EXTERNAL_REFERENCE_UNAVAILABLE'" title="外部商品参考图暂不可用，任务将自动重试" type="warning" show-icon :closable="false"><template #default>第 {{ job.retry_count }} 次等待 · {{ job.next_retry_at ? new Date(job.next_retry_at).toLocaleString() : '' }}</template></el-alert>
       <el-alert v-else-if="job.error_message" :title="job.error_message" type="error" show-icon :closable="false" />
 
       <section v-if="inputFile || referenceFiles.length" class="source-strip">

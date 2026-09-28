@@ -73,6 +73,7 @@ def ensure_generation_references(
             destination / "reference_top10_thumbnails",
             source=source,
             semantic_reviewer=semantic_reviewer,
+            require_semantic_review=bool(valid_inputs),
         )
         selected_key = str(top.get("id") or top.get("asin") or top.get("url") or "")
         ordered_candidates = [top, *[
@@ -80,6 +81,16 @@ def ensure_generation_references(
             if str(item.get("id") or item.get("asin") or item.get("url") or "") != selected_key
         ]]
     else:
+        if valid_inputs:
+            # 在线生图有输入商品图时，候选身份必须经过共享语义门禁；
+            # 配置缺失不能静默采用公开排序首项。
+            save_json(destination / "top1_selection.json", {
+                "selection_mode": "thumbnail_semantic_70_retrieval_20_visual_10",
+                "candidate_count": len(candidates),
+                "top1_candidate_id": None,
+                "selection_error": "在线输入商品图存在，但未配置可用的 Top1 视觉语义复核服务",
+            })
+            raise ExternalReferenceUnavailable("缺少 Top1 视觉语义复核服务，已停止选择低置信度参考商品")
         top = candidates[0]
         ordered_candidates = candidates
     top = dict(top)

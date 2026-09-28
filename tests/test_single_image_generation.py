@@ -686,8 +686,8 @@ class SingleImageGenerationTests(unittest.TestCase):
         self.assertFalse(rejected["semantic_gate"]["passed"])
         self.assertIsNone(rejected["composite_score"])
 
-    def test_semantic_gate_failure_is_audited_before_stopping(self) -> None:
-        """全部候选异类时必须失败关闭，并在抛错前保存逐候选原因。"""
+    def test_semantic_gate_failure_selects_best_available_with_audit(self) -> None:
+        """全部候选异类时也必须选出最佳可用 Top1，并保留降级原因。"""
 
         candidate = {
             "id": "ROBOT", "title": "Poseable Robot", "_retrieval_score": 1.0,
@@ -711,15 +711,16 @@ class SingleImageGenerationTests(unittest.TestCase):
                 "same_product_type": False, "reference_usable": False,
                 "hard_conflict": True, "reason": "different product class",
             }]}
-            with self.assertRaisesRegex(ExternalReferenceUnavailable, "主体品类"):
-                workflow._shared_select_top_candidate_by_thumbnail(
-                    [candidate], [image], root / "top10_thumbnails",
-                    download_one=fake_download, semantic_reviewer=semantic,
-                )
+            selected = workflow._shared_select_top_candidate_by_thumbnail(
+                [candidate], [image], root / "top10_thumbnails",
+                download_one=fake_download, semantic_reviewer=semantic,
+            )
             audit = json.loads((root / "top1_selection.json").read_text(encoding="utf-8"))
 
-        self.assertIn("未找到主体品类", audit["selection_error"])
-        self.assertEqual(audit["candidate_scores"][0]["semantic_gate"]["reasons"][0], "different_product_type")
+        self.assertEqual(selected["id"], "ROBOT")
+        self.assertEqual(audit["selection_mode"], "thumbnail_semantic_best_available_degraded")
+        self.assertIn("degraded_best_available", audit["candidate_scores"][0]["semantic_gate"]["reasons"])
+        self.assertIsNone(audit["selection_error"])
 
     def test_one_external_image_from_top1_is_enough(self) -> None:
         """已选 Top1 只要有一张有效外图即可继续，不需要向备用商品补图。"""

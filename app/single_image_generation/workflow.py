@@ -416,16 +416,16 @@ def collect_top_product(
 
     # 搜索卡片阶段每件商品最多取一张缩略图；生产配置存在时必须先做主体语义复核。
     semantic_reviewer = None
-    if config:
-        base_url, api_key = image_api_connection(config)
-        if base_url and api_key:
-            semantic_reviewer = lambda candidates: review_candidate_thumbnails(
-                input_images=[input_image],
-                candidates=candidates,
-                description=description,
-                config=config,
-                destination=output_dir / "top10_thumbnails",
-            )
+    config = config or {}
+    base_url, api_key = image_api_connection(config)
+    if base_url and api_key:
+        semantic_reviewer = lambda candidates: review_candidate_thumbnails(
+            input_images=[input_image],
+            candidates=candidates,
+            description=description,
+            config=config,
+            destination=output_dir / "top10_thumbnails",
+        )
     raw_top = _shared_select_top_candidate_by_thumbnail(
         records,
         [input_image],
@@ -433,6 +433,7 @@ def collect_top_product(
         source=route.source,
         download_one=_download_single_reference_candidate,
         semantic_reviewer=semantic_reviewer,
+        require_semantic_review=True,
     )
 
     # 只有最终 Top1 可以访问详情页；任一终态（含启动失败或门禁）都不会在本轮重试。
@@ -485,7 +486,6 @@ def collect_top_product(
         "reference_semantic_review": raw_top.get("_reference_semantic_review"),
         "reference_review_score": raw_top.get("_reference_review_score"),
         "reference_review": raw_top.get("_reference_review"),
-        "reference_semantic_review": raw_top.get("_reference_semantic_review"),
         "reference_fallback_reason": raw_top.get("_reference_fallback_reason"),
         "reference_selected_images": raw_top.get("_reference_selected_images", []),
     })
