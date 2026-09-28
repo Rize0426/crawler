@@ -1,4 +1,4 @@
-"""验证批次和单图复用完整候选池及最终参考图来源审计。"""
+"""验证批次和单图复用 Top10 候选池及最终参考图来源审计。"""
 
 from __future__ import annotations
 
@@ -14,9 +14,9 @@ from app.vision import reference_service
 
 
 class ReferenceServiceTests(unittest.TestCase):
-    """覆盖完整候选池遍历、商品图门槛和 Top1 审计的一致性。"""
+    """覆盖 Top10 候选池、商品图门槛和 Top1 审计的一致性。"""
 
-    def test_full_pool_is_available_and_style_images_are_not_product_images(self) -> None:
+    def test_only_top_ten_are_available_and_style_images_are_not_product_images(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             output = root / "run"
@@ -34,7 +34,12 @@ class ReferenceServiceTests(unittest.TestCase):
             candidate_file.write_text(json.dumps(candidates), encoding="utf-8")
 
             def fake_download(raw_top, _destination, **_kwargs):
-                self.assertEqual(len(raw_top["_reference_candidate_pool"]), 20)
+                candidate_pool = raw_top["_reference_candidate_pool"]
+                self.assertEqual(len(candidate_pool), 10)
+                self.assertEqual(
+                    [item["id"] for item in candidate_pool],
+                    [f"ITEM-{index}" for index in range(10)],
+                )
                 raw_top["_reference_selected_images"] = [{
                     "file": str(external.resolve()), "url": "https://example.test/0.jpg",
                     "candidate_id": "ITEM-0", "candidate_title": "Model item 0",

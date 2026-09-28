@@ -108,6 +108,10 @@ def _record_job_failure(
 ) -> None:
     """持久化异常中断，并为正在生成的槽位补齐可重试失败结果。"""
 
+    db.rollback()
+    db.refresh(job)
+    if job.status == "cancelled":
+        return
     snapshot = dict(job.stage_snapshot or {})
     slot = str(snapshot.get("current_image_slot") or "").strip()
     images = {

@@ -16,10 +16,13 @@ def parse_compact_count(value: Any) -> int:
     """把 4K+ 等公开紧凑计数转换为可比较的整数。"""
 
     text = str(value or "").upper().replace(",", "")
-    match = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*([KMB]?)", text)
+    match = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*([万千KMB]?)", text)
     if not match:
         return 0
-    multiplier = {"": 1, "K": 1_000, "M": 1_000_000, "B": 1_000_000_000}
+    multiplier = {
+        "": 1, "千": 1_000, "万": 10_000,
+        "K": 1_000, "M": 1_000_000, "B": 1_000_000_000,
+    }
     return int(float(match.group(1)) * multiplier[match.group(2)])
 
 

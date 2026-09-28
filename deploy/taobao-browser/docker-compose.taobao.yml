@@ -6,12 +6,26 @@ services:
     environment:
       # 仅淘宝适配器读取这些配置，Amazon 仍走原有采集器。
       TAOBAO_PROFILE_DIR: /data/taobao-profile
+      # 持久 Profile 模式不得再混用旧 storage-state，避免账号状态来源不一致。
+      TAOBAO_STORAGE_STATE: ""
+      TAOBAO_RISK_STATE_FILE: /data/taobao-profile/.crawler-risk-state.json
       TAOBAO_PROFILE_LOCK_TIMEOUT_SECONDS: ${TAOBAO_PROFILE_LOCK_TIMEOUT_SECONDS:-120}
-      TAOBAO_REQUEST_DELAY_MIN_MS: ${TAOBAO_REQUEST_DELAY_MIN_MS:-800}
-      TAOBAO_REQUEST_DELAY_MAX_MS: ${TAOBAO_REQUEST_DELAY_MAX_MS:-1800}
+      TAOBAO_REQUEST_DELAY_MIN_MS: ${TAOBAO_REQUEST_DELAY_MIN_MS:-5000}
+      TAOBAO_REQUEST_DELAY_MAX_MS: ${TAOBAO_REQUEST_DELAY_MAX_MS:-12000}
+      TAOBAO_WEAK_RISK_DELAY_PERCENT: ${TAOBAO_WEAK_RISK_DELAY_PERCENT:-150}
+      # 默认只抓每个关键词第一页；确认淘宝分页偏移后才能显式开启深页。
+      TAOBAO_MAX_PAGES_PER_QUERY: ${TAOBAO_MAX_PAGES_PER_QUERY:-1}
+      TAOBAO_PAGE_OFFSET_SIZE: ${TAOBAO_PAGE_OFFSET_SIZE:-0}
+      TAOBAO_DUPLICATE_PAGE_THRESHOLD_PERCENT: ${TAOBAO_DUPLICATE_PAGE_THRESHOLD_PERCENT:-80}
+      # 搜索与详情共用同一滚动预算，命中门禁后跨任务冷却。
+      TAOBAO_REQUEST_BUDGET_WINDOW_SECONDS: ${TAOBAO_REQUEST_BUDGET_WINDOW_SECONDS:-3600}
+      TAOBAO_REQUEST_BUDGET_MAX: ${TAOBAO_REQUEST_BUDGET_MAX:-10}
+      TAOBAO_REQUEST_BUDGET_COOLDOWN_SECONDS: ${TAOBAO_REQUEST_BUDGET_COOLDOWN_SECONDS:-1800}
+      TAOBAO_GATE_COOLDOWN_BASE_SECONDS: ${TAOBAO_GATE_COOLDOWN_BASE_SECONDS:-3600}
+      TAOBAO_GATE_COOLDOWN_MAX_SECONDS: ${TAOBAO_GATE_COOLDOWN_MAX_SECONDS:-21600}
     command: >-
       sh -c 'exec xvfb-run -a -s "-screen 0 ${TAOBAO_SCREEN:-1365x768x24} -nolisten tcp"
-      dramatiq app.worker.actors --processes 1 --threads ${WORKER_CONCURRENCY:-2}'
+      dramatiq app.worker.actors --processes 1 --threads ${TAOBAO_WORKER_CONCURRENCY:-1}'
     volumes:
       - taobao_profile:/data/taobao-profile
     shm_size: "1gb"

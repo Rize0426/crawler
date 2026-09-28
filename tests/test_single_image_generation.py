@@ -17,10 +17,12 @@ from app.product_sources import (
     CollectionOperation,
     ProductCollectionResult,
     ProductSourceKind,
+    TOP_PRODUCT_COUNT,
     TaobaoAccessBlocked,
     TaobaoCollectionStatus,
 )
 from app.single_image_generation import workflow
+from app.vision.contracts import ExternalReferenceUnavailable
 
 
 class SingleImageGenerationTests(unittest.TestCase):
@@ -49,8 +51,8 @@ class SingleImageGenerationTests(unittest.TestCase):
         self.assertIn("image_text_language=language", source)
         self.assertIn("product_source=source_kind", source)
 
-    def test_ecom_result_prevents_browser_fallback(self) -> None:
-        """内网已有严格相关候选时不启动本机浏览器搜索。"""
+    def test_ecom_result_only_starts_one_top1_detail_collection(self) -> None:
+        """内网候选命中后不再浏览器搜索，只允许补全选定 Top1 一次。"""
 
         record = {
             "id": "B000000001",
@@ -65,9 +67,15 @@ class SingleImageGenerationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             input_image = Path(directory) / "input.jpg"
             Image.new("RGB", (16, 16), "white").save(input_image)
+            detail_audit = {"detail_attempted": 1, "detail_succeeded": 1}
             with patch.object(workflow, "fetch_es_candidates", return_value=[record]), patch.object(
                 workflow, "rank_products", return_value=[workflow.normalize_product(record)]
-            ), patch.object(workflow, "run_browser_collection") as browser:
+            ), patch.object(
+                workflow, "_shared_select_top_candidate_by_thumbnail", side_effect=lambda records, *_args, **_kwargs: records[0],
+            ), patch.object(
+                workflow, "run_browser_collection",
+                return_value=([{**record, "detail_status": "success"}], detail_audit),
+            ) as browser:
                 _, source, _ = workflow.collect_top_product(
                     description,
                     input_image,
@@ -75,7 +83,9 @@ class SingleImageGenerationTests(unittest.TestCase):
                     es_url="http://example.test/ecom_amazon",
                 )
             self.assertEqual(source, "ecom_amazon")
-            browser.assert_not_called()
+            browser.assert_called_once()
+            self.assertEqual(browser.call_args.kwargs["details"], 1)
+            self.assertIsNotNone(browser.call_args.kwargs["products_in"])
 
     def test_no_ecom_result_uses_browser(self) -> None:
         """内网没有严格相关候选时必须自动回退本机浏览器。"""
@@ -97,11 +107,15 @@ class SingleImageGenerationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             input_image = Path(directory) / "input.jpg"
             Image.new("RGB", (16, 16), "white").save(input_image)
-            audit = {"returncode": 0}
+            search_audit = {"operation": "search", "returncode": 0}
+            detail_audit = {"operation": "detail", "detail_attempted": 1}
             with patch.object(workflow, "fetch_es_candidates", return_value=[]), patch.object(
-                workflow, "run_browser_collection", return_value=([record], audit)
+                workflow, "run_browser_collection",
+                side_effect=[([record], search_audit), ([{**record, "detail_status": "success"}], detail_audit)],
             ), patch.object(
                 workflow, "rank_products", return_value=[workflow.normalize_product(record)]
+            ), patch.object(
+                workflow, "_shared_select_top_candidate_by_thumbnail", side_effect=lambda records, *_args, **_kwargs: records[0],
             ):
                 _, source, audits = workflow.collect_top_product(
                     description,
@@ -110,7 +124,7 @@ class SingleImageGenerationTests(unittest.TestCase):
                     es_url="http://example.test/ecom_amazon",
                 )
             self.assertEqual(source, "local_browser")
-            self.assertEqual(audits, [audit])
+            self.assertEqual(audits, [search_audit, detail_audit])
 
     def test_empty_collection_error_names_selected_store(self) -> None:
         """不同语言的数据源为空时，错误应显示实际商店名称而非旧的泛化描述。"""
@@ -262,6 +276,33 @@ class SingleImageGenerationTests(unittest.TestCase):
         )
         self.assertEqual({item["id"] for item in shortlist}, {"TANK", "TOWER"})
 
+    def test_shortlist_keeps_only_the_top_ten_ranked_candidates(self) -> None:
+        """文本与公开排名阶段只能把前十名交给详情和视觉比较。"""
+
+        candidates = [
+            {
+                "id": f"ITEM-{position}",
+                "title": f"Turret Model Variant {position}",
+                "summary": "Tabletop turret model",
+                "discoveries": [{"position": position}],
+                "designExtension": {
+                    "design_pictures": [f"https://example.test/{position}.jpg"],
+                },
+            }
+            for position in range(1, TOP_PRODUCT_COUNT + 3)
+        ]
+        shortlist = workflow._candidate_shortlist(
+            candidates,
+            {"must_have_terms_en": ["turret", "model"], "hard_exclusions_en": []},
+            ["turret model"],
+        )
+
+        self.assertEqual(len(shortlist), TOP_PRODUCT_COUNT)
+        self.assertEqual(
+            [item["id"] for item in shortlist],
+            [f"ITEM-{position}" for position in range(1, TOP_PRODUCT_COUNT + 1)],
+        )
+
     def test_amazon_thumbnail_url_is_restored_to_original(self) -> None:
         """详情图下载前应移除 Amazon 缩略图尺寸修饰符。"""
         url = "https://m.media-amazon.com/images/I/example._AC_UL320_.jpg"
@@ -270,8 +311,8 @@ class SingleImageGenerationTests(unittest.TestCase):
             "https://m.media-amazon.com/images/I/example.jpg",
         )
 
-    def test_top_product_falls_back_to_candidate_with_enough_images(self) -> None:
-        """首选商品详情图不足时应改用下一名素材完整的近似商品。"""
+    def test_top_product_keeps_only_selected_top1_in_reference_pool(self) -> None:
+        """视觉决选完成后，断点快照候选池只能保留选定 Top1。"""
         first = {
             "id": "FIRST", "title": "Turret Model",
             "designExtension": {"design_pictures": ["https://example.test/one.jpg"]},
@@ -292,15 +333,17 @@ class SingleImageGenerationTests(unittest.TestCase):
             Image.new("RGB", (16, 16), "white").save(image)
             with patch.object(workflow, "fetch_es_candidates", return_value=[first, second]), patch.object(
                 workflow, "rank_products", return_value=[workflow.normalize_product(first), workflow.normalize_product(second)]
-            ), patch.object(workflow, "run_browser_collection", return_value=([], {"returncode": 0})):
+            ), patch.object(
+                workflow, "_shared_select_top_candidate_by_thumbnail", side_effect=lambda records, *_args, **_kwargs: records[0],
+            ), patch.object(workflow, "run_browser_collection", return_value=([], {"detail_attempted": 1})):
                 raw_top, _, _ = workflow.collect_top_product(
                     description, image, Path(directory), es_url="http://example.test/ecom_amazon"
                 )
         self.assertEqual(raw_top["id"], "FIRST")
-        self.assertEqual(len(raw_top["_reference_candidate_pool"]), 2)
+        self.assertEqual([item["id"] for item in raw_top["_reference_candidate_pool"]], ["FIRST"])
 
-    def test_detail_enrichment_covers_multiple_candidates_before_selection(self) -> None:
-        """首选详情被拦截时，备用候选也必须先补抓详情而不是只看缩略图。"""
+    def test_detail_enrichment_only_covers_selected_top1(self) -> None:
+        """详情补全必须发生在视觉决选后，且请求中只能包含最终 Top1。"""
         first = {
             "id": "FIRST", "title": "Turret Model",
             "designExtension": {"design_pictures": ["https://example.test/first.jpg"]},
@@ -310,12 +353,6 @@ class SingleImageGenerationTests(unittest.TestCase):
             "designExtension": {"design_pictures": ["https://example.test/second-thumb.jpg"]},
         }
         enriched_first = {**first, "detail_status": "captcha_or_robot_page"}
-        enriched_second = {
-            **second, "detail_status": "success",
-            "designExtension": {"design_pictures": [
-                "https://example.test/a.jpg", "https://example.test/b.jpg", "https://example.test/c.jpg",
-            ]},
-        }
         description = {
             "product_title_en": "Turret Model", "search_keyword_en": "turret model",
             "exact_search_queries_en": ["weapon tower"],
@@ -324,52 +361,266 @@ class SingleImageGenerationTests(unittest.TestCase):
             image = Path(directory) / "input.jpg"
             Image.new("RGB", (16, 16), "white").save(image)
             with patch.object(workflow, "fetch_es_candidates", return_value=[first, second]), patch.object(
-                workflow, "run_browser_collection", return_value=([enriched_first, enriched_second], {"detail_succeeded": 1})
+                workflow, "_shared_select_top_candidate_by_thumbnail", side_effect=lambda records, *_args, **_kwargs: records[0],
+            ), patch.object(
+                workflow, "run_browser_collection", return_value=([enriched_first], {"detail_attempted": 1})
             ) as browser:
                 raw_top, _, _ = workflow.collect_top_product(
                     description, image, Path(directory), es_url="http://example.test/ecom_amazon", config={}
                 )
             browser.assert_called_once()
-            self.assertEqual(browser.call_args.kwargs["details"], 2)
+            self.assertEqual(browser.call_args.kwargs["details"], 1)
+            detail_input = json.loads(browser.call_args.kwargs["products_in"].read_text(encoding="utf-8"))
+            self.assertEqual([item["id"] for item in detail_input], ["FIRST"])
             self.assertEqual(raw_top["id"], "FIRST")
-            self.assertEqual(len(raw_top["_reference_candidate_pool"]), 2)
+            self.assertEqual(raw_top["detail_status"], "captcha_or_robot_page")
+            self.assertEqual([item["id"] for item in raw_top["_reference_candidate_pool"]], ["FIRST"])
 
-    def test_reference_download_switches_after_actual_filtering(self) -> None:
-        """首选图片不足时，跨候选拼接达到正常三张目标。"""
+    def test_taobao_detail_enrichment_only_requests_selected_top1(self) -> None:
+        """淘宝详情请求只能包含视觉阶段选中的一件商品，且 limit 固定为一。"""
+
+        candidates = [
+            {
+                "id": "FIRST",
+                "title": "机械炮塔模型",
+                "summary": "桌面机械炮塔模型",
+                "discoveries": [{"position": 1}],
+                "detail_status": "not_attempted",
+                "designExtension": {"design_pictures": ["https://example.test/first-thumb.jpg"]},
+            },
+            {
+                "id": "SECOND",
+                "title": "机械炮塔模型配件",
+                "summary": "相似机械炮塔模型",
+                "discoveries": [{"position": 2}],
+                "detail_status": "not_attempted",
+                "designExtension": {"design_pictures": ["https://example.test/second-thumb.jpg"]},
+            },
+        ]
+        enriched = [{
+            **candidates[0],
+            "detail_status": "success",
+            "designExtension": {"design_pictures": [
+                "https://example.test/first-a.jpg",
+                "https://example.test/first-b.jpg",
+                "https://example.test/first-c.jpg",
+            ]},
+        }]
+
+        class RecordingAdapter:
+            def __init__(self) -> None:
+                self.detail_requests = []
+
+            def collect_candidates(self, _request):
+                return ProductCollectionResult(
+                    source=ProductSourceKind.TAOBAO,
+                    operation=CollectionOperation.SEARCH,
+                    records=candidates,
+                    audit={"status": TaobaoCollectionStatus.SUCCESS, "parsed_count": len(candidates)},
+                )
+
+            def enrich_details(self, request):
+                self.detail_requests.append(request)
+                return ProductCollectionResult(
+                    source=ProductSourceKind.TAOBAO,
+                    operation=CollectionOperation.DETAIL,
+                    records=enriched,
+                    audit={"detail_succeeded": 1},
+                )
+
+        adapter = RecordingAdapter()
+        description = {
+            "product_title_zh": "机械炮塔模型",
+            "search_keyword_zh": "机械炮塔模型",
+            "exact_search_queries_zh": ["机械炮塔模型"],
+            "must_have_terms_zh": ["机械炮塔"],
+            "hard_exclusions_zh": [],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "input.jpg"
+            Image.new("RGB", (16, 16), "white").save(image)
+            with patch.object(
+                workflow,
+                "default_adapters",
+                return_value={ProductSourceKind.TAOBAO: adapter},
+            ), patch.object(
+                workflow, "_shared_select_top_candidate_by_thumbnail", side_effect=lambda records, *_args, **_kwargs: records[0],
+            ):
+                raw_top, _, _ = workflow.collect_top_product(
+                    description,
+                    image,
+                    Path(directory),
+                    es_url="",
+                    config={},
+                    product_source=ProductSourceKind.TAOBAO,
+                )
+
+        self.assertEqual(len(adapter.detail_requests), 1)
+        self.assertEqual(adapter.detail_requests[0].limit, 1)
+        self.assertEqual([item["id"] for item in adapter.detail_requests[0].records], ["FIRST"])
+        self.assertEqual(raw_top["detail_status"], "success")
+
+    def test_browser_start_failure_is_not_retried_in_same_run(self) -> None:
+        """Top1 详情浏览器启动失败后，本轮不得再次启动详情采集。"""
+
+        candidate = {
+            "id": "FIRST",
+            "title": "Turret Model",
+            "summary": "Tabletop turret model",
+            "designExtension": {"design_pictures": ["https://example.test/thumb.jpg"]},
+        }
+        description = {
+            "product_title_en": "Turret Model",
+            "search_keyword_en": "turret model",
+            "exact_search_queries_en": ["turret model"],
+        }
+        failure = {**candidate, "detail_status": "browser_start_failed"}
+        audit = {
+            "detail_planned": 1,
+            "detail_attempted": 0,
+            "issues": [{"stage": "browser", "error": "Chromium failed to start"}],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "input.jpg"
+            Image.new("RGB", (16, 16), "white").save(image)
+            with patch.object(workflow, "fetch_es_candidates", return_value=[candidate]), patch.object(
+                workflow, "_shared_select_top_candidate_by_thumbnail", side_effect=lambda records, *_args, **_kwargs: records[0],
+            ), patch.object(
+                workflow, "run_browser_collection", return_value=([failure], audit),
+            ) as browser:
+                raw_top, _, audits = workflow.collect_top_product(
+                    description, image, Path(directory), es_url="http://example.test/ecom_amazon",
+                )
+
+        browser.assert_called_once()
+        self.assertEqual(raw_top["detail_status"], "browser_start_failed")
+        self.assertEqual(audits, [audit])
+
+    def test_reference_download_never_switches_to_backup_candidate(self) -> None:
+        """Top1 没有有效图片时必须失败，不能改用备用商品或跨商品拼图。"""
         first = {"id": "FIRST", "designExtension": {"design_pictures": ["https://example.test/one.jpg"]}}
         second = {"id": "SECOND", "designExtension": {"design_pictures": [
             "https://example.test/a.jpg", "https://example.test/b.jpg", "https://example.test/c.jpg",
         ]}}
-        with tempfile.TemporaryDirectory() as directory:
-            reference_paths = [Path(directory) / f"ref-{index}.jpg" for index in range(3)]
-            patterns = (
-                lambda x, y: x >= 32,
-                lambda x, y: y >= 32,
-                lambda x, y: (x >= 32) == (y >= 32),
-            )
-            for path, pattern in zip(reference_paths, patterns):
-                image = Image.new("RGB", (64, 64), "black")
-                for x in range(64):
-                    for y in range(64):
-                        if pattern(x, y):
-                            image.putpixel((x, y), (255, 255, 255))
-                image.save(path)
-            with patch.object(
-                workflow, "_shared_download_single_reference_candidate",
-                side_effect=[
-                    {"candidate_url_count": 1, "downloaded": [], "accepted": [], "failures": [{"error": "blocked"}]},
-                    {"candidate_url_count": 3, "downloaded": [str(path) for path in reference_paths], "accepted": [], "failures": []},
-                ],
-            ) as downloader:
-                paths = workflow.download_reference_candidates(
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            workflow,
+            "_shared_download_single_reference_candidate",
+            side_effect=[
+                {"candidate_url_count": 1, "downloaded": [], "accepted": [], "failures": [{"error": "blocked"}]},
+                {"candidate_url_count": 3, "downloaded": ["must-not-be-used.jpg"], "accepted": [], "failures": []},
+            ],
+        ) as downloader:
+            with self.assertRaises(ExternalReferenceUnavailable):
+                workflow.download_reference_candidates(
                     {**first, "_reference_candidate_pool": [first, second]},
                     Path(directory) / "reference_candidates",
                 )
-        self.assertEqual(paths, reference_paths)
-        self.assertEqual(downloader.call_count, 2)
+            audit = json.loads((Path(directory) / "reference_downloads.json").read_text(encoding="utf-8"))
 
-    def test_one_external_image_from_partial_pool_is_enough(self) -> None:
-        """候选池耗尽时至少一张有效外图即可继续，Top1 留在有图商品。"""
+        self.assertEqual(downloader.call_count, 1)
+        self.assertEqual(downloader.call_args.args[0]["id"], "FIRST")
+        self.assertEqual(audit["candidate_limit"], 1)
+
+    def test_reference_download_only_visits_selected_top1(self) -> None:
+        """即使记录仍携带 Top10 快照，参考图下载也只能访问当前 Top1。"""
+
+        candidates = [
+            {"id": f"ITEM-{index}", "title": f"Turret model {index}", "_retrieval_score": 1 - index / 100}
+            for index in range(TOP_PRODUCT_COUNT + 2)
+        ]
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            workflow,
+            "_shared_download_single_reference_candidate",
+            return_value={"candidate_url_count": 0, "downloaded": [], "accepted": [], "failures": []},
+        ) as downloader:
+            raw_top = {**candidates[0], "_reference_candidate_pool": candidates}
+            with self.assertRaises(ExternalReferenceUnavailable):
+                workflow.download_reference_candidates(
+                    raw_top,
+                    Path(directory) / "reference_candidates",
+                )
+
+            attempted_ids = [call.args[0]["id"] for call in downloader.call_args_list]
+            audit = json.loads((Path(directory) / "reference_downloads.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(downloader.call_count, 1)
+        self.assertEqual(attempted_ids, ["ITEM-0"])
+        self.assertEqual(audit["candidate_limit"], 1)
+
+    def test_visual_similarity_weight_can_overturn_public_rank_top_one(self) -> None:
+        """Top10 内视觉满分候选应以 60% 权重超过公开排名第一名。"""
+
+        first = {"id": "PUBLIC-FIRST", "title": "Turret model", "_retrieval_score": 1.0}
+        visual = {"id": "VISUAL-FIRST", "title": "Similar turret model", "_retrieval_score": 0.0}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            input_image = root / "input.jpg"
+            first_image = root / "public-first.jpg"
+            visual_image = root / "visual-first.jpg"
+            Image.new("RGB", (64, 64), "gray").save(input_image)
+            for path, horizontal in ((first_image, False), (visual_image, True)):
+                candidate_image = Image.new("RGB", (64, 64), "black")
+                for x in range(64):
+                    for y in range(64):
+                        is_white = y >= 32 if horizontal else x >= 32
+                        if is_white:
+                            candidate_image.putpixel((x, y), (255, 255, 255))
+                candidate_image.save(path)
+
+            image_by_id = {first["id"]: first_image, visual["id"]: visual_image}
+
+            def fake_download(candidate, _destination, _source):
+                path = image_by_id[candidate["id"]]
+                return {
+                    "candidate_url_count": 1,
+                    "downloaded": [str(path)],
+                    "accepted": [{"file": str(path.resolve()), "url": f"https://example.test/{path.name}"}],
+                    "failures": [],
+                }
+
+            first["designExtension"] = {"design_pictures": [
+                "https://example.test/public-first-a.jpg", "https://example.test/public-first-b.jpg",
+            ]}
+            visual["designExtension"] = {"design_pictures": [
+                "https://example.test/visual-first-a.jpg", "https://example.test/visual-first-b.jpg",
+            ]}
+            seen_thumbnail_counts = []
+
+            def one_thumbnail_download(candidate, destination, source):
+                seen_thumbnail_counts.append(len(workflow.normalize_product(candidate).image_urls))
+                return fake_download(candidate, destination, source)
+
+            with patch(
+                "app.vision.image_features.extract_image_features",
+                return_value={"feature": "stub"},
+            ), patch(
+                "app.vision.image_features.compare_image_sets",
+                side_effect=[{"score": 0.0}, {"score": 1.0}],
+            ):
+                raw_top = workflow._shared_select_top_candidate_by_thumbnail(
+                    [first, visual],
+                    [input_image],
+                    root / "top10_thumbnails",
+                    download_one=one_thumbnail_download,
+                )
+
+            audit = json.loads((root / "top1_selection.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(raw_top["id"], "VISUAL-FIRST")
+        self.assertEqual(seen_thumbnail_counts, [1, 1])
+        self.assertEqual(audit["top1_candidate_id"], "VISUAL-FIRST")
+        self.assertEqual(audit["score_weights"], {"public_rank": 0.4, "visual_similarity": 0.6})
+        self.assertEqual(
+            [item["candidate_id"] for item in audit["candidate_scores"]],
+            ["VISUAL-FIRST", "PUBLIC-FIRST"],
+        )
+        self.assertEqual(
+            sorted(item["composite_score"] for item in audit["candidate_scores"]),
+            [0.4, 0.6],
+        )
+
+    def test_one_external_image_from_top1_is_enough(self) -> None:
+        """已选 Top1 只要有一张有效外图即可继续，不需要向备用商品补图。"""
         first = {"id": "FIRST", "title": "Turret Model", "_retrieval_score": 0.8}
         second = {"id": "SECOND", "title": "Weapon Tower", "_retrieval_score": 0.7}
         with tempfile.TemporaryDirectory() as directory:
@@ -377,19 +628,23 @@ class SingleImageGenerationTests(unittest.TestCase):
             Image.new("RGB", (64, 64), "blue").save(image_path)
             with patch.object(
                 workflow, "_shared_download_single_reference_candidate",
-                side_effect=[
-                    {"candidate_url_count": 1, "downloaded": [], "accepted": [], "failures": [{"error": "blocked"}]},
-                    {"candidate_url_count": 1, "downloaded": [str(image_path)], "accepted": [{"file": str(image_path), "url": "https://example.test/ref.jpg"}], "failures": []},
-                ],
-            ):
+                return_value={
+                    "candidate_url_count": 1,
+                    "downloaded": [str(image_path)],
+                    "accepted": [{"file": str(image_path), "url": "https://example.test/ref.jpg"}],
+                    "failures": [],
+                },
+            ) as downloader:
                 result = workflow.download_reference_candidates(
                     {**first, "_reference_candidate_pool": [first, second]},
                     Path(directory) / "reference_candidates",
                 )
         self.assertEqual(result, [image_path])
+        self.assertEqual(downloader.call_count, 1)
+        self.assertEqual(downloader.call_args.args[0]["id"], "FIRST")
 
-    def test_excluded_candidate_is_not_used_to_complete_reference_pool(self) -> None:
-        """硬排除候选不进入跨商品参考图拼接。"""
+    def test_backup_pool_is_ignored_during_reference_download(self) -> None:
+        """参考图阶段忽略备用池，即使备用商品可用也不得发起第二次下载。"""
         first = {"id": "FIRST", "title": "Turret Model"}
         excluded = {"id": "EXCLUDED", "title": "Baby bottle turret"}
         with tempfile.TemporaryDirectory() as directory:

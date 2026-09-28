@@ -9,6 +9,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
+from dramatiq.middleware.time_limit import TimeLimitExceeded
+
 from app.single_image_generation import service
 from app.vision.contracts import ExternalReferenceUnavailable
 
@@ -30,6 +32,9 @@ class _Session:
         return self.job
 
     def commit(self) -> None:
+        return None
+
+    def rollback(self) -> None:
         return None
 
     def refresh(self, _job) -> None:
@@ -125,6 +130,108 @@ class ImageManualRetryTests(unittest.TestCase):
             self.assertEqual(generate_main.call_args.kwargs["retries"], 1)
             self.assertEqual(generate_detail.call_count, 4)
             self.assertEqual(job.stage_snapshot["image_attempt_counts"][service.PRODUCT_MAIN_PLAIN_SLOT], 3)
+
+
+class ImageWorkerTimeoutTests(unittest.TestCase):
+    """确保 worker 异步时限中断会形成可观察、可重试的槽位失败。"""
+
+    def test_time_limit_marks_current_slot_failed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            job = SimpleNamespace(
+                id=uuid4(), status="queued", input_path=str(root / "input" / "input.jpg"),
+                stage_snapshot={
+                    "description": {
+                        "product_title_en": "Space Rocket Decor",
+                        "product_description_en": "A desktop rocket decoration.",
+                    },
+                    "selected_reference_paths": [str(root / "reference.jpg")],
+                    "source": "amazon",
+                    "top1": {"title": "Reference product"},
+                },
+                retry_count=0, retry_slot=None, next_retry_at=None,
+                error_code=None, error_message=None, image_text_language="en",
+                result={"images": []}, upload_to_oss=False,
+            )
+
+            with patch.object(service, "SessionLocal", side_effect=lambda: _Session(job)), patch.object(
+                service, "load_dotenv", return_value={},
+            ), patch.object(
+                service, "generate_product_main_image", side_effect=TimeLimitExceeded(),
+            ), patch.object(service, "generate_detail_image") as generate_detail:
+                service.execute_single_image_job(job.id)
+
+            self.assertEqual(job.status, "failed")
+            self.assertEqual(job.error_code, "IMAGE_WORKER_TIME_LIMIT")
+            self.assertEqual(job.stage_snapshot["stage"], "failed")
+            self.assertEqual(job.stage_snapshot["failed_image_slot"], service.PRODUCT_MAIN_PLAIN_SLOT)
+            self.assertEqual(job.result["images_ok"], 0)
+            self.assertEqual(job.result["images"], [{
+                "ok": False,
+                "slot": service.PRODUCT_MAIN_PLAIN_SLOT,
+                "error": "单图任务超过 worker 执行时限，当前图片生成已停止，可重新生成该图片",
+            }])
+            self.assertTrue((root / f"{service.PRODUCT_MAIN_PLAIN_SLOT}.response.json").is_file())
+            generate_detail.assert_not_called()
+
+    def test_actor_time_limit_exceeds_default_ten_minutes(self) -> None:
+        from app.worker.actors import run_single_image_job
+
+        self.assertEqual(run_single_image_job.options["time_limit"], 90 * 60 * 1000)
+
+    def test_second_detail_timeout_preserves_completed_images_and_marks_slot(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            job = SimpleNamespace(
+                id=uuid4(), status="queued", input_path=str(root / "input" / "input.jpg"),
+                stage_snapshot={
+                    "description": {
+                        "product_title_en": "Windmill House Model",
+                        "product_description_en": "A hand-cranked decorative windmill house model.",
+                    },
+                    "selected_reference_paths": [str(root / "reference.jpg")],
+                    "source": "amazon",
+                    "top1": {"title": "Reference product"},
+                },
+                retry_count=0, retry_slot=None, next_retry_at=None,
+                error_code=None, error_message=None, image_text_language="en",
+                result={"images": []}, upload_to_oss=False,
+            )
+
+            def successful_result(_config, _prompt, output, *_args, **_kwargs):
+                return {"ok": True, "output": str(output), "attempts": 1}
+
+            detail_calls = 0
+
+            def detail_result(*args, **kwargs):
+                nonlocal detail_calls
+                detail_calls += 1
+                if detail_calls == 2:
+                    raise TimeLimitExceeded()
+                return successful_result(*args, **kwargs)
+
+            with patch.object(service, "SessionLocal", side_effect=lambda: _Session(job)), patch.object(
+                service, "load_dotenv", return_value={},
+            ), patch.object(
+                service, "generate_product_main_image", side_effect=successful_result,
+            ), patch.object(
+                service, "generate_detail_image", side_effect=detail_result,
+            ) as generate_detail, patch.object(
+                service, "_register_file", side_effect=lambda *_args, **_kwargs: SimpleNamespace(id=uuid4()),
+            ):
+                service.execute_single_image_job(job.id)
+
+            results = {item["slot"]: item for item in job.result["images"]}
+            self.assertEqual(job.status, "failed")
+            self.assertEqual(job.result["images_ok"], 3)
+            self.assertTrue(results[service.PRODUCT_MAIN_PLAIN_SLOT]["ok"])
+            self.assertTrue(results[service.PRODUCT_MAIN_TEXT_SLOT]["ok"])
+            self.assertTrue(results["01_lifestyle_atmosphere"]["ok"])
+            self.assertFalse(results["02_detail_closeup"]["ok"])
+            self.assertNotIn("03_features_function", results)
+            self.assertNotIn("04_dimensions_specs", results)
+            self.assertEqual(job.stage_snapshot["failed_image_slot"], "02_detail_closeup")
+            self.assertEqual(generate_detail.call_count, 2)
 
 
 if __name__ == "__main__":

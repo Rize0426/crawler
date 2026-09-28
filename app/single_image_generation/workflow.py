@@ -31,9 +31,12 @@ from app.importers.vision import describe_single_product_image, review_product_c
 from app.io_utils import save_json
 from app.paths import IMAGE_MODULES_CONFIG, ROOT, image_prompt_path
 from app.product_sources import (
+    BROWSER_SEARCH_PAGES_PER_QUERY,
+    BROWSER_SEARCH_QUERY_LIMIT,
     ProductDetailRequest,
     ProductSearchRequest,
     ProductSourceKind,
+    TOP_PRODUCT_COUNT,
     default_adapters,
     ensure_taobao_search_succeeded,
     source_route_for_language,
@@ -49,6 +52,7 @@ from app.vision.reference_download import (
     download_reference_candidates as _shared_download_reference_candidates,
     download_single_reference_candidate as _shared_download_single_reference_candidate,
     download_single_reference_candidate as _download_single_reference_candidate,
+    select_top_candidate_by_thumbnail as _shared_select_top_candidate_by_thumbnail,
     select_diverse_reference_indices as _shared_select_diverse_reference_indices,
 )
 from app.validation import raise_for_startup_errors
@@ -63,8 +67,7 @@ from run_pipeline import (
 SUPPORTED_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
 DEFAULT_INPUT_DIR = ROOT / "resources" / "single-image-input"
 DEFAULT_OUTPUT_ROOT = ROOT / "output" / "single-image"
-REVIEW_SHORTLIST_COUNT = 24
-REVIEW_DETAIL_COUNT = 12
+REVIEW_SHORTLIST_COUNT = TOP_PRODUCT_COUNT
 
 
 def _source_display_name(source: ProductSourceKind | str) -> str:
@@ -99,15 +102,6 @@ def resolve_input_image(input_value: str = "") -> Path:
     return images[0]
 
 
-def _raw_product(records: list[dict[str, Any]], asin: str) -> dict[str, Any]:
-    """按规范化 ASIN 找回 Top1 的原始采集记录。"""
-
-    return next(
-        (item for item in records if str(item.get("id") or item.get("asin") or "") == asin),
-        {},
-    )
-
-
 def _candidate_key(raw: dict[str, Any]) -> str:
     """返回候选的稳定键，避免详情合并和参考图轮换重复处理同一商品。"""
 
@@ -128,7 +122,11 @@ def _merge_enriched_candidates(
             merged.append(item)
             continue
         # 详情采集器通常复制原字典，但显式恢复内部排序字段，兼容外部适配器。
-        for field in ("_retrieval_score", "_reference_review_score", "_reference_review"):
+        for field in (
+            "_retrieval_score", "_public_rank_score", "_reference_review_score", "_reference_review",
+            "_reference_composite_score", "_reference_visual_score", "_top1_selection_mode",
+            "_reference_fallback_reason",
+        ):
             if field in item and field not in updated:
                 updated[field] = item[field]
         merged.append(updated)
@@ -246,8 +244,29 @@ def _candidate_shortlist(
             item, queries, list(intent.hard_exclusions), language,
         ):
             candidate = dict(item)
-            candidate["_retrieval_score"] = round(_candidate_retrieval_score(item, description, queries, language), 6)
+            candidate["_query_relevance_score"] = round(
+                _candidate_retrieval_score(item, description, queries, language), 6,
+            )
             selected.append(candidate)
+    if not selected:
+        return []
+    title = str(description.get(route.title_field) or queries[0]).strip()
+    core_phrase = str(description.get(route.search_keyword_field) or queries[0]).strip()
+    public_ranked = rank_products(
+        [normalize_product(item) for item in selected], title, core_phrase, [],
+        use_visuals=False, language=language,
+    )
+    public_by_key = {item.asin: item for item in public_ranked}
+    for candidate in selected:
+        public = public_by_key.get(_candidate_key(candidate))
+        query_score = float(candidate.get("_query_relevance_score") or 0)
+        if public is None:
+            candidate["_retrieval_score"] = round(query_score, 6)
+            continue
+        candidate["_hot_score"] = round(public.hot_score, 6)
+        candidate["_text_similarity"] = round(public.text_similarity, 6)
+        # 公开热度/相似度排序为主，同时保留多关键词与必须特征的召回分。
+        candidate["_retrieval_score"] = round(0.7 * public.final_score + 0.3 * query_score, 6)
     return sorted(selected, key=lambda item: float(item.get("_retrieval_score") or 0), reverse=True)[:limit]
 
 
@@ -260,7 +279,9 @@ def _review_candidates(
         return []
     if config is None:
         return records
-    approved, audit = review_product_candidates(records, description, config)
+    approved, audit = review_product_candidates(
+        records, description, config, max_candidates=TOP_PRODUCT_COUNT,
+    )
     audit["candidates"] = [
         {"asin": str(item.get("id") or item.get("asin") or ""), "title": str(item.get("title") or ""),
          "url": str(item.get("url") or ""), "retrieval_score": item.get("_retrieval_score")}
@@ -290,10 +311,9 @@ def collect_top_product(
         else source_route_for_language(language)
     )
     retrieval_language = route.language
-    title = str(description[route.title_field]).strip()
     core_phrase = str(description[route.search_keyword_field]).strip()
     llm_queries = _description_queries(description, retrieval_language)
-    queries = llm_queries[:10]
+    queries = llm_queries[:BROWSER_SEARCH_QUERY_LIMIT]
     audits: list[dict[str, Any]] = []
 
     indexed: list[dict[str, Any]] = []
@@ -329,27 +349,19 @@ def collect_top_product(
 
     if not records and route.source == ProductSourceKind.AMAZON:
         source = "local_browser"
-        records, audit = run_browser_collection(output_dir, queries, details=0, pages=2, headed=headed)
+        records, audit = run_browser_collection(
+            output_dir, queries, details=0, pages=BROWSER_SEARCH_PAGES_PER_QUERY, headed=headed,
+        )
         audits.append(audit)
         records = dedupe_products(records)
         preliminary = _candidate_shortlist(records, description, llm_queries, language=retrieval_language)
         save_json(output_dir / "browser_shortlist.json", preliminary)
-        if config is not None and preliminary:
-            detail_input = output_dir / "browser_review_detail_input.json"
-            detail_candidates = preliminary[:REVIEW_DETAIL_COUNT]
-            save_json(detail_input, detail_candidates)
-            enriched, detail_audit = run_browser_collection(
-                output_dir, queries, products_in=detail_input,
-                details=len(detail_candidates), pages=1, headed=headed,
-            )
-            audits.append(detail_audit)
-            if enriched:
-                preliminary = dedupe_products([*enriched, *preliminary])[:REVIEW_SHORTLIST_COUNT]
         records = _review_candidates(preliminary, description, output_dir, config, "browser")
     elif not records and route.source == ProductSourceKind.TAOBAO:
         adapter = default_adapters()[route.source]
         search_result = adapter.collect_candidates(ProductSearchRequest(
-            queries=tuple(queries), output_dir=output_dir, pages=2, headed=headed,
+            queries=tuple(queries), output_dir=output_dir,
+            pages=BROWSER_SEARCH_PAGES_PER_QUERY, headed=headed,
         ))
         audits.append(search_result.audit)
         # 淘宝门禁和采集异常必须先落盘并中止，不能进入“未找到商品”分支。
@@ -359,15 +371,6 @@ def collect_top_product(
         preliminary = _candidate_shortlist(records, description, llm_queries, language=retrieval_language)
         save_json(output_dir / "taobao_candidates.json", records)
         save_json(output_dir / "taobao_shortlist.json", preliminary)
-        if preliminary:
-            detail_candidates = preliminary[:REVIEW_DETAIL_COUNT]
-            detail_result = adapter.enrich_details(ProductDetailRequest(
-                records=tuple(detail_candidates), output_dir=output_dir,
-                limit=len(detail_candidates), headed=headed,
-            ))
-            audits.append(detail_result.audit)
-            if detail_result.records:
-                preliminary = dedupe_products([*detail_result.records, *preliminary])[:REVIEW_SHORTLIST_COUNT]
         records = _review_candidates(preliminary, description, output_dir, config, "taobao")
     if not records:
         # 采集器已经返回脱敏审计；即使没有候选，也要先落盘浏览器启动、验证码或超时原因。
@@ -383,56 +386,47 @@ def collect_top_product(
 
     if any(item.get("_reference_review_score") is not None for item in records):
         records.sort(key=lambda item: float(item.get("_reference_review_score") or 0), reverse=True)
-        raw_top = records[0]
-        top = normalize_product(raw_top)
     else:
-        products = [normalize_product(item) for item in records]
-        ranked = rank_products(
-            products, title, core_phrase, [input_image], use_visuals=True,
-            language=retrieval_language,
-        )
-        top = ranked[0]
-        raw_top = _raw_product(records, top.asin)
-    if not raw_top:
-        raise RuntimeError(f"无法找回 Top1 原始记录：{top.asin}")
+        records.sort(key=lambda item: float(item.get("_retrieval_score") or 0), reverse=True)
+    records = records[:TOP_PRODUCT_COUNT]
+    for candidate in records:
+        candidate.setdefault("_public_rank_score", float(candidate.get("_retrieval_score") or 0))
+    save_json(output_dir / "top10_candidates.json", records)
 
-    # 搜索卡片通常只有一张缩略图；当候选素材不足时，批量补抓排名靠前的
-    # 候选，而不是只补抓 Top1。这样 Top1 遇验证码时仍可切换到下一名商品。
-    detail_candidates = [
-        item for item in records[:REVIEW_DETAIL_COUNT]
-        if len(normalize_product(item).image_urls) < REFERENCE_COUNT
-        or (config is not None and item.get("detail_status") != "success")
-    ]
-    if detail_candidates:
-        detail_input = output_dir / "reference_detail_input.json"
-        save_json(detail_input, detail_candidates)
-        # 保留旧审计文件名，便于既有运行目录和排障脚本继续读取首选候选。
-        save_json(output_dir / "top1_detail_input.json", [detail_candidates[0]])
+    # 搜索卡片阶段每件商品最多取一张缩略图，先完成 Top10 内的 40/60 视觉决选。
+    raw_top = _shared_select_top_candidate_by_thumbnail(
+        records,
+        [input_image],
+        output_dir / "top10_thumbnails",
+        source=route.source,
+        download_one=_download_single_reference_candidate,
+    )
+
+    # 只有最终 Top1 可以访问详情页；任一终态（含启动失败或门禁）都不会在本轮重试。
+    if str(raw_top.get("detail_status") or "not_attempted") == "not_attempted":
+        detail_input = output_dir / "top1_detail_input.json"
+        save_json(detail_input, [raw_top])
         if route.source == ProductSourceKind.AMAZON:
             enriched, audit = run_browser_collection(
                 output_dir, queries, products_in=detail_input,
-                details=len(detail_candidates), pages=1, headed=headed,
+                details=1, pages=1, headed=headed,
             )
         else:
             adapter = default_adapters()[route.source]
             detail_result = adapter.enrich_details(ProductDetailRequest(
-                records=tuple(detail_candidates), output_dir=output_dir,
-                limit=len(detail_candidates), headed=headed,
+                records=(raw_top,), output_dir=output_dir,
+                limit=1, headed=headed,
             ))
             enriched, audit = detail_result.records, detail_result.audit
         audits.append(audit)
         if enriched:
-            records = _merge_enriched_candidates(records, enriched)
-            if any(item.get("_reference_review_score") is not None for item in records):
-                records.sort(key=lambda item: float(item.get("_reference_review_score") or 0), reverse=True)
-            else:
-                records.sort(key=lambda item: float(item.get("_retrieval_score") or 0), reverse=True)
+            raw_top = _merge_enriched_candidates([raw_top], enriched)[0]
 
-    # 先按综合排名选择首选；有效图不足时由下载器跨合格候选补齐。
-    raw_top = records[0]
+    # 保留单项候选池字段兼容任务断点快照，但后续下载只能读取这个 Top1。
+    raw_top["_reference_candidate_pool"] = [
+        {key: value for key, value in raw_top.items() if key != "_reference_candidate_pool"}
+    ]
     top = normalize_product(raw_top)
-    # 下载器再次执行统一硬排除/最低相关性校验，并记录跨商品拼图来源。
-    raw_top["_reference_candidate_pool"] = [dict(item) for item in records]
     intent = RetrievalIntent.from_description(description, retrieval_language)
     intent = replace(
         intent, synonym_queries=tuple(dict.fromkeys((*intent.synonym_queries, *llm_queries))),
@@ -451,7 +445,10 @@ def collect_top_product(
 
     save_json(output_dir / "top1.json", {
         **asdict(top), "source": source,
-        "selection_mode": "llm_reference_value" if raw_top.get("_reference_review_score") is not None else "local_ranking",
+        "selection_mode": raw_top.get("_top1_selection_mode", "public_rank_fallback"),
+        "public_rank_score": raw_top.get("_public_rank_score"),
+        "reference_composite_score": raw_top.get("_reference_composite_score"),
+        "reference_visual_score": raw_top.get("_reference_visual_score"),
         "reference_review_score": raw_top.get("_reference_review_score"),
         "reference_review": raw_top.get("_reference_review"),
         "reference_fallback_reason": raw_top.get("_reference_fallback_reason"),
@@ -567,11 +564,12 @@ def run_single_image_generation(
     candidates = download_reference_candidates(
         raw_top, destination / "reference_candidates", source=route.source, input_images=[input_image],
     )
-    # 下载阶段可能按实际可用图数切换候选，重新落盘最终实际使用的 Top1。
+    # 下载阶段只能读取已选 Top1；重新落盘实际通过校验的同商品参考图。
     selected_top = normalize_product(raw_top)
     save_json(destination / "top1.json", {
         **asdict(selected_top), "source": source,
-        "selection_mode": "llm_reference_value" if raw_top.get("_reference_review_score") is not None else "local_ranking",
+        "selection_mode": raw_top.get("_top1_selection_mode", "public_rank_fallback"),
+        "public_rank_score": raw_top.get("_public_rank_score"),
         "reference_review_score": raw_top.get("_reference_review_score"),
         "reference_review": raw_top.get("_reference_review"),
         "reference_fallback_reason": raw_top.get("_reference_fallback_reason"),
@@ -597,7 +595,8 @@ def run_single_image_generation(
     save_json(destination / "reference_selection.json", selection)
     save_json(destination / "top1.json", {
         **asdict(selected_top), "source": source,
-        "selection_mode": "llm_reference_value" if raw_top.get("_reference_review_score") is not None else "local_ranking",
+        "selection_mode": raw_top.get("_top1_selection_mode", "public_rank_fallback"),
+        "public_rank_score": raw_top.get("_public_rank_score"),
         "reference_review_score": raw_top.get("_reference_review_score"),
         "reference_review": raw_top.get("_reference_review"),
         "reference_fallback_reason": raw_top.get("_reference_fallback_reason"),
@@ -677,7 +676,7 @@ def run_single_image_generation(
         "product_source": source_kind.value,
         "product_description": description,
         "top1_asin": str(raw_top.get("id") or raw_top.get("asin") or ""),
-        "top1_selection_mode": "llm_reference_value" if raw_top.get("_reference_review_score") is not None else "local_ranking",
+        "top1_selection_mode": raw_top.get("_top1_selection_mode", "public_rank_fallback"),
         "top1_reference_review": raw_top.get("_reference_review"),
         "selected_references": [str(path.resolve()) for path in selected],
         "selected_reference_sources": selected_sources,

@@ -3,6 +3,7 @@ from __future__ import annotations
 import inspect
 import base64
 import hashlib
+import json
 import sys
 import re
 import tempfile
@@ -32,6 +33,7 @@ from app.paths import (
     IMPORT_TEMPLATE,
     image_prompt_path,
 )
+from app.product_utils import parse_compact_count
 from app.seed import extract_seed_content
 from app.validation import validate_startup
 
@@ -236,6 +238,248 @@ class PipelineLogicTests(unittest.TestCase):
     def test_browser_fallback_threshold(self) -> None:
         self.assertTrue(run_pipeline.needs_browser_fallback(9))
         self.assertFalse(run_pipeline.needs_browser_fallback(10))
+
+    def test_shared_top_limit_keeps_top10_audit_but_only_exposes_top1_reference(self) -> None:
+        """批次保留 Top10 排名审计，但参考下载只能接收最终 Top1。"""
+
+        self.assertEqual(run_pipeline.TOP_PRODUCT_COUNT, 10)
+        self.assertEqual(run_pipeline.MIN_TOP_COUNT, run_pipeline.TOP_PRODUCT_COUNT)
+        self.assertEqual(run_pipeline.MAX_VISUAL_CANDIDATES, run_pipeline.TOP_PRODUCT_COUNT)
+        self.assertEqual(run_pipeline.DETAIL_CANDIDATES, run_pipeline.TOP_PRODUCT_COUNT)
+        ranked = [
+            run_pipeline.normalize_product({"id": f"item-{index:02d}", "title": "Travel Bottle"})
+            for index in range(15)
+        ]
+        raw = [{"id": item.asin, "title": item.title} for item in ranked]
+
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            seed_listing = output_dir / "seed.txt"
+            seed_listing.write_text("seed", encoding="utf-8")
+            context = SimpleNamespace(
+                output_dir=output_dir,
+                seed_listing_path=seed_listing,
+                image_text_language=ImageTextLanguage.EN,
+                seed_images=[],
+                service_options=SimpleNamespace(skip_visuals=True, offline=True),
+            )
+            (output_dir / "relevant_candidates.json").write_text(
+                json.dumps(raw), encoding="utf-8",
+            )
+            with patch.object(
+                pipeline_stages,
+                "_run_stage",
+                side_effect=lambda current, _step, handler: handler(current)[0],
+            ), patch("app.seed.extract_seed_content", return_value={"title": "Travel Bottle"}), patch.object(
+                run_pipeline, "rank_products", return_value=ranked,
+            ):
+                result = pipeline_stages.rank_candidates(context)
+
+            top = json.loads((output_dir / "top10.json").read_text(encoding="utf-8"))
+            reference_pool = json.loads(
+                (output_dir / "reference_candidate_pool.json").read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(result["top_count"], 10)
+        self.assertEqual(len(top), 10)
+        self.assertEqual(len(reference_pool), 1)
+
+    def test_detail_navigation_budget_is_shared_across_dispatches(self) -> None:
+        """多阶段详情调用共享十次导航预算，已派发失败项不得同轮重试。"""
+
+        records = [
+            {"id": f"ITEM-{index:02d}", "url": f"https://example.test/{index}"}
+            for index in range(15)
+        ]
+        budget = run_pipeline.DetailNavigationBudget(limit=10)
+
+        first = budget.plan(records)
+        self.assertEqual(len(first), 10)
+        budget.finish(first, {
+            "detail_attempted": 6,
+            "detail_succeeded": 2,
+            "detail_audits": [
+                {"id": item["id"], "status": "success" if index < 2 else "timeout"}
+                for index, item in enumerate(first[:6])
+            ],
+        })
+        second = budget.plan(records)
+        self.assertEqual([item["id"] for item in second], [f"ITEM-{index:02d}" for index in range(10, 14)])
+        budget.finish(second, {
+            "detail_attempted_count": 4,
+            "detail_succeeded_count": 3,
+            "detail_audits": [{"id": item["id"], "status": "success"} for item in second],
+        })
+
+        audit = budget.audit()
+        self.assertEqual(audit["detail_attempted"], 10)
+        self.assertEqual(audit["detail_succeeded"], 5)
+        self.assertEqual(audit["detail_remaining_budget"], 0)
+        self.assertEqual(len(audit["attempted_ids"]), 10)
+        self.assertTrue({item["id"] for item in first}.isdisjoint({item["id"] for item in second}))
+
+    def test_candidate_collection_does_not_open_detail_pages(self) -> None:
+        """搜索阶段只能采集卡片，详情补全必须等到排名阶段确定 Top1。"""
+
+        source = inspect.getsource(pipeline_stages.collect_candidates)
+        self.assertNotIn("enrich_details", source)
+        self.assertNotIn("products_in=", source)
+
+    def test_rank_stage_enriches_only_visual_top1(self) -> None:
+        """排名阶段完成 Top10 比较后，只把最终首名交给详情适配器。"""
+
+        raw = [
+            {"id": f"ITEM-{index}", "title": "Travel Bottle", "url": f"https://example.test/{index}"}
+            for index in range(3)
+        ]
+        ranked = [run_pipeline.normalize_product(item) for item in raw]
+        for index, item in enumerate(ranked):
+            item.final_score = 0.9 - index * 0.1
+            item._public_rank_score = 0.6 - index * 0.1
+
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            seed_listing = output_dir / "seed.txt"
+            seed_listing.write_text("seed", encoding="utf-8")
+            (output_dir / "relevant_candidates.json").write_text(
+                json.dumps(raw), encoding="utf-8",
+            )
+            context = SimpleNamespace(
+                output_dir=output_dir,
+                seed_listing_path=seed_listing,
+                image_text_language=ImageTextLanguage.EN,
+                seed_images=[],
+                product_id="product-1",
+                service_options=SimpleNamespace(skip_visuals=False, offline=False),
+            )
+            detail_audit = {
+                "detail_requested": 1, "detail_planned": 1,
+                "detail_attempted": 1, "detail_succeeded": 1,
+            }
+            budget_audit = {
+                "detail_limit": 1, "detail_requested": 1, "detail_planned": 1,
+                "detail_attempted": 1, "detail_succeeded": 1,
+                "attempted_ids": ["ITEM-0"], "dispatched_ids": ["ITEM-0"],
+                "detail_remaining_budget": 0,
+            }
+
+            def enrich(candidate, **_kwargs):
+                return {**candidate, "description": "Top1 detail"}, detail_audit, budget_audit, None
+
+            with patch.object(
+                pipeline_stages,
+                "_run_stage",
+                side_effect=lambda current, _step, handler: handler(current)[0],
+            ), patch("app.seed.extract_seed_content", return_value={"title": "Travel Bottle"}), patch.object(
+                run_pipeline, "rank_products", return_value=ranked,
+            ), patch.object(run_pipeline, "enrich_top1_details", side_effect=enrich) as detail:
+                pipeline_stages.rank_candidates(context)
+
+            pool = json.loads(
+                (output_dir / "reference_candidate_pool.json").read_text(encoding="utf-8")
+            )
+            saved_budget = json.loads(
+                (output_dir / "detail_navigation_audit.json").read_text(encoding="utf-8")
+            )
+
+        detail.assert_called_once()
+        self.assertEqual(detail.call_args.args[0]["id"], "ITEM-0")
+        self.assertEqual(len(pool), 1)
+        self.assertEqual(pool[0]["description"], "Top1 detail")
+        self.assertEqual(pool[0]["_public_rank_score"], 0.6)
+        self.assertEqual(pool[0]["final_score"], 0.9)
+        self.assertEqual(saved_budget["detail_attempted"], 1)
+
+    def test_top1_detail_enrichment_dispatches_exactly_one_candidate(self) -> None:
+        """最终排名后只能打开 Top1 详情页，并保留真实详情审计。"""
+
+        candidate = {
+            "id": "TOP-1", "title": "Travel Bottle", "url": "https://example.test/top-1",
+        }
+        enriched = {**candidate, "description": "detail", "detail_status": "success"}
+        source_audit = {
+            "detail_requested": 1, "detail_planned": 1,
+            "detail_attempted": 1, "detail_succeeded": 1,
+        }
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            run_pipeline, "run_browser_collection", return_value=([enriched], source_audit),
+        ) as browser:
+            result, audit, budget_audit, error = run_pipeline.enrich_top1_details(
+                candidate,
+                source="amazon",
+                output_dir=Path(directory),
+                queries=["travel bottle"],
+            )
+
+            detail_input = json.loads(
+                (Path(directory) / "top1_detail_input.json").read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(result["description"], "detail")
+        self.assertEqual(audit, source_audit)
+        self.assertIsNone(error)
+        self.assertEqual(len(detail_input), 1)
+        self.assertEqual(browser.call_args.kwargs["details"], 1)
+        self.assertEqual(budget_audit["detail_attempted"], 1)
+        self.assertEqual(budget_audit["attempted_ids"], ["TOP-1"])
+
+    def test_visual_ranking_uses_each_candidates_own_public_score(self) -> None:
+        """视觉分只能调整各候选自己的公开分，不能串用循环中的其他候选分数。"""
+
+        records = [
+            {
+                "id": "POPULAR",
+                "title": "Insulated Travel Bottle Premium",
+                "bought": "1000",
+                "rating": 5.0,
+                "commentCount": 500,
+                "bsr": "#1 in Travel Bottles",
+                "designExtension": {"design_pictures": [
+                    "https://example.test/popular.jpg", "https://example.test/popular-detail.jpg",
+                ]},
+            },
+            {
+                "id": "QUIET",
+                "title": "Insulated Travel Bottle Basic",
+                "bought": "0",
+                "rating": 0.0,
+                "commentCount": 0,
+                "bsr": "#999 in Travel Bottles",
+                "designExtension": {"design_pictures": [
+                    "https://example.test/quiet.jpg", "https://example.test/quiet-detail.jpg",
+                ]},
+            },
+        ]
+        public_ranked = run_pipeline.rank_products(
+            [run_pipeline.normalize_product(item) for item in records],
+            "Insulated Travel Bottle", "travel bottle", [], use_visuals=False,
+        )
+        public_scores = {item.asin: item.final_score for item in public_ranked}
+        self.assertGreater(public_scores["POPULAR"], public_scores["QUIET"])
+
+        with tempfile.TemporaryDirectory() as directory:
+            seed_image = Path(directory) / "seed.jpg"
+            Image.new("RGB", (32, 32), "white").save(seed_image)
+            feature = object()
+            with patch.object(run_pipeline, "extract_image_features", return_value=feature), patch.object(
+                run_pipeline, "download_image_features", return_value=feature,
+            ) as download, patch.object(run_pipeline, "pairwise_similarity", return_value=0.5):
+                visual_ranked = run_pipeline.rank_products(
+                    [run_pipeline.normalize_product(item) for item in records],
+                    "Insulated Travel Bottle", "travel bottle", [seed_image], use_visuals=True,
+                )
+
+        visual_scores = {item.asin: item.final_score for item in visual_ranked}
+        for asin, public_score in public_scores.items():
+            self.assertAlmostEqual(visual_scores[asin], 0.4 * public_score + 0.6 * 0.5)
+        self.assertGreater(visual_scores["POPULAR"], visual_scores["QUIET"])
+        self.assertEqual(
+            [call.args[0] for call in download.call_args_list],
+            ["https://example.test/popular.jpg", "https://example.test/quiet.jpg"],
+        )
+
+    def test_parse_compact_count_supports_chinese_ten_thousands(self) -> None:
+        self.assertEqual(parse_compact_count("5万"), 50_000)
 
     def test_parent_asin_dedupe_keeps_more_complete_record(self) -> None:
         records = [

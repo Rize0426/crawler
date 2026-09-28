@@ -15,7 +15,7 @@ from app.config import image_api_connection, load_dotenv, vision_description_mod
 from app.domain.contracts import ImageTextLanguage
 from app.generation.images import data_url
 from app.http_client import HttpRequestError, http_json
-from app.product_sources.contracts import ProductSourceKind
+from app.product_sources.contracts import ProductSourceKind, TOP_PRODUCT_COUNT
 from app.product_sources.routing import ProductSourceRoute, source_route_for_language, source_route_for_source
 from app.product_utils import normalize_product
 from app.vision.contracts import VisionRateLimited
@@ -797,7 +797,7 @@ def describe_single_product_image(
     raise RuntimeError(f"单图视觉描述主备模型均失败：{summary}")
 
 
-def review_product_candidates(candidates: list[dict[str, Any]], description: dict[str, Any], config: dict[str, str] | None = None, *, max_candidates: int = 24) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def review_product_candidates(candidates: list[dict[str, Any]], description: dict[str, Any], config: dict[str, str] | None = None, *, max_candidates: int = TOP_PRODUCT_COUNT) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """按已有检索分数和图片数量排序，不调用模型生成候选评价。"""
     selected = candidates[:max_candidates]
     ranked: list[dict[str, Any]] = []

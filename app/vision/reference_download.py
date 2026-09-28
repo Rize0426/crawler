@@ -1,4 +1,4 @@
-"""候选商品外部参考图的下载、校验、跨商品聚合与来源审计。"""
+"""商品缩略图比较、Top1 参考图下载与来源审计。"""
 
 from __future__ import annotations
 
@@ -12,20 +12,153 @@ from PIL import Image, ImageOps
 
 from app.http_client import USER_AGENT
 from app.io_utils import save_json
-from app.product_sources import ProductSourceKind, default_adapters
+from app.product_sources import ProductSourceKind, TOP_PRODUCT_COUNT, default_adapters
 from app.product_utils import normalize_product
-from app.vision.candidate_retrieval import RetrievalIntent, candidate_is_eligible
 from app.vision.contracts import ExternalReferenceUnavailable
 
 
 REFERENCE_COUNT = 3
 MAX_REFERENCE_CANDIDATES = 12
+PUBLIC_RANK_WEIGHT = 0.40
+VISUAL_SIMILARITY_WEIGHT = 0.60
 
 
 def candidate_key(raw: dict[str, Any]) -> str:
     """返回候选的稳定键，避免同一商品因多个查询重复下载。"""
 
     return str(raw.get("id") or raw.get("asin") or raw.get("url") or "").strip()
+
+
+def select_top_candidate_by_thumbnail(
+    candidates: list[dict[str, Any]],
+    input_images: list[Path],
+    destination: Path,
+    *,
+    source: ProductSourceKind | str = ProductSourceKind.AMAZON,
+    download_one: Callable[[dict[str, Any], Path, ProductSourceKind], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """在热门相似 Top10 内各取一张搜索缩略图，以 40/60 权重选出 Top1。"""
+
+    ranked_candidates = candidates[:TOP_PRODUCT_COUNT]
+    if not ranked_candidates:
+        raise ExternalReferenceUnavailable("没有可供缩略图视觉比较的商品候选")
+
+    from app.vision.image_features import compare_image_sets, extract_image_features
+
+    input_features = []
+    input_feature_failures: list[dict[str, str]] = []
+    for path in input_images:
+        try:
+            with Image.open(path) as image:
+                input_features.append(extract_image_features(image))
+        except Exception as error:
+            input_feature_failures.append({"path": str(path), "reason": str(error)[:300]})
+
+    public_scores = [
+        float(
+            candidate.get("_public_rank_score")
+            if candidate.get("_public_rank_score") is not None
+            else candidate.get("_retrieval_score") or candidate.get("final_score") or 0
+        )
+        for candidate in ranked_candidates
+    ]
+    low, high = min(public_scores), max(public_scores)
+    rank_normalized = [
+        (score - low) / (high - low) if high > low else 1.0
+        for score in public_scores
+    ]
+
+    downloader = download_one or download_single_reference_candidate
+    score_records: list[dict[str, Any]] = []
+    for index, (candidate, public_score, normalized_score) in enumerate(
+        zip(ranked_candidates, public_scores, rank_normalized), 1,
+    ):
+        # 复制候选并只保留首张搜索卡片图，确保每件商品至多产生一次缩略图请求。
+        thumbnail_candidate = _thumbnail_only_candidate(candidate)
+        if normalize_product(thumbnail_candidate).image_urls:
+            audit = downloader(
+                thumbnail_candidate,
+                destination / f"candidate_{index:02d}",
+                ProductSourceKind(source),
+            )
+        else:
+            audit = {
+                "candidate_url_count": 0,
+                "downloaded": [],
+                "accepted": [],
+                "failures": [{"error": "搜索卡片没有缩略图"}],
+            }
+
+        visual_score: dict[str, Any] | None = None
+        thumbnail_file = ""
+        downloaded = audit.get("downloaded", [])
+        if input_features and downloaded:
+            path = Path(str(downloaded[0]))
+            try:
+                with Image.open(path) as image:
+                    visual_score = compare_image_sets(input_features, [extract_image_features(image)])
+                thumbnail_file = str(path.resolve())
+            except Exception as error:
+                audit.setdefault("failures", []).append({
+                    "file": str(path), "error": f"缩略图特征提取失败：{str(error)[:300]}",
+                })
+
+        score_records.append({
+            "candidate": candidate,
+            "candidate_id": candidate_key(candidate),
+            "candidate_title": str(candidate.get("title") or ""),
+            "candidate_index": index,
+            "public_rank_score": public_score,
+            "public_rank_normalized": normalized_score,
+            "visual_score": visual_score,
+            "thumbnail_file": thumbnail_file,
+            "thumbnail_audit": audit,
+        })
+
+    visually_scored = [item for item in score_records if isinstance(item["visual_score"], dict)]
+    selection_mode = "thumbnail_visual_40_60" if input_features and visually_scored else "public_rank_fallback"
+    eligible = visually_scored if selection_mode == "thumbnail_visual_40_60" else score_records
+    for item in score_records:
+        visual = item["visual_score"]
+        item["composite_score"] = (
+            PUBLIC_RANK_WEIGHT * item["public_rank_normalized"]
+            + VISUAL_SIMILARITY_WEIGHT * float(visual["score"])
+            if selection_mode == "thumbnail_visual_40_60" and isinstance(visual, dict)
+            else item["public_rank_normalized"]
+        )
+    eligible.sort(key=lambda item: item["composite_score"], reverse=True)
+    selected_record = eligible[0]
+    selected = selected_record["candidate"]
+    selected["_public_rank_score"] = selected_record["public_rank_score"]
+    selected["_reference_composite_score"] = selected_record["composite_score"]
+    selected["_reference_visual_score"] = selected_record["visual_score"]
+    selected["_top1_selection_mode"] = selection_mode
+    selected["_reference_fallback_reason"] = (
+        "在热门相似 Top10 内以一张搜索缩略图比较，按公开排名 40%、视觉相似度 60% 选择 Top1"
+        if selection_mode == "thumbnail_visual_40_60"
+        else "搜索缩略图无法完成视觉比较，按公开排名选择 Top1"
+    )
+
+    ordered_scores = sorted(score_records, key=lambda item: item["composite_score"], reverse=True)
+    save_json(destination.parent / "top1_selection.json", {
+        "selection_mode": selection_mode,
+        "candidate_limit": TOP_PRODUCT_COUNT,
+        "candidate_count": len(ranked_candidates),
+        "thumbnail_limit_per_candidate": 1,
+        "score_weights": {
+            "public_rank": PUBLIC_RANK_WEIGHT,
+            "visual_similarity": VISUAL_SIMILARITY_WEIGHT,
+        },
+        "top1_candidate_id": candidate_key(selected),
+        "top1_composite_score": selected_record["composite_score"],
+        "top1_visual_score": selected_record["visual_score"],
+        "input_feature_failures": input_feature_failures,
+        "candidate_scores": [
+            {key: value for key, value in item.items() if key != "candidate"}
+            for item in ordered_scores
+        ],
+    })
+    return selected
 
 
 def download_reference_candidates(
@@ -36,178 +169,100 @@ def download_reference_candidates(
     input_images: list[Path] | None = None,
     download_one: Callable[[dict[str, Any], Path, ProductSourceKind], dict[str, Any]] | None = None,
 ) -> list[Path]:
-    """逐候选验证图片，合并最多三张外图并用输入主图相似度确定 Top1。"""
+    """只下载已选 Top1 的参考图，不从备用候选补图或跨商品拼图。"""
 
     source_kind = ProductSourceKind(source)
-    pool = raw_top.get("_reference_candidate_pool")
-    candidates = [raw_top]
-    if isinstance(pool, list):
-        candidates.extend(item for item in pool if isinstance(item, dict))
-    unique_candidates: list[dict[str, Any]] = []
-    seen_keys: set[str] = set()
-    intent_data = raw_top.get("_retrieval_intent")
-    intent = RetrievalIntent(**intent_data) if isinstance(intent_data, dict) else None
-    for candidate in candidates:
-        key = candidate_key(candidate) or f"anonymous-{len(unique_candidates)}"
-        if key in seen_keys:
-            continue
-        if intent is not None and not candidate_is_eligible(candidate, intent):
-            continue
-        if intent is None:
-            searchable = " ".join((
-                str(candidate.get("title") or ""), str(candidate.get("summary") or ""),
-                " ".join(str(item) for item in candidate.get("categories", []) if item),
-            )).lower()
-            exclusions = raw_top.get("_hard_exclusions", [])
-            if any(str(term).strip().lower() in searchable for term in exclusions if str(term).strip()):
-                continue
-        seen_keys.add(key)
-        unique_candidates.append(candidate)
-
     downloader = download_one or download_single_reference_candidate
-    audits: list[dict[str, Any]] = []
-    validated: list[dict[str, Any]] = []
+    audit = downloader(raw_top, destination, source_kind)
+    audit["candidate_index"] = 1
+    audit["candidate_id"] = candidate_key(raw_top)
+    audit["candidate_title"] = str(raw_top.get("title") or "")
     signatures: list[int] = []
-    for candidate_index, candidate in enumerate(unique_candidates, 1):
-        candidate_dir = destination if candidate_index == 1 else destination / f"candidate_{candidate_index:02d}"
-        audit = downloader(candidate, candidate_dir, source_kind)
-        audit["candidate_index"] = candidate_index
-        audit["candidate_id"] = candidate_key(candidate)
-        audit["candidate_title"] = str(candidate.get("title") or "")
-        audits.append(audit)
-        accepted_by_file = {
-            str(Path(item.get("file", "")).resolve()): item
-            for item in audit.get("accepted", [])
-            if isinstance(item, dict) and item.get("file")
-        }
-        assets: list[dict[str, Any]] = []
-        for value in audit.get("downloaded", []):
-            path = Path(value)
-            if not path.is_file():
-                continue
-            try:
-                with Image.open(path) as image:
-                    signature = average_hash(image.convert("RGB"))
-                if any((signature ^ previous).bit_count() <= 4 for previous in signatures):
-                    continue
-                signatures.append(signature)
-            except Exception:
-                continue
-            record = accepted_by_file.get(str(path.resolve()), {})
-            assets.append({
-                "path": path,
-                "file": str(path.resolve()),
-                "url": record.get("url"),
-                "candidate_id": candidate_key(candidate),
-                "candidate_title": str(candidate.get("title") or ""),
-                "candidate_index": candidate_index,
-            })
-        if assets:
-            validated.append({
-                "candidate": candidate,
-                "images": assets,
-                "rank_score": float(
-                    candidate.get("_reference_review_score")
-                    or candidate.get("_retrieval_score")
-                    or candidate.get("final_score")
-                    or 0
-                ),
-                "visual_score": None,
-            })
-
-    if not validated:
-        last = audits[-1] if audits else {}
-        save_json(destination.parent / "reference_downloads.json", {
-            "attempted_candidates": audits,
-            "valid_external_image_count": 0,
-            "target_count": REFERENCE_COUNT,
-            "selected_images": [],
-            "failures": last.get("failures", []),
-        })
-        raise ExternalReferenceUnavailable("候选池已耗尽且没有任何一张通过校验的外部商品图")
-
-    input_features = []
-    feature_failures: list[dict[str, str]] = []
-    if input_images:
-        from app.vision.image_features import extract_image_features
-
-        for path in input_images:
-            try:
-                with Image.open(path) as image:
-                    input_features.append(extract_image_features(image))
-            except Exception as error:
-                feature_failures.append({"path": str(path), "reason": str(error)[:300]})
-    rank_values = [item["rank_score"] for item in validated]
-    low, high = min(rank_values), max(rank_values)
-    for item in validated:
-        item["rank_normalized"] = (item["rank_score"] - low) / (high - low) if high > low else 1.0
-        if input_features:
-            from app.vision.image_features import compare_image_sets, extract_image_features
-
-            candidate_features = []
-            for asset in item["images"]:
-                try:
-                    with Image.open(asset["path"]) as image:
-                        candidate_features.append(extract_image_features(image))
-                except Exception:
-                    continue
-            if candidate_features:
-                item["visual_score"] = compare_image_sets(input_features, candidate_features)
-        visual = item["visual_score"]
-        item["composite_score"] = (
-            0.65 * item["rank_normalized"] + 0.35 * float(visual["score"])
-            if isinstance(visual, dict) else item["rank_normalized"]
-        )
-    validated.sort(key=lambda item: item["composite_score"], reverse=True)
-
+    accepted_by_file = {
+        str(Path(item.get("file", "")).resolve()): item
+        for item in audit.get("accepted", [])
+        if isinstance(item, dict) and item.get("file")
+    }
     selected: list[dict[str, Any]] = []
-    for item in validated:
-        for asset in item["images"]:
-            selected.append(asset)
-            if len(selected) >= REFERENCE_COUNT:
-                break
+    for value in audit.get("downloaded", []):
+        path = Path(value)
+        if not path.is_file():
+            continue
+        try:
+            with Image.open(path) as image:
+                signature = average_hash(image.convert("RGB"))
+            if any((signature ^ previous).bit_count() <= 4 for previous in signatures):
+                continue
+            signatures.append(signature)
+        except Exception:
+            continue
+        record = accepted_by_file.get(str(path.resolve()), {})
+        selected.append({
+            "path": path,
+            "file": str(path.resolve()),
+            "url": record.get("url"),
+            "candidate_id": candidate_key(raw_top),
+            "candidate_title": str(raw_top.get("title") or ""),
+            "candidate_index": 1,
+        })
         if len(selected) >= REFERENCE_COUNT:
             break
 
-    selected_top = validated[0]["candidate"]
-    candidate_pool = raw_top.get("_reference_candidate_pool")
-    if selected_top is not raw_top:
-        raw_top.clear()
-        raw_top.update(selected_top)
-        if isinstance(candidate_pool, list):
-            raw_top["_reference_candidate_pool"] = candidate_pool
-        raw_top["_retrieval_intent"] = intent_data
-    raw_top["_reference_fallback_reason"] = (
-        "按候选综合分与输入图轻量视觉相似度选择有有效外部图的商品作为 Top1"
-        if input_features else "按候选综合分选择有有效外部图的商品作为 Top1"
-    )
-    raw_top["_reference_composite_score"] = validated[0]["composite_score"]
-    raw_top["_reference_visual_score"] = validated[0]["visual_score"]
+    if not selected:
+        save_json(destination.parent / "reference_downloads.json", {
+            "attempted_candidates": [audit],
+            "candidate_limit": 1,
+            "valid_external_image_count": 0,
+            "target_count": REFERENCE_COUNT,
+            "selected_images": [],
+            "top1_candidate_id": candidate_key(raw_top),
+            "failures": audit.get("failures", []),
+        })
+        raise ExternalReferenceUnavailable("已选 Top1 没有任何一张通过校验的外部商品图")
+
+    if not raw_top.get("_reference_fallback_reason"):
+        raw_top["_reference_fallback_reason"] = "只从公开排名 Top1 下载参考图，不跨商品补图"
     selected_sources = [{key: value for key, value in item.items() if key != "path"} for item in selected]
     raw_top["_reference_selected_images"] = selected_sources
     save_json(destination.parent / "reference_downloads.json", {
-        "attempted_candidates": audits,
+        "attempted_candidates": [audit],
+        "candidate_limit": 1,
+        "score_weights": {
+            "public_rank": PUBLIC_RANK_WEIGHT,
+            "visual_similarity": VISUAL_SIMILARITY_WEIGHT,
+        },
         "valid_external_image_count": len(selected),
         "target_count": REFERENCE_COUNT,
         "selected_images": selected_sources,
         "top1_candidate_id": candidate_key(raw_top),
-        "top1_composite_score": validated[0]["composite_score"],
-        "top1_visual_score": validated[0]["visual_score"],
-        "input_feature_failures": feature_failures,
-        "candidate_scores": [
-            {
-                "candidate_id": candidate_key(item["candidate"]),
-                "candidate_title": str(item["candidate"].get("title") or ""),
-                "rank_score": item["rank_score"],
-                "visual_score": item["visual_score"],
-                "composite_score": item["composite_score"],
-                "valid_image_count": len(item["images"]),
-            }
-            for item in validated
-        ],
+        "top1_composite_score": raw_top.get("_reference_composite_score"),
+        "top1_visual_score": raw_top.get("_reference_visual_score"),
+        "candidate_scores": [{
+            "candidate_id": candidate_key(raw_top),
+            "candidate_title": str(raw_top.get("title") or ""),
+            "public_rank_score": raw_top.get("_public_rank_score", raw_top.get("_retrieval_score")),
+            "visual_score": raw_top.get("_reference_visual_score"),
+            "composite_score": raw_top.get("_reference_composite_score"),
+            "valid_image_count": len(selected),
+        }],
         "partial_pool_fallback": len(selected) < REFERENCE_COUNT,
     })
     return [item["path"] for item in selected]
+
+
+def _thumbnail_only_candidate(raw: dict[str, Any]) -> dict[str, Any]:
+    """复制候选并仅保留首张搜索卡片图片，避免视觉比较触发额外图片请求。"""
+
+    urls = normalize_product(raw).image_urls[:1]
+    candidate = dict(raw)
+    extension = raw.get("designExtension")
+    candidate["designExtension"] = {
+        **(extension if isinstance(extension, dict) else {}),
+        "design_pictures": urls,
+    }
+    candidate["image_urls"] = urls
+    candidate["images"] = urls
+    return candidate
 
 
 def download_single_reference_candidate(

@@ -41,9 +41,13 @@ from app.paths import (
     SEED_TXT,
 )
 from app.product_sources import (
+    BROWSER_SEARCH_PAGES_PER_QUERY,
+    BROWSER_SEARCH_QUERY_LIMIT,
+    MAX_DETAIL_ENRICHMENT_COUNT,
     ProductDetailRequest,
     ProductSearchRequest,
     ProductSourceKind,
+    TOP_PRODUCT_COUNT,
     default_adapters,
     source_route_for_language,
 )
@@ -66,10 +70,10 @@ from app.validation import raise_for_startup_errors
 from app.vision.contracts import ExternalReferenceUnavailable
 
 
-MIN_TOP_COUNT = 10
-MAX_VISUAL_CANDIDATES = 30
+MIN_TOP_COUNT = TOP_PRODUCT_COUNT
+MAX_VISUAL_CANDIDATES = TOP_PRODUCT_COUNT
 MAX_REFERENCE_CANDIDATES = 12
-DETAIL_CANDIDATES = 30
+DETAIL_CANDIDATES = MAX_DETAIL_ENRICHMENT_COUNT
 PHRASE_STOPWORDS = {
     "a", "an", "and", "for", "of", "the", "with", "new", "colorful",
     "printed", "printable", "custom", "handmade",
@@ -234,6 +238,108 @@ def dedupe_products(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return list(selected.values())
 
 
+class DetailNavigationBudget:
+    """在单次任务内限制详情页导航，并阻止同一候选被立即重复派发。"""
+
+    def __init__(self, limit: int = MAX_DETAIL_ENRICHMENT_COUNT) -> None:
+        self.limit = max(0, min(int(limit), MAX_DETAIL_ENRICHMENT_COUNT))
+        self.requested_count = 0
+        self.planned_count = 0
+        self.attempted_count = 0
+        self.succeeded_count = 0
+        self.attempted_ids: set[str] = set()
+        self.dispatched_ids: set[str] = set()
+        self._charged_count = 0
+
+    @property
+    def remaining(self) -> int:
+        """返回仍可安全派发的详情导航数量。"""
+
+        return max(self.limit - self._charged_count, 0)
+
+    def plan(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """按输入顺序选择未派发、未尝试且仍在预算内的候选。"""
+
+        self.requested_count += len(records)
+        available = self.remaining
+        if available <= 0:
+            return []
+        planned: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for record in records:
+            identifier = canonical_key(record)
+            status = str(record.get("detail_status") or "not_attempted")
+            if (
+                not identifier
+                or identifier in seen
+                or identifier in self.dispatched_ids
+                or status != "not_attempted"
+            ):
+                continue
+            seen.add(identifier)
+            planned.append(record)
+            if len(planned) >= available:
+                break
+
+        identifiers = {canonical_key(record) for record in planned}
+        self.dispatched_ids.update(identifier for identifier in identifiers if identifier)
+        self.planned_count += len(planned)
+        # 派发时先占用预算；只有审计明确确认未导航的数量才会归还。
+        self._charged_count += len(planned)
+        return planned
+
+    def finish(self, planned: list[dict[str, Any]], audit: dict[str, Any]) -> None:
+        """按采集器审计登记本轮真实尝试/成功数，并释放未使用预算。"""
+
+        attempted = self._audit_count(audit, "detail_attempted")
+        succeeded = self._audit_count(audit, "detail_succeeded")
+        attempted = min(attempted, len(planned), self.limit - self.attempted_count)
+        succeeded = min(succeeded, attempted)
+        self.attempted_count += attempted
+        self.succeeded_count += succeeded
+        self._charged_count -= len(planned) - attempted
+
+        audit_ids = [
+            canonical_key({"id": item.get("id") or item.get("asin")})
+            for item in audit.get("detail_audits", [])
+            if isinstance(item, dict) and (item.get("id") or item.get("asin"))
+        ]
+        if len(audit_ids) < attempted:
+            audit_ids.extend(
+                canonical_key(record)
+                for record in planned
+                if record.get("url") and canonical_key(record) not in audit_ids
+            )
+        self.attempted_ids.update(identifier for identifier in audit_ids[:attempted] if identifier)
+
+    def audit(self) -> dict[str, Any]:
+        """输出任务级汇总；requested/planned/attempted/succeeded 保持各自语义。"""
+
+        return {
+            "detail_limit": self.limit,
+            "detail_requested": self.requested_count,
+            "detail_requested_count": self.requested_count,
+            "detail_planned": self.planned_count,
+            "detail_planned_count": self.planned_count,
+            "detail_attempted": self.attempted_count,
+            "detail_attempted_count": self.attempted_count,
+            "detail_succeeded": self.succeeded_count,
+            "detail_succeeded_count": self.succeeded_count,
+            "detail_skipped_count": self.planned_count - self.attempted_count,
+            "detail_remaining_budget": self.remaining,
+            "attempted_ids": sorted(self.attempted_ids),
+            "dispatched_ids": sorted(self.dispatched_ids),
+        }
+
+    @staticmethod
+    def _audit_count(audit: dict[str, Any], field: str) -> int:
+        value = audit.get(field, audit.get(f"{field}_count", 0))
+        try:
+            return max(int(value), 0)
+        except (TypeError, ValueError):
+            return 0
+
+
 def needs_browser_fallback(relevant_count: int, minimum: int = MIN_TOP_COUNT) -> bool:
     """判断严格相关候选数量是否不足，需要浏览器数据源补充。"""
 
@@ -335,8 +441,10 @@ def rank_products(
             + 0.15 * item.hot_score + 0.10 * item.text_similarity
         ) / 0.80
         item.final_score = local_score
+        item._public_rank_score = local_score
 
-    if use_visuals and products:
+    public_ranked = sorted(products, key=lambda item: item.final_score, reverse=True)
+    if use_visuals and public_ranked:
         seed_features: list[ImageFeatures] = []
         seed_failures: list[dict[str, str]] = []
         for path in seed_images:
@@ -345,12 +453,15 @@ def rank_products(
                     seed_features.append(extract_image_features(image))
             except Exception as error:
                 seed_failures.append({"path": str(path), "reason": str(error)[:300]})
-        candidates = sorted(products, key=lambda item: item.final_score, reverse=True)[:MAX_VISUAL_CANDIDATES]
+        # 先由热度与文本相关性锁定 Top10，视觉只负责在该集合内选择更合适的参考商品。
+        candidates = public_ranked[:MAX_VISUAL_CANDIDATES]
         for item in candidates:
+            public_score = item.final_score
             pair_audit: list[dict[str, Any]] = []
             candidate_features: list[tuple[str, ImageFeatures]] = []
             image_failures: list[dict[str, str]] = []
-            for url in item.image_urls[:MAX_REFERENCE_CANDIDATES]:
+            # 搜索阶段每个候选只比较一张卡片首图，避免为了排序扩大下载与请求量。
+            for url in item.image_urls[:1]:
                 feature = download_image_features(url)
                 if feature is None:
                     image_failures.append({"url": url, "reason": "download_or_feature_failed"})
@@ -373,7 +484,8 @@ def rank_products(
                 item.image_similarity_pair_count = int(aggregate["pair_count"])
                 item.image_similarity_feature_version = FEATURE_VERSION
                 # 未成功提取视觉分数时不补 0，避免把数据失败伪装成不相似。
-                item.final_score = 0.80 * local_score + 0.20 * item.image_similarity
+                # Top10 内选择参考商品时以视觉相似度为主，公开热度/相关性为辅。
+                item.final_score = 0.40 * public_score + 0.60 * item.image_similarity
             item.image_similarity_audit = {
                 "feature_version": FEATURE_VERSION,
                 "aggregation": "max_plus_top3_mean",
@@ -389,9 +501,12 @@ def rank_products(
                 "pairs": pair_audit,
             }
 
-    for item in products:
-        item.confidence = "high: verified amazon public signals (sales/reviews/rating/visual)"
-    return sorted(products, key=lambda item: item.final_score, reverse=True)
+        visual_ranked = sorted(candidates, key=lambda item: item.final_score, reverse=True)
+        public_ranked = [*visual_ranked, *public_ranked[len(candidates):]]
+
+    for item in public_ranked:
+        item.confidence = "high: verified public signals (sales/reviews/rating/relevance/visual)"
+    return public_ranked
 
 
 def run_browser_collection(
@@ -405,6 +520,9 @@ def run_browser_collection(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """以子进程运行本机浏览器采集器，并读取商品和审计结果。"""
 
+    queries = list(dict.fromkeys(query.strip() for query in queries if query.strip()))[:BROWSER_SEARCH_QUERY_LIMIT]
+    pages = min(max(pages, 1), BROWSER_SEARCH_PAGES_PER_QUERY)
+    details = min(max(details, 0), MAX_DETAIL_ENRICHMENT_COUNT)
     suffix = "details" if products_in else "search"
     products_path = output_dir / f"browser_{suffix}_products.json"
     issues_path = output_dir / f"browser_{suffix}_audit.json"
@@ -432,6 +550,50 @@ def run_browser_collection(
         audit.update(json.loads(issues_path.read_text(encoding="utf-8-sig")))
     records = json.loads(products_path.read_text(encoding="utf-8-sig")) if products_path.exists() else []
     return records, audit
+
+
+def enrich_top1_details(
+    candidate: dict[str, Any],
+    *,
+    source: ProductSourceKind | str,
+    output_dir: Path,
+    queries: list[str] | None = None,
+    headed: bool = False,
+    adapter: Any | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any], str | None]:
+    """只补全最终 Top1，并返回源审计、任务预算审计与可报告错误。"""
+
+    source = ProductSourceKind(source)
+    budget = DetailNavigationBudget(limit=1)
+    planned = budget.plan([candidate])
+    if not planned:
+        return dict(candidate), None, budget.audit(), None
+
+    try:
+        if source == ProductSourceKind.AMAZON:
+            detail_input = output_dir / "top1_detail_input.json"
+            save_json(detail_input, planned)
+            enriched, detail_audit = run_browser_collection(
+                output_dir, queries or [], products_in=detail_input,
+                details=1, pages=1, headed=headed,
+            )
+        else:
+            adapter = adapter or default_adapters()[source]
+            result = adapter.enrich_details(ProductDetailRequest(
+                records=tuple(planned), output_dir=output_dir, limit=1, headed=headed,
+            ))
+            enriched, detail_audit = result.records, result.audit
+        budget.finish(planned, detail_audit)
+    except Exception as error:
+        # 派发后发生的不确定失败保留预算占用，本任务不再启动第二次浏览器重试。
+        return dict(candidate), None, budget.audit(), f"{type(error).__name__}: {str(error)[:1100]}"
+
+    selected_key = canonical_key(candidate)
+    enriched_top = next(
+        (item for item in enriched if canonical_key(item) == selected_key),
+        enriched[0] if enriched else candidate,
+    )
+    return dict(enriched_top), detail_audit, budget.audit(), None
 
 
 def write_markdown_report(path: Path, report: dict[str, Any]) -> None:
@@ -519,6 +681,8 @@ def run(args: argparse.Namespace, context: PipelineContext | None = None) -> int
         core_phrase, seed["title"], seed.get("search_terms", ""), language,
     )
     queries = list(dict.fromkeys([*queries, *retrieval_intent.queries()]))[:12]
+    browser_queries = queries[:BROWSER_SEARCH_QUERY_LIMIT]
+    browser_pages = min(max(args.browser_pages, 1), BROWSER_SEARCH_PAGES_PER_QUERY)
     is_eligible = lambda item: candidate_is_eligible(
         item, retrieval_intent,
         strict_match=lambda candidate, query: strict_relevance(
@@ -567,96 +731,35 @@ def run(args: argparse.Namespace, context: PipelineContext | None = None) -> int
     browser_audits: list[dict[str, Any]] = []
     browser_relevant: list[dict[str, Any]] = []
     browser_source_raw: list[dict[str, Any]] = []
+    source_adapter = None
     if browser_used and route.source == ProductSourceKind.AMAZON and not args.offline:
         print("[2/8] Amazon 内网不足 10 条，自动启动本机浏览器搜索", flush=True)
         try:
             browser_raw, search_audit = run_browser_collection(
-                output_dir, queries, details=0, pages=args.browser_pages, headed=args.headed
+                output_dir, browser_queries, details=0, pages=browser_pages, headed=args.headed
             )
             browser_audits.append(search_audit)
             browser_source_raw.extend(browser_raw)
             browser_relevant = [item for item in browser_raw if is_eligible(item)]
-            preliminary_raw = dedupe_products([*es_relevant, *browser_relevant])
-            preliminary_products = [normalize_product(item) for item in preliminary_raw]
-            preliminary_ranked = rank_products(
-                preliminary_products, seed["title"], core_phrase, sample_images,
-                use_visuals=False, language=language,
-            )
-            raw_by_asin = {str(item.get("id") or ""): item for item in preliminary_raw}
-            detail_raw = [raw_by_asin[item.asin] for item in preliminary_ranked[:DETAIL_CANDIDATES] if item.asin in raw_by_asin]
-            detail_input = output_dir / "detail_candidates.json"
-            save_json(detail_input, detail_raw)
-            enriched, detail_audit = run_browser_collection(
-                output_dir,
-                queries,
-                products_in=detail_input,
-                details=len(detail_raw),
-                pages=1,
-                headed=args.headed,
-            )
-            browser_audits.append(detail_audit)
-            browser_source_raw.extend(enriched)
-            browser_relevant = dedupe_products([*browser_relevant, *[item for item in enriched if is_eligible(item)]])
         except Exception as error:
             issues.append({"stage": "browser_fallback", "error": str(error)[:1200]})
     elif route.source == ProductSourceKind.TAOBAO and not args.products_json and not args.offline:
         # 中文批次只通过淘宝 Playwright 采集，随后沿用相同的文本过滤和排序逻辑。
         print("[2/8] 使用淘宝 Playwright 搜索与商详页", flush=True)
         try:
-            adapter = default_adapters()[route.source]
-            search_result = adapter.collect_candidates(ProductSearchRequest(
-                queries=tuple(queries), output_dir=output_dir,
-                pages=args.browser_pages, headed=args.headed,
+            source_adapter = default_adapters()[route.source]
+            search_result = source_adapter.collect_candidates(ProductSearchRequest(
+                queries=tuple(browser_queries), output_dir=output_dir,
+                pages=browser_pages, headed=args.headed,
             ))
             browser_audits.append(search_result.audit)
             taobao_raw = dedupe_products(search_result.records)
             browser_source_raw.extend(taobao_raw)
             browser_relevant = [item for item in taobao_raw if is_eligible(item)]
-            preliminary_ranked = rank_products(
-                [normalize_product(item) for item in browser_relevant],
-                seed["title"], core_phrase, sample_images,
-                use_visuals=False, language=language,
-            )
-            raw_by_id = {str(item.get("id") or item.get("asin") or ""): item for item in browser_relevant}
-            detail_raw = [
-                raw_by_id[item.asin] for item in preliminary_ranked[:DETAIL_CANDIDATES]
-                if item.asin in raw_by_id
-            ]
-            if detail_raw:
-                detail_result = adapter.enrich_details(ProductDetailRequest(
-                    records=tuple(detail_raw), output_dir=output_dir,
-                    limit=len(detail_raw), headed=args.headed,
-                ))
-                browser_audits.append(detail_result.audit)
-                browser_source_raw.extend(detail_result.records)
-                browser_relevant = [item for item in detail_result.records if is_eligible(item)]
         except Exception as error:
             issues.append({"stage": "taobao_playwright", "error": str(error)[:1200]})
     else:
         print("[2/8] 候选足够或离线模式，不启动浏览器", flush=True)
-
-    if route.source == ProductSourceKind.AMAZON and not args.offline:
-        detail_pool = dedupe_products([*es_relevant, *browser_relevant])
-        ranked_detail_pool = rank_products(
-            [normalize_product(item) for item in detail_pool], seed["title"], core_phrase,
-            sample_images, use_visuals=False, language=language,
-        )
-        raw_by_key = {str(item.get("id") or item.get("asin") or ""): item for item in detail_pool}
-        detail_raw = [
-            raw_by_key[item.asin] for item in ranked_detail_pool[:DETAIL_CANDIDATES]
-            if item.asin in raw_by_key and raw_by_key[item.asin].get("detail_status") != "success"
-        ]
-        if detail_raw:
-            detail_input = output_dir / "detail_candidates.json"
-            save_json(detail_input, detail_raw)
-            enriched, detail_audit = run_browser_collection(
-                output_dir, queries, products_in=detail_input, details=len(detail_raw),
-                pages=1, headed=args.headed,
-            )
-            browser_audits.append(detail_audit)
-            if enriched:
-                browser_source_raw.extend(enriched)
-                browser_relevant = dedupe_products([*browser_relevant, *[item for item in enriched if is_eligible(item)]])
 
     save_json(output_dir / "browser_audits.json", browser_audits)
     combined_raw = dedupe_products([*es_relevant, *browser_relevant])
@@ -679,7 +782,7 @@ def run(args: argparse.Namespace, context: PipelineContext | None = None) -> int
         use_visuals=not args.skip_visuals and not args.offline,
         language=language,
     )
-    top_products = ranked[:max(MIN_TOP_COUNT, min(15, len(ranked)))]
+    top_products = ranked[:TOP_PRODUCT_COUNT]
     raw_by_key = {str(item.get("id") or item.get("asin") or ""): item for item in combined_raw}
     reference_candidate_pool: list[dict[str, Any]] = []
     for item in ranked:
@@ -687,14 +790,49 @@ def run(args: argparse.Namespace, context: PipelineContext | None = None) -> int
         if raw_item is None:
             continue
         reference_candidate = dict(raw_item)
+        public_rank_score = float(getattr(item, "_public_rank_score", item.final_score))
         reference_candidate.update({
-            "_retrieval_score": item.final_score,
+            "_public_rank_score": public_rank_score,
+            "_retrieval_score": public_rank_score,
             "final_score": item.final_score,
             "image_similarity": item.image_similarity,
             "image_similarity_audit": item.image_similarity_audit,
         })
         reference_candidate_pool.append(reference_candidate)
-    save_json(output_dir / "reference_candidate_pool.json", reference_candidate_pool)
+        if len(reference_candidate_pool) >= TOP_PRODUCT_COUNT:
+            break
+
+    detail_budget_audit = DetailNavigationBudget(limit=1).audit()
+    if reference_candidate_pool and not args.offline:
+        selected = reference_candidate_pool[0]
+        enriched, detail_audit, detail_budget_audit, detail_error = enrich_top1_details(
+            selected,
+            source=route.source,
+            output_dir=output_dir,
+            queries=browser_queries,
+            headed=args.headed,
+            adapter=source_adapter,
+        )
+        for field in (
+            "_public_rank_score", "_retrieval_score", "final_score",
+            "image_similarity", "image_similarity_audit",
+        ):
+            enriched[field] = selected.get(field)
+        reference_candidate_pool[0] = enriched
+        selected_key = canonical_key(selected)
+        combined_raw = [enriched if canonical_key(item) == selected_key else item for item in combined_raw]
+        all_raw = [enriched if canonical_key(item) == selected_key else item for item in all_raw]
+        save_json(output_dir / "relevant_candidates.json", combined_raw)
+        save_json(output_dir / "all_candidates.json", all_raw)
+        if detail_audit is not None:
+            browser_audits.append(detail_audit)
+        if detail_error:
+            issues.append({"stage": "detail_enrichment", "error": detail_error})
+
+    save_json(output_dir / "detail_navigation_audit.json", detail_budget_audit)
+    save_json(output_dir / "browser_audits.json", browser_audits)
+    # Top10 保留在排名产物中；参考下载器仅接收已经确定的最终 Top1。
+    save_json(output_dir / "reference_candidate_pool.json", reference_candidate_pool[:1])
     write_top_csv(top_products, output_dir / "top10_current_public_signals.csv")
     save_json(output_dir / "top10.json", [asdict(item) for item in top_products])
     save_json(output_dir / "visual_similarity_audit.json", {

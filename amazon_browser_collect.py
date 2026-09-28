@@ -15,8 +15,15 @@ from urllib.parse import quote_plus
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
+from app.product_sources.contracts import (
+    MAX_DETAIL_ENRICHMENT_COUNT,
+    MAX_SEARCH_PAGE_REQUESTS,
+    TOP_PRODUCT_COUNT,
+)
+
 
 ROOT = Path(__file__).resolve().parent
+SEARCH_RESULTS_PER_PAGE = 5
 
 
 def find_chrome() -> str | None:
@@ -237,14 +244,14 @@ def enrich_detail(page, product: dict, issues: list[dict], snapshot_dir: Path | 
     return False
 
 
-def completeness(products: list[dict], attempted: list[dict]) -> dict:
+def completeness(products: list[dict], attempted: list[dict] | None) -> dict:
     fields = ["title", "url", "brand", "bullet_points", "description", "aplus_text", "pricing", "rating", "commentCount", "bought", "availability", "bsr", "categories", "designExtension"]
-    base = attempted or products
+    base = products if attempted is None else attempted
     values = {}
     for field in fields:
         present = sum(bool(item.get(field)) for item in base)
         values[field] = {"present": present, "rate": round(present / len(base), 4) if base else 0}
-    return {"population": "detail_attempted" if attempted else "all_search_results", "records": len(base), "fields": values}
+    return {"population": "all_search_results" if attempted is None else "detail_attempted", "records": len(base), "fields": values}
 
 
 def collect_amazon(
@@ -266,6 +273,11 @@ def collect_amazon(
     }
     issues: list[dict] = []
     started = datetime.now().astimezone()
+    requested_page_count = len(queries) * pages if products is None else 0
+    attempted_page_count = 0
+    stop_reason = "detail_only" if products is not None else "search_completed"
+    detail_requested = max(details, 0)
+    detail_attempted_products: list[dict] = []
     chrome_path = find_chrome()
     with sync_playwright() as playwright:
         launch_options = {"headless": not headed}
@@ -279,15 +291,24 @@ def collect_amazon(
         )
         page = context.new_page()
         if products is None:
-            for query in queries:
-                for page_number in range(1, pages + 1):
+            search_stopped = False
+            # 先覆盖不同关键词的第一页，再进入深页，减少单关键词连续翻页。
+            for page_number in range(1, pages + 1):
+                for query in queries:
+                    if attempted_page_count >= MAX_SEARCH_PAGE_REQUESTS:
+                        stop_reason = "search_page_limit_reached"
+                        search_stopped = True
+                        break
+                    attempted_page_count += 1
                     url = "https://www.amazon.com/s?k=" + quote_plus(query) + (f"&page={page_number}" if page_number > 1 else "")
                     try:
                         page.goto(url, wait_until="domcontentloaded", timeout=45000)
                         if "captcha" in page.url.lower() or "robot" in page.title().lower():
                             issues.append({"stage": "search", "query": query, "page": page_number, "issue": "captcha_or_robot_page"})
-                            continue
-                        found = parse_search_page(page, query, page_number)
+                            stop_reason = "access_gate"
+                            search_stopped = True
+                            break
+                        found = parse_search_page(page, query, page_number)[:SEARCH_RESULTS_PER_PAGE]
                         if not found:
                             issues.append({"stage": "search", "query": query, "page": page_number, "issue": "no_products"})
                         for item in found:
@@ -295,30 +316,56 @@ def collect_amazon(
                                 merge_candidate(products_by_asin[item["id"]], item)
                             else:
                                 products_by_asin[item["id"]] = item
+                            if len(products_by_asin) >= TOP_PRODUCT_COUNT:
+                                stop_reason = "candidate_limit_reached"
+                                search_stopped = True
+                                break
                     except Exception as error:
                         issues.append({"stage": "search", "query": query, "page": page_number, "issue": str(error)[:500]})
+                    if search_stopped:
+                        break
                     time.sleep(delay_ms / 1000)
+                if search_stopped:
+                    break
         collected = list(products_by_asin.values())
         detail_page = context.new_page()
         snapshots = ROOT / "output/browser-capture/html" if save_html else None
-        detail_targets = collected[: min(details, len(collected))]
+        detail_targets = collected[: min(detail_requested, MAX_DETAIL_ENRICHMENT_COUNT, len(collected))]
         detail_succeeded = 0
         for product in detail_targets:
+            # 只有即将执行详情导航的商品才计入本轮实际尝试数。
+            if product.get("url"):
+                detail_attempted_products.append(product)
             detail_succeeded += int(enrich_detail(detail_page, product, issues, snapshots))
             time.sleep(delay_ms / 1000)
         browser.close()
-    attempted = [item for item in collected if item.get("detail_status") != "not_attempted"]
     audit = {
         "started_at": started.isoformat(),
         "finished_at": datetime.now().astimezone().isoformat(),
         "mode": "detail_enrichment" if products is not None else "search",
         "queries": queries,
+        "requested_page_count": requested_page_count,
+        "attempted_page_count": attempted_page_count,
+        "search_page_limit": MAX_SEARCH_PAGE_REQUESTS,
+        "search_result_limit": TOP_PRODUCT_COUNT,
+        "search_results_per_page": SEARCH_RESULTS_PER_PAGE,
+        "stop_reason": stop_reason,
         "search_products": len(collected),
-        "detail_requested": details,
-        "detail_attempted": len(attempted),
+        "detail_requested": detail_requested,
+        "detail_requested_count": detail_requested,
+        "detail_planned": len(detail_targets),
+        "detail_planned_count": len(detail_targets),
+        "detail_limit": MAX_DETAIL_ENRICHMENT_COUNT,
+        "detail_attempted": len(detail_attempted_products),
+        "detail_attempted_count": len(detail_attempted_products),
         "detail_succeeded": detail_succeeded,
+        "detail_succeeded_count": detail_succeeded,
+        "detail_skipped_count": len(detail_targets) - len(detail_attempted_products),
         "issue_count": len(issues),
-        "completeness": completeness(collected, attempted),
+        "completeness": completeness(
+            collected,
+            detail_attempted_products if products is not None or detail_requested else None,
+        ),
         "issues": issues,
     }
     return collected, audit

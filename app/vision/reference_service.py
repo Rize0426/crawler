@@ -9,7 +9,7 @@ from typing import Any
 
 from app.importers.vision import select_generation_references
 from app.io_utils import save_json
-from app.product_sources import ProductSourceKind
+from app.product_sources import ProductSourceKind, TOP_PRODUCT_COUNT
 from app.product_utils import normalize_product
 from app.vision.contracts import ExternalReferenceUnavailable
 from app.vision.reference_download import (
@@ -34,7 +34,10 @@ def ensure_generation_references(
             "failures": [{"reason": "missing_candidate_file", "path": str(candidate_file)}],
         })
         raise ExternalReferenceUnavailable("缺少候选商品数据，无法自动补齐外部商品参考图")
-    candidates: list[dict[str, Any]] = json.loads(candidate_file.read_text(encoding="utf-8"))
+    loaded_candidates = json.loads(candidate_file.read_text(encoding="utf-8"))
+    candidates = [
+        dict(item) for item in loaded_candidates if isinstance(item, dict)
+    ][:TOP_PRODUCT_COUNT] if isinstance(loaded_candidates, list) else []
     # 从完整排序池首项开始，确保无图候选也进入耗尽审计。
     if not candidates:
         destination.mkdir(parents=True, exist_ok=True)
@@ -46,7 +49,7 @@ def ensure_generation_references(
         raise ExternalReferenceUnavailable("候选池为空，无法获取外部商品参考图")
     top = candidates[0]
     top = dict(top)
-    top["_reference_candidate_pool"] = [dict(item) for item in candidates if isinstance(item, dict)]
+    top["_reference_candidate_pool"] = [dict(item) for item in candidates]
     intent_path = candidate_file.parent / "retrieval_intent.json"
     if intent_path.is_file():
         intent_data = json.loads(intent_path.read_text(encoding="utf-8"))

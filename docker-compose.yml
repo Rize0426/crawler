@@ -135,6 +135,9 @@ services:
       - "6080:6080"           # 開放 noVNC 網頁端口
     environment:
       - DISPLAY=:99
+      # 基础 compose 使用宿主机目录保存登录态；路径必须与 worker 的只读挂载一致。
+      - TAOBAO_PROFILE_DIR=/app/storage/taobao-login-profile
+      - TAOBAO_STATE_SNAPSHOT=/app/storage/taobao-auth/taobao-storage-state.json
     volumes:
       - ./storage/taobao-auth:/app/storage/taobao-auth
       - ./storage/taobao-login-profile:/app/storage/taobao-login-profile

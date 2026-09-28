@@ -1,12 +1,18 @@
 """Amazon 与淘宝商品数据源的统一边界。"""
 
 from app.product_sources.contracts import (
+    BROWSER_SEARCH_PAGES_PER_QUERY,
+    BROWSER_SEARCH_QUERY_LIMIT,
     CollectionOperation,
+    MAX_DETAIL_ENRICHMENT_COUNT,
+    MAX_SEARCH_PAGE_REQUESTS,
     ProductCollectionResult,
     ProductDetailRequest,
     ProductSearchRequest,
     ProductSourceAdapter,
     ProductSourceKind,
+    SEARCH_CANDIDATES_PER_PAGE,
+    TOP_PRODUCT_COUNT,
 )
 from app.product_sources.routing import (
     ProductSourceRoute,
@@ -25,12 +31,18 @@ from app.product_sources.taobao import (
 )
 
 __all__ = [
+    "BROWSER_SEARCH_PAGES_PER_QUERY",
+    "BROWSER_SEARCH_QUERY_LIMIT",
     "CollectionOperation",
+    "MAX_DETAIL_ENRICHMENT_COUNT",
+    "MAX_SEARCH_PAGE_REQUESTS",
     "ProductCollectionResult",
     "ProductDetailRequest",
     "ProductSearchRequest",
     "ProductSourceAdapter",
     "ProductSourceKind",
+    "SEARCH_CANDIDATES_PER_PAGE",
+    "TOP_PRODUCT_COUNT",
     "ProductSourceRoute",
     "adapter_for_language",
     "source_route_for_language",

@@ -275,7 +275,7 @@ onBeforeUnmount(() => eventSource?.close())
         <div><h1>{{ batch.data.value?.name ?? '批次' }}</h1><p>{{ products.length }} 个商品 · {{ batch.data.value?.sku_count ?? 0 }} 个 SKU 行 · Amazon 美国站</p></div>
       </div>
       <div class="header-actions">
-        <el-segmented v-model="imageTextLanguage" :disabled="['queued','running','completed','completed_with_blockers'].includes(batch.data.value?.status ?? '')" :options="[{ label: '中文图', value: 'zh-CN' }, { label: 'English', value: 'en' }]" />
+        <el-segmented v-model="imageTextLanguage" :disabled="['queued','running','completed','completed_with_blockers'].includes(batch.data.value?.status ?? '')" :options="[{ label: '淘宝源', value: 'zh-CN' }, { label: '亚马逊源', value: 'en' }]" />
         <el-button :icon="Upload" @click="uploadDialog = true">导入文件</el-button>
         <el-button :icon="Save" :loading="save.isPending.value" :disabled="!localDraft" @click="save.mutate()">保存草稿</el-button>
         <el-button type="primary" :icon="Play" :disabled="!products.length" @click="confirmAndRun">确认并运行</el-button>

@@ -9,6 +9,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from app.product_sources import (
+    MAX_DETAIL_ENRICHMENT_COUNT,
+    MAX_SEARCH_PAGE_REQUESTS,
     CollectionOperation,
     ProductCollectionResult,
     ProductDetailRequest,
@@ -24,6 +26,7 @@ from app.product_sources.taobao import (
     TaobaoCollectionError,
     TaobaoCollectionStatus,
     _page_has_access_gate,
+    _request_delay_seconds,
     ensure_taobao_search_succeeded,
 )
 from app.product_sources.taobao_browser import _storage_state_path, taobao_browser_context
@@ -93,6 +96,14 @@ class ProductSourceContractTests(unittest.TestCase):
             '<script src="/security/secdev.js?x5sec=1"></script>',
         ))
 
+    def test_taobao_weak_security_scripts_do_not_become_access_gate(self) -> None:
+        """弱安全脚本标记不能在零候选时被搜索流程升级为门禁。"""
+
+        from app.product_sources.taobao import _has_strong_gate_marker
+
+        self.assertFalse(_has_strong_gate_marker(["html:x5sec", "html:secdev"]))
+        self.assertTrue(_has_strong_gate_marker(["html:x5sec", "body:验证码"]))
+
     def test_taobao_storage_state_path_is_optional_and_environment_driven(self) -> None:
         """登录态路径由部署环境提供，未配置时保持匿名采集。"""
 
@@ -111,8 +122,21 @@ class ProductSourceContractTests(unittest.TestCase):
             chromium = MagicMock()
             chromium.launch_persistent_context.return_value = context
             playwright = SimpleNamespace(chromium=chromium)
+            prelaunch_observations: list[tuple[Path, int, bool]] = []
 
-            with taobao_browser_context(playwright, headed=False) as opened:
+            def prelaunch_check(profile_dir: Path | None) -> None:
+                """记录启动前检查发生时 Chromium 尚未启动且锁文件已存在。"""
+
+                assert profile_dir is not None
+                prelaunch_observations.append((
+                    profile_dir,
+                    chromium.launch_persistent_context.call_count,
+                    (profile_dir / ".crawler-profile.lock").is_file(),
+                ))
+
+            with taobao_browser_context(
+                playwright, headed=False, prelaunch_check=prelaunch_check,
+            ) as opened:
                 self.assertIs(opened, context)
 
             args, kwargs = chromium.launch_persistent_context.call_args
@@ -122,6 +146,10 @@ class ProductSourceContractTests(unittest.TestCase):
             self.assertNotIn("user_agent", kwargs)
             chromium.launch.assert_not_called()
             context.close.assert_called_once()
+            self.assertTrue((Path(directory) / ".crawler-profile.lock").is_file())
+            self.assertEqual(
+                prelaunch_observations, [(Path(directory).resolve(), 0, True)],
+            )
 
     def test_taobao_storage_state_fallback_stays_available_without_profile(self) -> None:
         """尚未启用 Profile 的部署继续使用旧 storage_state，不影响渐进迁移。"""
@@ -199,12 +227,41 @@ class ProductSourceContractTests(unittest.TestCase):
             ProductSearchRequest(queries=(" ",), output_dir=Path("output"))
         with self.assertRaisesRegex(ValueError, "页数"):
             ProductSearchRequest(queries=("mug",), output_dir=Path("output"), pages=0)
+        self.assertEqual(MAX_SEARCH_PAGE_REQUESTS, 5)
+        ProductSearchRequest(
+            queries=("主关键词", "近义词", "场景词", "材质词", "外观词"),
+            output_dir=Path("output"), pages=1,
+        )
+        with self.assertRaisesRegex(ValueError, "最多请求 5 页"):
+            ProductSearchRequest(
+                queries=("主关键词", "近义词", "场景词"),
+                output_dir=Path("output"), pages=2,
+            )
 
     def test_detail_request_requires_records_and_positive_limit(self) -> None:
         with self.assertRaisesRegex(ValueError, "至少需要一条"):
             ProductDetailRequest(records=(), output_dir=Path("output"))
         with self.assertRaisesRegex(ValueError, "数量"):
             ProductDetailRequest(records=({"id": "1"},), output_dir=Path("output"), limit=0)
+        self.assertEqual(MAX_DETAIL_ENRICHMENT_COUNT, 10)
+        with self.assertRaisesRegex(ValueError, "最多处理 10 个"):
+            ProductDetailRequest(
+                records=tuple({"id": str(index)} for index in range(11)),
+                output_dir=Path("output"), limit=11,
+            )
+
+    def test_taobao_request_delay_defaults_to_five_to_twelve_seconds(self) -> None:
+        """未覆盖环境变量时使用 5～12 秒抖动，弱风险标记进一步放慢。"""
+
+        with patch.dict("os.environ", {}, clear=True), patch(
+            "app.product_sources.taobao.random.uniform", side_effect=[8500, 12750],
+        ) as uniform:
+            self.assertEqual(_request_delay_seconds(), 8.5)
+            self.assertEqual(_request_delay_seconds(risk_markers=["html:x5sec"]), 12.75)
+        self.assertEqual(
+            uniform.call_args_list,
+            [unittest.mock.call(5000, 12000), unittest.mock.call(7500, 18000)],
+        )
 
     def test_collection_result_adds_stable_audit_fields(self) -> None:
         result = ProductCollectionResult(
