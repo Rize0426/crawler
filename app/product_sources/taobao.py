@@ -586,8 +586,11 @@ def ensure_taobao_search_succeeded(audit: dict[str, Any]) -> None:
 
 def _has_strong_gate_marker(markers: list[str]) -> bool:
     """区分明确挑战证据与正常页面也可能加载的安全脚本。"""
-
-    weak_markers = {"html:x5sec", "html:secdev"}
+    weak_markers = {
+        "html:x5sec",
+        "html:secdev",
+        "html:_____tmd_____",
+    }
     return any(marker not in weak_markers for marker in markers)
 
 
@@ -699,13 +702,17 @@ class TaobaoPlaywrightAdapter:
         value = _normalize_url(url)
         # 淘宝/天猫常见 ``.jpg_80x80.jpg``、``_430x430q90.jpg`` 和
         # ``.jpg_.webp`` 都是派生缩略图；仅移除末尾派生段，不改动商品图片主键。
-        value = re.sub(
+        derived_suffix = (
             r"(\.(?:jpe?g|png|webp))_(?:\d+x\d+(?:q\d+)?|q\d+|\.webp)"
-            r"(?:\.(?:jpe?g|png|webp))?(?=\?|#|$)",
-            r"\1",
-            value,
-            flags=re.I,
+            r"(?:\.(?:jpe?g|png|webp))?(?=\?|#|$)"
         )
+        # 搜索卡片 URL 可能叠加尺寸和 WebP 两层派生后缀，例如
+        # ``.jpg_580x580q90.jpg_.webp``；逐层剥离后才能得到原图 URL。
+        while True:
+            normalized = re.sub(derived_suffix, r"\1", value, flags=re.I)
+            if normalized == value:
+                break
+            value = normalized
         value = re.sub(
             r"_\d+x\d+(?:q\d+)?(?=\.(?:jpe?g|png|webp)(?:\?|#|$))",
             "",

@@ -281,6 +281,12 @@ class ProductSourceContractTests(unittest.TestCase):
             "https://img.alicdn.com/item.jpg",
         )
         self.assertEqual(
+            adapter.normalize_image_url(
+                "https://g-search3.alicdn.com/img/item.jpg_580x580q90.jpg_.webp"
+            ),
+            "https://g-search3.alicdn.com/img/item.jpg",
+        )
+        self.assertEqual(
             adapter.normalize_image_url("https://img.alicdn.com/item.jpg?version=2"),
             "https://img.alicdn.com/item.jpg?version=2",
         )
