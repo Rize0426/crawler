@@ -1,4 +1,4 @@
-# Amazon US 商品研究、文案、生图与导出流程
+# 商品研究、淘宝采集、文案生图与网页工作台
 
 项目正式入口是 `run_pipeline.py`。流程全程无 `input()` 或人工确认：
 
@@ -16,6 +16,277 @@
 ```
 
 `mvp_pipeline.py` 仅是旧命令和旧导入的兼容入口。共享实现已经拆入 `app/`，新功能不得继续写入兼容文件。
+
+## 淘宝登录态、完整构建与虚拟机部署（必读）
+
+本节是淘宝采集在 Linux 虚拟机上的标准操作手册。目标机器固定为
+`root@192.168.0.221`，项目目录固定为 `/opt/crawler`。所有生产命令都必须同时指定根
+Compose 文件和淘宝 override 文件：
+
+```bash
+cd /opt/crawler
+```
+
+下面的生产命令都完整写出两个 `-f` 参数，避免误用基础 Compose 导致 worker 回到
+`storage-state` JSON 模式。
+
+### 认证模式先选清楚
+
+项目有两种互斥的淘宝认证方式：
+
+| 模式 | 登录态存放位置 | 正式 worker 启动方式 | 适用场景 |
+| --- | --- | --- | --- |
+| Linux 持久化 Profile（VM 推荐） | 外部 Docker 卷 `taobao_profile`，容器内为 `/data/taobao-profile` | 必须使用淘宝 override | VM 生产采集、长期复用同一个 Linux Chromium |
+| `storage-state` JSON（备用） | `storage/taobao-auth/taobao-storage-state.json` | 只使用基础 `docker-compose.yml` | 本机临时调试或不需要持久 Profile 的场景 |
+
+VM 不要把两种模式混用。淘宝 override 会显式清空 `TAOBAO_STORAGE_STATE`，worker 以
+`taobao_profile` 中的 Chromium Cookie/Profile 为准；此时“保存登录态”指让 Chromium
+优雅退出并把 Profile 写回外部卷，不是把 JSON 复制到 Git。登录维护容器
+`taobao-login` 与正式 `worker` 任一时刻只能有一个打开该卷。
+不要把 Windows 本机的 Chrome 全量 Profile 目录直接复制到 Linux VM；在 VM 的外部卷中
+通过 noVNC 完成登录，避免 Chromium 版本、锁文件和文件权限不兼容。
+
+### 发布前本地检查（Windows）
+
+在把代码推送到 VM 前，先在开发机完成后端、前端和 Compose 配置检查。首次安装才执行
+`install.bat`；日常更新只需使用已有 `.venv`，避免每次清空虚拟环境：
+
+```powershell
+Set-Location D:\cmy\crawler
+if (!(Test-Path .\.venv\Scripts\python.exe)) { .\install.bat }
+if (!(Test-Path .\frontend\node_modules)) {
+    Push-Location .\frontend
+    npm ci
+    Pop-Location
+}
+
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+Push-Location .\frontend
+npm run lint
+npm run type-check
+npm run test
+npm run build
+Pop-Location
+
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml config --quiet
+git diff --check
+```
+
+确认测试通过后，只提交本次审核过的代码文件并推送到部署分支；不要使用 `git add -A` 把
+`.env`、登录态、运行日志或 `storage/` 带入提交：
+
+```powershell
+git status --short
+git add README.md  # 按实际发布内容替换为本次确认过的文件
+git commit -m "更新淘宝采集与部署流程"
+git push origin main
+```
+
+VM 上的 `git pull --ff-only origin main` 只会拉取已推送的提交；未推送的本地改动不会自动
+出现在生产环境。
+
+`frontend/Dockerfile` 会在镜像构建时重新执行 `npm ci` 和 `npm run build`；后端镜像会安装
+Python 依赖、Playwright Chromium 和 RAR 解包工具。因此 VM 上的“完整构建”必须使用下面
+的两个 Compose 文件执行 `up -d --build`，不能只运行前端 `npm run build`。
+
+### VM 首次部署
+
+以下步骤在目标 VM 上执行。首次部署前确认 Docker Engine、Docker Compose v2、Git 和可用的
+外网/镜像源已经安装；不要把数据库、Redis 或淘宝 Profile 放在临时容器层。
+
+1. 登录并检查代码目录。目录不存在时先检出仓库；已有目录不要重复 clone：
+
+   ```bash
+   # 在本机执行并进入 VM
+   ssh root@192.168.0.221
+   # 以下命令在登录后的 VM shell 执行
+   # 仅首次、且 /opt/crawler 尚不存在时执行：
+   test -d /opt/crawler/.git || git clone https://github.com/Rize0426/crawler.git /opt/crawler
+   cd /opt/crawler
+   git status --short
+   git fetch origin
+   git pull --ff-only origin main
+   ```
+
+   `git status --short` 有未提交改动时先备份并处理，不能用 `git reset --hard` 覆盖 VM 上的
+   文件。`.env` 被 `.gitignore` 排除，代码更新不会覆盖它。
+
+2. 初始化环境文件并填写真实配置。只在第一次执行复制命令，之后保留 VM 上已有的 `.env`：
+
+   ```bash
+   test -f .env || cp .env.example .env
+   chmod 600 .env
+   vi .env
+   ```
+
+   至少检查 `POSTGRES_PASSWORD`、`APP_ENV=production`、`CORS_ORIGINS`、AIHUB、
+   `AMAZON_ES_URL`、OSS 和淘宝参数。不要把密码、API Key、Cookie 或 `storage-state` 写入
+   README、日志或 Git。若修改了 `TAOBAO_PROFILE_VOLUME`，后面的 Docker 卷名必须完全一致。
+
+3. 创建持久化淘宝 Profile 外部卷（只需首次执行）：
+
+   ```bash
+   docker volume create taobao_profile
+   # 如果 .env 中设置了 TAOBAO_PROFILE_VOLUME，必须把上面的名字替换成该值。
+   docker volume inspect taobao_profile
+   ```
+
+4. 校验合并后的 Compose 配置，并先构建一次维护镜像：
+
+   ```bash
+   docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml config --quiet
+   docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \
+     --profile taobao-maintenance build --pull taobao-login
+   ```
+
+5. 保存淘宝登录态。先确保没有正在运行的淘宝 worker，再启动维护桌面：
+
+   ```bash
+   docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml stop -t 60 worker
+   docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \
+     --profile taobao-maintenance up -d --build taobao-login
+   docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \
+     --profile taobao-maintenance ps
+   ```
+
+   在本机另开 PowerShell/终端建立 SSH 隧道（不要把 6080 直接暴露到公网）：
+
+   ```powershell
+   ssh -N -L 6080:127.0.0.1:6080 root@192.168.0.221
+   ```
+
+   浏览器打开 <http://127.0.0.1:6080/vnc.html?autoconnect=true>，在 noVNC 中人工扫码或
+   登录，确认淘宝搜索页和商品详情页可以正常打开。脚本不接收密码或 Cookie 文本，也不绕过
+   验证码、风控或 IP 门禁。若本机 6080 已占用，可将隧道左侧改为 6081，并访问
+   `http://127.0.0.1:6081/vnc.html?autoconnect=true`。
+
+   登录完成后必须优雅停止维护容器，等待 Chromium 写盘：
+
+   ```bash
+   docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \
+     --profile taobao-maintenance stop -t 60 taobao-login
+   docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \
+     --profile taobao-maintenance logs --tail=50 taobao-login
+   ```
+
+   日志中应能看到登录态/Profile 已写入的提示；不要打印或复制 JSON 内容。若镜像源暂时
+   不可达，先去掉 `build --pull` 中的 `--pull` 使用已缓存的基础镜像，网络恢复后仍要
+   完成一次正常的全量构建和验收。
+
+6. 构建并启动完整生产栈。`--profile production` 会额外启动 Nginx 反向代理（80 端口）；
+   API 容器启动时会自动执行 `alembic upgrade head`：
+
+   ```bash
+   docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \
+     --profile production up -d --build
+   ```
+
+7. 验收服务和登录态：
+
+   ```bash
+   docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \
+     --profile production ps
+   curl -fsS http://127.0.0.1:8000/health
+   curl -fsS http://127.0.0.1/
+   docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \
+     --profile production logs --tail=100 api worker frontend reverse-proxy
+   ```
+
+   `/health` 应返回 `{"status":"ok"}`，首页应返回 HTTP 200。对外使用
+   `http://192.168.0.221/`；未启用 production profile 时，前端和 API 分别是 5173 和
+   8000。数据库 5432、Redis 6379、API 8000 和 noVNC 6080 不应直接开放到公网，应由防火墙
+   限制为内网或仅本机访问。
+
+### 每次代码更新的固定 SOP
+
+代码更新后按下面顺序执行。即使当前 Cookie 看起来仍然有效，也建议按流程打开维护容器并
+优雅停止一次；如果只是镜像重建且会话仍有效，扫码步骤可以改为确认页面后直接退出。
+
+```bash
+# 在本机执行并进入 VM；以下命令均在 VM shell 执行
+ssh root@192.168.0.221
+cd /opt/crawler
+
+# 1. 检查运行状态和未提交改动；不要覆盖 VM 私有配置
+git status --short
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml ps
+
+# 2. 拉取已经在本地测试并推送的代码
+git fetch origin
+git pull --ff-only origin main
+
+# 3. 登录维护前先停止 worker，避免两个 Chromium 同时写同一个 Profile
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml stop -t 60 worker
+
+# 4. 用新代码构建维护镜像并启动 noVNC
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \
+  --profile taobao-maintenance up -d --build taobao-login
+```
+
+在本机通过 SSH 隧道打开 noVNC，确认或重新完成淘宝登录，然后回到 VM 执行：
+
+```bash
+# 5. 让 Chromium 完整退出并写回 taobao_profile
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \
+  --profile taobao-maintenance stop -t 60 taobao-login
+
+# 6. 重新构建并重建完整生产栈；不要使用旧的单文件 Compose 命令
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \
+  --profile production up -d --build
+
+# 7. 验收迁移、容器和 HTTP
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \
+  --profile production ps
+curl -fsS http://127.0.0.1:8000/health
+curl -fsS http://127.0.0.1/
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \
+  --profile production logs --tail=150 api worker
+```
+
+更新镜像或执行普通 `up --build` 不会删除 `taobao_profile`；真正会丢失登录态和业务数据的
+操作是 `docker compose down -v`、`docker volume rm` 或手动删除卷内容。生产环境禁止执行这些
+命令。PostgreSQL、Redis、`task_storage` 和 `taobao_profile` 都是持久数据，发布前应按
+[`scripts/ops_backup.ps1`](scripts/ops_backup.ps1) 的原则完成数据库和文件卷备份；Linux VM
+可使用等价的 `pg_dump` 与卷归档方案。构建失败时先保留旧容器和卷，修复代码后重新构建，
+不要为了“清理”而删卷。
+
+### `storage-state` JSON 备用流程（本机/临时调试）
+
+该流程与 VM 推荐的持久 Profile 互斥。不要给同一个正式 worker 同时配置
+`TAOBAO_PROFILE_DIR` 和 `TAOBAO_STORAGE_STATE`。
+
+Windows 本机可以直接人工登录并导出 JSON：
+
+```powershell
+Set-Location D:\cmy\crawler
+.\.venv\Scripts\python.exe .\scripts\taobao_login.py `
+  --profile-dir .\storage\taobao-login-profile `
+  --state-file .\storage\taobao-auth\taobao-storage-state.json
+```
+
+在打开的浏览器中完成登录，回到终端按 Enter。确认文件存在且非空后，基础 Compose 的
+`worker` 会以只读方式加载它：
+
+```powershell
+Test-Path .\storage\taobao-auth\taobao-storage-state.json
+docker compose --profile maintenance up -d --build taobao-auth
+docker compose up -d --build worker
+```
+
+服务器上也可以用基础 compose 的 `taobao-auth` + SSH 隧道导出同一个 JSON，但该路径不应
+替代 VM 的 `taobao_profile` 方案，也不要把 JSON 提交或复制到公开位置。更完整的 noVNC、卷
+锁和风控参数说明见 [`deploy/taobao-browser/README.md`](deploy/taobao-browser/README.md)。
+
+### 登录失效、风控和回滚边界
+
+- 淘宝出现验证码、`punish`、403/429 或连续空结果时，按 `BLOCKED` 处理，停止 worker 并
+  等待项目配置的冷却时间；不要删除 `.crawler-risk-state.json` 来绕过门禁。
+- 维护容器和 worker 不能并发运行；不要手动删除 `SingletonLock`，也不要直接修改 Docker
+  卷的物理目录。
+- 回滚代码时先停止 worker，切换到已验证的提交并按“保存登录态 -> 构建 -> 验收”流程重新
+  部署；保留原有 `.env` 和外部卷。不要用强制 reset 覆盖生产数据。
+- noVNC 只用于人工维护登录态，不实现验证码绕过；账号、Cookie、API Key 和数据库密码
+  只能通过 VM 的受限文件或 SSH 传输。
 
 ## 项目结构
 
@@ -167,6 +438,8 @@ OSS_OBJECT_ACL=
 ## 启动网页工作台
 
 以下命令均在项目根目录 `D:\cmy\crawler` 的 PowerShell 中执行。
+这些基础 Compose 命令用于本机开发；`192.168.0.221` 的正式部署必须使用上面的淘宝
+override，不能省略第二个 `-f` 参数。
 
 ### 首次安装
 

@@ -25,6 +25,7 @@ from app.product_sources.taobao import (
     TaobaoAccessBlocked,
     TaobaoCollectionError,
     TaobaoCollectionStatus,
+    TaobaoPlaywrightAdapter,
     _page_has_access_gate,
     _request_delay_seconds,
     ensure_taobao_search_succeeded,
@@ -261,6 +262,27 @@ class ProductSourceContractTests(unittest.TestCase):
         self.assertEqual(
             uniform.call_args_list,
             [unittest.mock.call(5000, 12000), unittest.mock.call(7500, 18000)],
+        )
+
+    def test_taobao_image_url_restores_common_cdn_thumbnail_suffixes(self) -> None:
+        """淘宝派生缩略图应还原原图 URL，普通商品 URL 不应被改写。"""
+
+        adapter = TaobaoPlaywrightAdapter()
+        self.assertEqual(
+            adapter.normalize_image_url("//img.alicdn.com/item.jpg_80x80.jpg"),
+            "https://img.alicdn.com/item.jpg",
+        )
+        self.assertEqual(
+            adapter.normalize_image_url("https://img.alicdn.com/item_430x430q90.jpg"),
+            "https://img.alicdn.com/item.jpg",
+        )
+        self.assertEqual(
+            adapter.normalize_image_url("https://img.alicdn.com/item.jpg_.webp"),
+            "https://img.alicdn.com/item.jpg",
+        )
+        self.assertEqual(
+            adapter.normalize_image_url("https://img.alicdn.com/item.jpg?version=2"),
+            "https://img.alicdn.com/item.jpg?version=2",
         )
 
     def test_collection_result_adds_stable_audit_fields(self) -> None:

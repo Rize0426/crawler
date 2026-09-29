@@ -6,11 +6,13 @@ import json
 import tempfile
 import unittest
 import zipfile
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 from pathlib import Path
 
+from fastapi import HTTPException
 from PIL import Image
 from pydantic import ValidationError
 
@@ -116,7 +118,9 @@ class ContractTests(unittest.TestCase):
         """中文单图任务响应不得把图生文结果错误筛成英文键。"""
 
         job = SimpleNamespace(
-            id=uuid4(), status="completed", image_text_language="zh-CN", upload_to_oss=False,
+            id=uuid4(), owner_id="test-user", status="completed",
+            created_at=datetime(2026, 9, 29, tzinfo=timezone.utc), updated_at=None,
+            image_text_language="zh-CN", upload_to_oss=False,
             stage_snapshot={"description": {
                 "product_title_zh": "保温水壶",
                 "search_keyword_zh": "保温水壶",
@@ -143,6 +147,164 @@ class ContractTests(unittest.TestCase):
         response = api_routes._single_job_response(EmptyDb(), job)
         self.assertEqual(response.stage_snapshot["description"]["product_title_zh"], "保温水壶")
         self.assertNotIn("product_title_en", response.stage_snapshot["description"])
+
+    def test_single_image_response_filters_managed_files_by_owner(self) -> None:
+        """历史接口不能因异常归属记录泄露其他用户的文件元数据。"""
+
+        job = SimpleNamespace(
+            id=uuid4(), owner_id="test-user", status="completed",
+            created_at=None, updated_at=None, product_source="amazon",
+            image_text_language="zh-CN", upload_to_oss=False,
+            stage_snapshot={}, result={}, retry_count=0, next_retry_at=None,
+            error_code=None, error_message=None,
+        )
+
+        class RecordingDb:
+            statement = None
+
+            def scalars(self, statement):
+                self.statement = statement
+                return SimpleNamespace(all=lambda: [])
+
+        db = RecordingDb()
+        api_routes._single_job_response(db, job)
+        self.assertIn("managed_files.owner_id", str(db.statement))
+
+    def test_single_image_response_redacts_nested_storage_paths(self) -> None:
+        job = SimpleNamespace(
+            id=uuid4(), owner_id="test-user", status="completed",
+            created_at=None, updated_at=None, product_source="amazon",
+            image_text_language="zh-CN", upload_to_oss=False,
+            stage_snapshot={
+                "selection": {
+                    "selected_files": [r"D:\storage\reference.jpg"],
+                    "selected_sources": [{
+                        "file": r"D:\storage\reference.jpg",
+                        "url": "https://example.test/reference.jpg",
+                    }],
+                },
+            },
+            result={
+                "top1": {
+                    "reference_selected_images": [{
+                        "file": r"D:\storage\reference.jpg",
+                        "url": "https://example.test/reference.jpg",
+                    }],
+                },
+            },
+            retry_count=0, next_retry_at=None, error_code=None, error_message=None,
+        )
+
+        db = SimpleNamespace(scalars=lambda _statement: SimpleNamespace(all=lambda: []))
+        response = api_routes._single_job_response(db, job)
+        serialized = response.model_dump(mode="json")
+        self.assertNotIn(r"D:\storage", json.dumps(serialized))
+        self.assertEqual(
+            response.result["top1"]["reference_selected_images"][0]["url"],
+            "https://example.test/reference.jpg",
+        )
+
+    def test_delete_single_image_job_only_removes_expected_job_directory(self) -> None:
+        """删除路径由 storage root 和 job UUID 构造，不能由文件记录扩大范围。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            storage_root = Path(directory)
+            job_id = uuid4()
+            task_dir = storage_root / "single-image" / str(job_id)
+            input_path = task_dir / "input" / "source.jpg"
+            input_path.parent.mkdir(parents=True)
+            input_path.write_bytes(b"input")
+            sibling = storage_root / "single-image" / "keep" / "artifact.jpg"
+            sibling.parent.mkdir(parents=True)
+            sibling.write_bytes(b"keep")
+            job = SimpleNamespace(id=job_id, status="completed", input_path=str(input_path))
+
+            class DeleteDb:
+                deleted = None
+                committed = False
+
+                def get_bind(self):
+                    return SimpleNamespace(dialect=SimpleNamespace(name="sqlite"))
+
+                def execute(self, _statement):
+                    return None
+
+                def delete(self, value):
+                    self.deleted = value
+
+                def commit(self):
+                    self.committed = True
+
+            db = DeleteDb()
+            with patch.object(api_routes, "_owned_single_job", return_value=job), patch.object(
+                api_routes, "get_settings", return_value=SimpleNamespace(storage_root=storage_root),
+            ):
+                response = api_routes.delete_single_image_job(job_id, db, "test-user")
+
+            self.assertEqual(response.message, "任务已删除")
+            self.assertTrue(db.committed)
+            self.assertIs(db.deleted, job)
+            self.assertFalse(task_dir.exists())
+            self.assertTrue(sibling.exists())
+
+    def test_delete_single_image_job_waits_for_active_worker_lock(self) -> None:
+        """取消状态不代表 worker 已停止；持锁时删除必须返回冲突。"""
+
+        job_id = uuid4()
+        job = SimpleNamespace(id=job_id, status="cancelled", input_path="unused")
+
+        class LockedDb:
+            def get_bind(self):
+                return SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+
+            def scalar(self, _statement, _params):
+                return False
+
+        with patch.object(api_routes, "_owned_single_job", return_value=job):
+            with self.assertRaises(HTTPException) as raised:
+                api_routes.delete_single_image_job(job_id, LockedDb(), "test-user")
+
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertIn("停止中", raised.exception.detail)
+
+    def test_delete_single_image_job_restores_files_when_database_commit_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            storage_root = Path(directory)
+            job_id = uuid4()
+            task_dir = storage_root / "single-image" / str(job_id)
+            input_path = task_dir / "input" / "source.jpg"
+            input_path.parent.mkdir(parents=True)
+            input_path.write_bytes(b"input")
+            job = SimpleNamespace(id=job_id, status="completed", input_path=str(input_path))
+
+            class FailingDb:
+                rolled_back = False
+
+                def get_bind(self):
+                    return SimpleNamespace(dialect=SimpleNamespace(name="sqlite"))
+
+                def execute(self, _statement):
+                    return None
+
+                def delete(self, _value):
+                    return None
+
+                def commit(self):
+                    raise RuntimeError("database unavailable")
+
+                def rollback(self):
+                    self.rolled_back = True
+
+            db = FailingDb()
+            with patch.object(api_routes, "_owned_single_job", return_value=job), patch.object(
+                api_routes, "get_settings", return_value=SimpleNamespace(storage_root=storage_root),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "database unavailable"):
+                    api_routes.delete_single_image_job(job_id, db, "test-user")
+
+            self.assertTrue(db.rolled_back)
+            self.assertTrue(input_path.exists())
+            self.assertFalse((storage_root / "single-image" / ".deleted" / str(job_id)).exists())
 
     def test_manual_image_retry_is_not_blocked_by_previous_attempt_count(self) -> None:
         """人工点击重试应重新入队，不把历史自动重试次数当作永久上限。"""

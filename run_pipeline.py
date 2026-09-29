@@ -22,7 +22,13 @@ from PIL import Image
 from app.assets.oss import upload_pipeline_assets
 from app.config import configured_es_url, load_dotenv, oss_is_configured, validate_service_config
 from app.export.excel import load_product_facts, write_import_draft, write_top_csv
-from app.generation.images import build_image_payload, generate_detail_image, image_prompt, load_image_modules
+from app.generation.images import (
+    build_image_payload,
+    detail_image_generation_options,
+    generate_detail_image,
+    image_prompt,
+    load_image_modules,
+)
 from app.generation.text import listing_fallback, optimize_listing
 from app.http_client import http_json
 from app.io_utils import save_json
@@ -891,10 +897,14 @@ def run(args: argparse.Namespace, context: PipelineContext | None = None) -> int
         raise RuntimeError("没有有效外部商品参考图，禁止发起生图请求")
     api_references = [*pipeline_context.seed_images[:1], *reference_paths]
     product_copy = pipeline_context.seed_listing_path.read_text(encoding="utf-8-sig").strip()
+    detail_options = detail_image_generation_options(route.source, language)
     for module in image_modules:
         slot = module["slot"]
         # 生图提示词注入完整商品信息 TXT，避免中文模式退回英文标题或旧文案。
-        prompt = image_prompt(module["brief"], product_copy, prompt_template, language)
+        prompt = image_prompt(
+            module["brief"], product_copy, prompt_template, language,
+            external_reference_count=len(reference_paths),
+        )
         (prompt_dir / f"{slot}.txt").write_text(prompt, encoding="utf-8")
         if args.skip_images or args.offline:
             result = {"ok": False, "skipped": True, "error": "Skipped by command option"}
@@ -902,6 +912,7 @@ def run(args: argparse.Namespace, context: PipelineContext | None = None) -> int
             result = generate_detail_image(
                 config, prompt, output_dir / "images" / f"{slot}.jpg", api_references,
                 external_reference_paths=external_reference_paths,
+                **detail_options,
             )
         result["slot"] = slot
         image_results.append(result)

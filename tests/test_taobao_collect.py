@@ -67,6 +67,20 @@ def _profile_browser_context(context: MagicMock, profile_dir: Path):
 
 
 class TaobaoCollectBudgetTests(unittest.TestCase):
+    def test_detail_extractor_does_not_scan_global_thumbnail_or_picture_nodes(self) -> None:
+        """详情补图选择器不得把推荐商品缩略图当作当前 Top1 图集。"""
+
+        page = MagicMock()
+        page.evaluate.return_value = {"images": []}
+        from app.product_sources.taobao import _parse_detail_page
+
+        _parse_detail_page(page)
+        script = page.evaluate.call_args.args[0]
+        self.assertNotIn('[class*="thumb" i] img', script)
+        self.assertNotIn('picture source', script)
+        self.assertIn('#J_UlThumb img', script)
+        self.assertIn('script[type="application/ld+json"]', script)
+
     def test_search_uses_shallow_pages_keeps_five_and_stops_at_ten(self) -> None:
         """先横向搜索各关键词第一页，累计十条后不得继续发起导航。"""
 
@@ -572,6 +586,47 @@ class TaobaoCollectBudgetTests(unittest.TestCase):
         self.assertEqual(result.audit["detail_skipped_count"], 2)
         self.assertEqual(len(result.audit["detail_audits"]), 1)
         self.assertEqual(result.audit["status"], TaobaoCollectionStatus.BLOCKED)
+
+    def test_detail_images_merge_with_search_card_images_for_same_product(self) -> None:
+        """详情补图只扩充当前商品，并保留搜索卡片主图。"""
+
+        record = _product(1, query="主关键词", page=1)
+        record["designExtension"]["design_pictures"] = [
+            "//img.alicdn.com/item.jpg_80x80.jpg",
+        ]
+        page = _page_mock()
+        context = MagicMock()
+        context.new_page.return_value = page
+        manager = _playwright_manager()
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("app.product_sources.taobao.sync_playwright", return_value=manager),
+            patch("app.product_sources.taobao.taobao_browser_context", return_value=nullcontext(context)),
+            patch("app.product_sources.taobao.taobao_authentication_mode", return_value="persistent_profile"),
+            patch("app.product_sources.taobao._parse_detail_page", return_value={
+                "title": "商品 1",
+                "description": "详情",
+                "price": "¥99",
+                "images": [
+                    "https://img.alicdn.com/item.jpg_430x430q90.jpg",
+                    "https://img.alicdn.com/detail-a.jpg_.webp",
+                    "https://img.alicdn.com/detail-b.jpg",
+                ],
+            }),
+        ):
+            result = TaobaoPlaywrightAdapter().enrich_details(ProductDetailRequest(
+                records=(record,), output_dir=Path(directory), limit=1,
+            ))
+
+        self.assertEqual(result.records[0]["designExtension"]["design_pictures"], [
+            "https://img.alicdn.com/item.jpg",
+            "https://img.alicdn.com/detail-a.jpg",
+            "https://img.alicdn.com/detail-b.jpg",
+        ])
+        self.assertEqual(result.audit["detail_audits"][0]["search_card_image_count"], 1)
+        self.assertEqual(result.audit["detail_audits"][0]["detail_image_count"], 3)
+        self.assertEqual(result.audit["detail_audits"][0]["merged_image_count"], 3)
 
 
 if __name__ == "__main__":

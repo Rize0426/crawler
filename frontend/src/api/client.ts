@@ -83,6 +83,8 @@ export interface ManagedFile {
 }
 export interface SingleImageJob {
   id: string
+  created_at?: string | null
+  updated_at?: string | null
   status: string
   product_source: 'amazon' | 'taobao'
   image_text_language: 'zh-CN' | 'en'
@@ -165,7 +167,9 @@ export const api = {
     body.append('upload_to_oss', String(payload.uploadToOss))
     return request<SingleImageJob>('/api/v1/single-image-jobs', { method: 'POST', body })
   },
+  listSingleImageJobs: () => request<SingleImageJob[]>('/api/v1/single-image-jobs'),
   getSingleImageJob: (id: string) => request<SingleImageJob>(`/api/v1/single-image-jobs/${id}`),
+  deleteSingleImageJob: (id: string) => request<{ message: string }>(`/api/v1/single-image-jobs/${id}`, { method: 'DELETE' }),
   retrySingleImageJob: (id: string, slot?: string) => request<{ message: string }>(`/api/v1/single-image-jobs/${id}/retry`, {
     method: 'POST', headers, body: JSON.stringify({ slot: slot || null }),
   }),

@@ -8,13 +8,13 @@ import json
 import shutil
 from mimetypes import guess_type
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from PIL import Image, UnidentifiedImageError
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.dependencies import current_user_id
@@ -66,13 +66,34 @@ def _owned_single_job(
     return job
 
 
+_PRIVATE_JOB_PAYLOAD_KEYS = {
+    "file", "path", "output", "output_dir", "storage_path",
+    "input_path", "selected_files", "selected_reference_paths",
+}
+
+
+def _redact_job_storage_paths(value: Any) -> Any:
+    """递归移除 worker 快照中的服务器本地路径，保留公开 URL 和文件 API。"""
+
+    if isinstance(value, dict):
+        return {
+            key: _redact_job_storage_paths(item)
+            for key, item in value.items()
+            if key not in _PRIVATE_JOB_PAYLOAD_KEYS
+        }
+    if isinstance(value, list):
+        return [_redact_job_storage_paths(item) for item in value]
+    return value
+
+
 def _single_job_response(db: Session, job: SingleImageJobRecord) -> SingleImageJobResponse:
     """构建不包含磁盘路径的单图任务响应。"""
 
     records = db.scalars(select(ManagedFileRecord).where(
-        ManagedFileRecord.single_image_job_id == job.id
+        ManagedFileRecord.single_image_job_id == job.id,
+        ManagedFileRecord.owner_id == job.owner_id,
     ).order_by(ManagedFileRecord.created_at)).all()
-    snapshot = dict(job.stage_snapshot or {})
+    snapshot = _redact_job_storage_paths(dict(job.stage_snapshot or {}))
     snapshot.pop("selected_reference_paths", None)
     snapshot.pop("reference_candidate_pool", None)
     snapshot.pop("reference_candidate_top", None)
@@ -103,6 +124,8 @@ def _single_job_response(db: Session, job: SingleImageJobRecord) -> SingleImageJ
     ) for item in records]
     return SingleImageJobResponse(
         id=job.id, status=job.status,
+        created_at=getattr(job, "created_at", None),
+        updated_at=getattr(job, "updated_at", None),
         product_source=ProductSourceKind(
             getattr(job, "product_source", None)
             or source_route_for_language(job.image_text_language).source.value
@@ -112,10 +135,22 @@ def _single_job_response(db: Session, job: SingleImageJobRecord) -> SingleImageJ
         product_name=getattr(job, "input_product_name", None),
         product_info=getattr(job, "input_product_info", None),
         upload_to_oss=job.upload_to_oss, stage_snapshot=snapshot,
-        result=job.result or {}, retry_count=job.retry_count,
+        result=_redact_job_storage_paths(job.result or {}), retry_count=job.retry_count,
         next_retry_at=job.next_retry_at.isoformat() if job.next_retry_at else None,
         error_code=job.error_code, error_message=job.error_message, files=files,
     )
+
+
+@router.get("/single-image-jobs", response_model=list[SingleImageJobResponse])
+def list_single_image_jobs(db: Db, user_id: User) -> list[SingleImageJobResponse]:
+    """返回当前用户的单图历史，最新创建的任务排在最前。"""
+
+    jobs = db.scalars(
+        select(SingleImageJobRecord)
+        .where(SingleImageJobRecord.owner_id == user_id)
+        .order_by(SingleImageJobRecord.created_at.desc())
+    ).all()
+    return [_single_job_response(db, job) for job in jobs]
 
 
 @router.post("/batches", response_model=BatchSummary, status_code=201)
@@ -791,6 +826,56 @@ def create_single_image_job(
 @router.get("/single-image-jobs/{job_id}", response_model=SingleImageJobResponse)
 def get_single_image_job(job_id: UUID, db: Db, user_id: User) -> SingleImageJobResponse:
     return _single_job_response(db, _owned_single_job(db, job_id, user_id))
+
+
+@router.delete("/single-image-jobs/{job_id}", response_model=MessageResponse)
+def delete_single_image_job(job_id: UUID, db: Db, user_id: User) -> MessageResponse:
+    """删除已结束的单图任务及其本地产物。"""
+
+    job = _owned_single_job(db, job_id, user_id, for_update=True)
+    if job.status not in {"completed", "partial", "failed", "cancelled"}:
+        raise HTTPException(status_code=409, detail="进行中的任务请先取消后再删除")
+
+    # worker 使用同一 job UUID 的 session advisory lock。事务锁获取失败说明 worker
+    # 仍可能在外部调用返回后写文件，必须等待它确认取消后才能删除目录。
+    bind = db.get_bind()
+    if bind.dialect.name == "postgresql":
+        lock_key = int.from_bytes(job.id.bytes[:8], byteorder="big", signed=True)
+        if not db.scalar(text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": lock_key}):
+            raise HTTPException(status_code=409, detail="任务仍在停止中，请稍后再删除")
+
+    storage_root = get_settings().storage_root.resolve()
+    single_image_root = (storage_root / "single-image").resolve()
+    task_dir = (single_image_root / str(job.id)).resolve()
+    try:
+        single_image_root.relative_to(storage_root)
+        task_dir.relative_to(single_image_root)
+        Path(job.input_path).resolve().relative_to(task_dir)
+    except ValueError as error:
+        raise HTTPException(status_code=500, detail="单图任务存储路径不在受管目录中") from error
+
+    # 先在同一文件系统内原子移走任务目录。数据库提交失败时可以恢复；提交成功后
+    # 即使 Windows 暂时占用缩略图，清理失败也不会造成接口的半成功状态。
+    tombstone: Path | None = None
+    if task_dir.exists():
+        deleted_root = single_image_root / ".deleted"
+        deleted_root.mkdir(parents=True, exist_ok=True)
+        tombstone = deleted_root / str(job.id)
+        if tombstone.exists():
+            raise HTTPException(status_code=409, detail="任务文件正在清理，请稍后再试")
+        task_dir.replace(tombstone)
+    try:
+        db.execute(delete(ManagedFileRecord).where(ManagedFileRecord.single_image_job_id == job.id))
+        db.delete(job)
+        db.commit()
+    except Exception:
+        db.rollback()
+        if tombstone and tombstone.exists() and not task_dir.exists():
+            tombstone.replace(task_dir)
+        raise
+    if tombstone:
+        shutil.rmtree(tombstone, ignore_errors=True)
+    return MessageResponse(message="任务已删除")
 
 
 @router.get("/single-image-jobs/{job_id}/events")

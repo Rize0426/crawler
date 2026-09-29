@@ -74,6 +74,8 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertEqual(len(set(slots)), 4)
         for theme in ("生活场景图", "细节 / 特写图", "卖点 / 功能图", "尺寸与规格图"):
             self.assertIn(theme, descriptions)
+        self.assertNotIn("英文标签必须", descriptions)
+        self.assertIn("服从当前任务的图片文案语言", descriptions)
 
     def test_prompt_renders_current_context_and_reserves_safe_area(self) -> None:
         template = IMAGE_PROMPT.read_text(encoding="utf-8-sig")
@@ -93,6 +95,26 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertIn("图片文案语言：en", english)
         self.assertIn("必须使用英文", english)
         self.assertEqual(IMAGE_PROMPT.read_bytes(), template_bytes)
+
+    def test_image_prompt_declares_actual_reference_count_and_quality_guards(self) -> None:
+        """参考不足三张时必须覆盖模板泛化编号，并约束文字和标注残片。"""
+
+        template = IMAGE_PROMPT_CHINESE.read_text(encoding="utf-8-sig")
+        prompt = image_generation.image_prompt(
+            "细节 / 特写图",
+            "商品标题：四足机械造型玩具\n商品名称：机械玩具\n商品信息：结构稳固",
+            template,
+            "zh-CN",
+            external_reference_count=1,
+        )
+
+        self.assertIn("本次实际提供 1 张外部版式参考图（@图片2）", prompt)
+        self.assertIn("不得假设或引用 @图片3", prompt)
+        self.assertNotIn("参考 @图片2 、 @图片3 、 @图片4", prompt)
+        self.assertIn("画布必须按 3:4 竖版构图", prompt)
+        self.assertIn("不得自行改写、拼造或生成近似汉字", prompt)
+        self.assertIn("禁止虚线、点线、悬空线段、半截箭头", prompt)
+        self.assertIn("重复图标卡片最多 3 个", prompt)
 
     def test_image_prompt_template_hash_is_fixed(self) -> None:
         self.assertEqual(
@@ -613,13 +635,17 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertEqual(result["attempts"], 0)
         edits.assert_not_called()
 
-    def test_amazon_chinese_detail_images_use_portrait_size_and_three_mib_limit(self) -> None:
-        """亚马逊中文详情图固定输出 3:4，超过 480px 且不超过 3 MiB。"""
+    def test_chinese_detail_images_use_portrait_size_and_three_mib_limit(self) -> None:
+        """淘宝和亚马逊中文详情图均固定输出 3:4，且不超过 3 MiB。"""
 
         options = image_generation.detail_image_generation_options("amazon", "zh-CN")
         self.assertEqual(options["output_size"], (960, 1280))
         self.assertEqual(options["request_size"], "1024x1536")
         self.assertEqual(options["max_output_bytes"], 3 * 1024 * 1024)
+        self.assertEqual(
+            image_generation.detail_image_generation_options("taobao", "zh-CN"),
+            options,
+        )
         image_buffer = BytesIO()
         Image.new("RGB", (32, 32), "blue").save(image_buffer, format="PNG")
         encoded = base64.b64encode(image_buffer.getvalue()).decode("ascii")
@@ -646,6 +672,19 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertEqual((result["width"], result["height"]), (960, 1280))
         self.assertLess(result["file_size_bytes"], 3 * 1024 * 1024)
         self.assertEqual(request.call_args.kwargs["fields"]["size"], "1024x1536")
+
+    def test_all_batch_entries_forward_language_detail_options(self) -> None:
+        """旧批次和阶段批次入口都必须把中文 3:4 选项传给生图层。"""
+
+        legacy_source = inspect.getsource(run_pipeline.run)
+        stage_source = inspect.getsource(pipeline_stages.generate_images)
+        self.assertIn("detail_image_generation_options(route.source, language)", legacy_source)
+        self.assertIn(
+            "detail_image_generation_options(route.source, current.image_text_language)",
+            stage_source,
+        )
+        self.assertIn("**detail_options", legacy_source)
+        self.assertIn("**detail_options", stage_source)
 
     def test_product_main_image_uses_only_uploaded_input(self) -> None:
         """独立商品主图请求只能上传用户输入图，并用白色适配非标准尺寸输出。"""

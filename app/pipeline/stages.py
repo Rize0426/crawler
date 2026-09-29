@@ -406,7 +406,12 @@ def generate_images(context: PipelineContext) -> StageResult:
 
     def handler(current: PipelineContext) -> tuple[dict[str, Any], list[ValidationIssue]]:
         from app.config import load_dotenv
-        from app.generation.images import generate_detail_image, image_prompt, load_image_modules
+        from app.generation.images import (
+            detail_image_generation_options,
+            generate_detail_image,
+            image_prompt,
+            load_image_modules,
+        )
         from app.product_sources import source_route_for_language
         from app.vision.reference_service import ensure_generation_references
 
@@ -415,6 +420,7 @@ def generate_images(context: PipelineContext) -> StageResult:
         template = current.image_prompt_path.read_text(encoding="utf-8-sig")
         modules = load_image_modules(current.image_modules_path)
         config = load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+        detail_options = detail_image_generation_options(route.source, current.image_text_language)
         external_reference_paths: list[Path] = []
         if current.service_options.skip_images or current.service_options.offline:
             reference_paths = current.reference_images[:3]
@@ -452,7 +458,10 @@ def generate_images(context: PipelineContext) -> StageResult:
         results: list[dict[str, Any]] = []
         issues: list[ValidationIssue] = []
         for module in modules:
-            prompt = image_prompt(module["brief"], product_copy, template, current.image_text_language)
+            prompt = image_prompt(
+                module["brief"], product_copy, template, current.image_text_language,
+                external_reference_count=len(reference_paths),
+            )
             (prompt_dir / f"{module['slot']}.txt").write_text(prompt, encoding="utf-8")
             if current.service_options.skip_images or current.service_options.offline:
                 result = {"ok": False, "skipped": True, "error": "按运行配置跳过生图"}
@@ -461,6 +470,7 @@ def generate_images(context: PipelineContext) -> StageResult:
                     config, prompt, current.output_dir / "images" / f"{module['slot']}.jpg",
                     references,
                     external_reference_paths=external_reference_paths,
+                    **detail_options,
                 )
             result["slot"] = module["slot"]
             results.append(result)

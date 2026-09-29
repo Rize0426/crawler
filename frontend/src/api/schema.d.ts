@@ -4,6 +4,30 @@
  */
 
 export interface paths {
+    "/api/v1/single-image-jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Single Image Jobs
+         * @description 返回当前用户的单图历史，最新创建的任务排在最前。
+         */
+        get: operations["list_single_image_jobs_api_v1_single_image_jobs_get"];
+        put?: never;
+        /**
+         * Create Single Image Job
+         * @description 校验并保存一张商品图，随后把耗时流程投入 worker。
+         */
+        post: operations["create_single_image_job_api_v1_single_image_jobs_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/batches": {
         parameters: {
             query?: never;
@@ -441,26 +465,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/single-image-jobs": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Create Single Image Job
-         * @description 校验并保存一张商品图，随后把耗时流程投入 worker。
-         */
-        post: operations["create_single_image_job_api_v1_single_image_jobs_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/single-image-jobs/{job_id}": {
         parameters: {
             query?: never;
@@ -472,7 +476,11 @@ export interface paths {
         get: operations["get_single_image_job_api_v1_single_image_jobs__job_id__get"];
         put?: never;
         post?: never;
-        delete?: never;
+        /**
+         * Delete Single Image Job
+         * @description 删除已结束的单图任务及其本地产物。
+         */
+        delete: operations["delete_single_image_job_api_v1_single_image_jobs__job_id__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1024,6 +1032,10 @@ export interface components {
             id: string;
             /** Status */
             status: string;
+            /** Created At */
+            created_at?: string | null;
+            /** Updated At */
+            updated_at?: string | null;
             product_source: components["schemas"]["ProductSourceKind"];
             image_text_language: components["schemas"]["ImageTextLanguage"];
             /** Product Title */
@@ -1211,6 +1223,72 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    list_single_image_jobs_api_v1_single_image_jobs_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-user-id"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SingleImageJobResponse"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_single_image_job_api_v1_single_image_jobs_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-user-id"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_create_single_image_job_api_v1_single_image_jobs_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SingleImageJobResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_batches_api_v1_batches_get: {
         parameters: {
             query?: never;
@@ -2204,41 +2282,6 @@ export interface operations {
             };
         };
     };
-    create_single_image_job_api_v1_single_image_jobs_post: {
-        parameters: {
-            query?: never;
-            header?: {
-                "x-user-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "multipart/form-data": components["schemas"]["Body_create_single_image_job_api_v1_single_image_jobs_post"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SingleImageJobResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     get_single_image_job_api_v1_single_image_jobs__job_id__get: {
         parameters: {
             query?: never;
@@ -2259,6 +2302,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SingleImageJobResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_single_image_job_api_v1_single_image_jobs__job_id__delete: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-user-id"?: string | null;
+            };
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MessageResponse"];
                 };
             };
             /** @description Validation Error */

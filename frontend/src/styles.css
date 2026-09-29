@@ -114,6 +114,14 @@ button, input, textarea { font: inherit; }
 .preview-table td { max-width: 320px; padding: 7px 9px; border: 1px solid #e1e6e8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .preview-table tr:first-child td { position: sticky; top: 0; z-index: 1; background: #edf2f3; font-weight: 700; }
 .single-image-page { max-width: 1440px; margin: 0 auto; }
+.single-image-home-page { max-width: 1440px; margin: 0 auto; }
+.single-image-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.single-image-history-table { margin-top: 18px; }
+.single-image-history-table .el-table__row { cursor: pointer; }
+.history-thumb { display: block; width: 56px; height: 56px; object-fit: contain; border: 1px solid #dce3e6; background: #eef1f2; }
+.history-thumb-empty { display: grid; place-items: center; width: 56px; height: 56px; color: #89969d; font-size: 11px; border: 1px solid #dce3e6; background: #eef1f2; }
+.history-title, .history-id { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.history-id { margin-top: 4px; color: #75838b; font-size: 11px; }
 .single-submit-layout { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(280px, .65fr); gap: 18px; align-items: stretch; }
 .upload-surface { min-width: 0; border: 1px solid #dce3e6; background: white; }
 .upload-surface .el-upload, .upload-surface .el-upload-dragger { width: 100%; height: 100%; min-height: 520px; border: 0; border-radius: 0; }

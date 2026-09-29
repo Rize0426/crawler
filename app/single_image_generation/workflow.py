@@ -674,7 +674,10 @@ def run_single_image_generation(
                 )
             )
             if is_product_main
-            else image_prompt(module["brief"], product_copy, prompt_template, language)
+            else image_prompt(
+                module["brief"], product_copy, prompt_template, language,
+                external_reference_count=len(selected),
+            )
         )
         (prompt_dir / f"{slot}.txt").write_text(prompt, encoding="utf-8")
         result = (

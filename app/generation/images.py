@@ -25,8 +25,8 @@ PRODUCT_MAIN_SLOTS = (PRODUCT_MAIN_PLAIN_SLOT, PRODUCT_MAIN_TEXT_SLOT)
 PRODUCT_MAIN_OUTPUT_SIZE = (480, 480)
 PRODUCT_MAIN_REQUEST_SIZE = "1024x1024"
 PRODUCT_MAIN_MAX_BYTES = 3 * 1024 * 1024
-AMAZON_ZH_DETAIL_OUTPUT_SIZE = (960, 1280)
-AMAZON_ZH_DETAIL_REQUEST_SIZE = "1024x1536"
+ZH_DETAIL_OUTPUT_SIZE = (960, 1280)
+ZH_DETAIL_REQUEST_SIZE = "1024x1536"
 DETAIL_MAX_BYTES = 3 * 1024 * 1024
 IMAGE_TRANSIENT_RETRY_MAX_DELAY = 60.0
 IMAGE_EDIT_TIMEOUT_SECONDS = 300
@@ -60,6 +60,8 @@ def image_prompt(
     product_copy: str,
     prompt_template: str,
     image_text_language: ImageTextLanguage | str = ImageTextLanguage.EN,
+    *,
+    external_reference_count: int | None = None,
 ) -> str:
     """把商品信息 TXT 注入选定语言模板，并追加当前图片主题。"""
 
@@ -73,9 +75,50 @@ def image_prompt(
         if language == ImageTextLanguage.ZH_CN else
         "生成图片中的标题、卖点、标签及其他可见文案必须使用英文；品牌名、型号和计量单位按商品事实原样保留，避免无意中英文混排。"
     )
+    copy_quality_instruction = (
+        "可见文案质量约束：最多使用 1 条主标题和 3 条短标签，每条短标签不超过 8 个汉字；"
+        "所有文字必须逐字取自上述商品标题、商品名称或商品信息中的连续原文，不得自行改写、拼造或生成近似汉字。"
+        "不要生成小字号说明段落；如果无法准确排出某段文字，宁可省略该段，也不得输出乱码、伪字或残缺字。"
+        if language == ImageTextLanguage.ZH_CN else
+        "Visible-copy quality rule: use at most one headline and three short labels, with no more than six words per label. "
+        "Copy every visible phrase verbatim from the product title, name, or information above; do not paraphrase or invent text. "
+        "Do not create small body-copy paragraphs. If exact legible typesetting is uncertain, omit that phrase instead of rendering broken or pseudo text."
+    )
+    annotation_quality_instruction = (
+        "标注图形质量约束：局部放大和标注最多 3 处。连接线只能使用连续实线，起点和终点都必须明确贴合对应元素；"
+        "禁止虚线、点线、悬空线段、半截箭头和无归属装饰线。重复图标卡片最多 3 个，必须等大、对齐、居中且互不重叠。"
+        "无法保证完整连接或规整对齐时，直接省略对应装饰。"
+        if language == ImageTextLanguage.ZH_CN else
+        "Annotation quality rule: use no more than three callouts. Connector lines must be continuous solid lines with both endpoints clearly attached; "
+        "do not use dashed, dotted, floating, broken, or decorative line fragments. Use at most three repeated icon tiles, all equal-sized, aligned, centered, "
+        "and non-overlapping. Omit decoration when a complete connector or orderly alignment cannot be rendered."
+    )
+    canvas_instruction = (
+        "画布必须按 3:4 竖版构图；商品主体、标题、标签和标注端点均放在中央安全区域，四周保留一致边距。"
+        if language == ImageTextLanguage.ZH_CN else ""
+    )
+    reference_instruction = ""
+    if external_reference_count is not None:
+        count = max(0, int(external_reference_count))
+        external_labels = "、".join(f"@图片{index}" for index in range(2, count + 2)) or "无"
+        template_reference_labels = " 、 ".join(
+            f"@图片{index}" for index in range(2, count + 2)
+        ) or "无外部参考图"
+        template = template.replace(
+            "@图片2 、 @图片3 、 @图片4",
+            template_reference_labels,
+        )
+        reference_instruction = (
+            f"\n实际输入图片角色与数量（此处优先于模板中的泛化编号）：@图片1 是唯一商品主体依据；"
+            f"本次实际提供 {count} 张外部版式参考图（{external_labels}），它们仅用于版式、配色和信息层级参考。"
+            f"不得假设或引用 @图片{count + 2} 及其后的不存在图片，也不得复制外部参考图中的商品主体、文字、标注线或图标。\n"
+        )
     return (
         template.replace("{{product_copy}}", str(product_copy or "").strip())
-        + f"\n本次单张图片生成主题：{module_brief.strip()}\n图片文案语言：{language.value}。{language_instruction}\n"
+        + reference_instruction
+        + f"\n本次单张图片生成主题：{module_brief.strip()}\n"
+        + f"图片文案语言：{language.value}。{language_instruction}\n"
+        + f"{canvas_instruction}\n{copy_quality_instruction}\n{annotation_quality_instruction}\n"
     )
 
 
@@ -104,14 +147,14 @@ def detail_image_generation_options(
     source: ProductSourceKind | str,
     image_text_language: ImageTextLanguage | str,
 ) -> dict[str, Any]:
-    """返回详情图输出约束；亚马逊中文使用 3:4 且限制为 3 MiB。"""
+    """返回详情图输出约束；所有中文来源统一使用 3:4 和 3 MiB 上限。"""
 
-    normalized_source = ProductSourceKind(source)
+    _ = ProductSourceKind(source)
     language = ImageTextLanguage(image_text_language)
-    if normalized_source == ProductSourceKind.AMAZON and language == ImageTextLanguage.ZH_CN:
+    if language == ImageTextLanguage.ZH_CN:
         return {
-            "output_size": AMAZON_ZH_DETAIL_OUTPUT_SIZE,
-            "request_size": AMAZON_ZH_DETAIL_REQUEST_SIZE,
+            "output_size": ZH_DETAIL_OUTPUT_SIZE,
+            "request_size": ZH_DETAIL_REQUEST_SIZE,
             "max_output_bytes": DETAIL_MAX_BYTES,
         }
     return {

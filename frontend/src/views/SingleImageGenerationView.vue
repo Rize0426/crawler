@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage, type UploadFile } from 'element-plus'
-import { Clipboard, Download, ImagePlus, LoaderCircle, Play, RotateCcw, Square, Upload } from 'lucide-vue-next'
+import { useRoute, useRouter } from 'vue-router'
+import { ArrowLeft, Clipboard, Download, LoaderCircle, Play, RotateCcw, Square, Upload } from 'lucide-vue-next'
 import { api, type ManagedFile, type SingleImageJob } from '../api/client'
 
 const selectedFile = ref<File | null>(null)
@@ -17,6 +18,8 @@ const submitting = ref(false)
 const retryingSlot = ref('')
 let events: EventSource | null = null
 let pollTimer = 0
+const route = useRoute()
+const router = useRouter()
 
 const terminalStatuses = ['completed', 'partial', 'failed', 'cancelled']
 const terminal = computed(() => terminalStatuses.includes(job.value?.status ?? ''))
@@ -102,7 +105,7 @@ async function start() {
       uploadToOss: uploadToOss.value,
     })
     localStorage.setItem('single-image-job-id', job.value.id)
-    connectEvents(job.value.id)
+    await router.replace({ name: 'single-image-job', params: { jobId: job.value.id } })
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '任务提交失败')
   } finally {
@@ -145,25 +148,18 @@ async function copyUrl(file: ManagedFile) {
   }
 }
 
-function reset() {
-  events?.close()
-  window.clearInterval(pollTimer)
-  retryingSlot.value = ''
-  job.value = null
-  selectedFile.value = null
-  if (localPreview.value) URL.revokeObjectURL(localPreview.value)
-  localPreview.value = ''
-  localStorage.removeItem('single-image-job-id')
-}
-
 onMounted(async () => {
-  const id = localStorage.getItem('single-image-job-id')
+  const routeJobId = route.params.jobId
+  const id = typeof routeJobId === 'string' ? routeJobId : ''
   if (!id) return
   try {
     job.value = await api.getSingleImageJob(id)
+    localStorage.setItem('single-image-job-id', id)
     if (!terminal.value) connectEvents(id)
   } catch {
     localStorage.removeItem('single-image-job-id')
+    ElMessage.error('单图生图任务不存在或已删除')
+    await router.replace({ name: 'single-image' })
   }
 })
 
@@ -177,8 +173,8 @@ onBeforeUnmount(() => {
 <template>
   <section class="page single-image-page">
     <header class="page-header compact">
-      <div><h1>单图生图</h1><p v-if="job">{{ statusLabel[job.status] ?? job.status }} · {{ job.product_source === 'taobao' ? '淘宝源' : '亚马逊源' }} · {{ job.image_text_language === 'zh-CN' ? '中文' : 'English' }}</p></div>
-      <el-button v-if="job && terminal" :icon="ImagePlus" @click="reset">新建任务</el-button>
+      <div><h1>{{ job ? '单图生图任务' : '新建单图生图任务' }}</h1><p v-if="job">{{ statusLabel[job.status] ?? job.status }} · {{ job.product_source === 'taobao' ? '淘宝源' : '亚马逊源' }} · {{ job.image_text_language === 'zh-CN' ? '中文' : 'English' }}</p></div>
+      <el-button :icon="ArrowLeft" @click="router.push({ name: 'single-image' })">返回首页</el-button>
     </header>
 
     <div v-if="!job" class="single-submit-layout">

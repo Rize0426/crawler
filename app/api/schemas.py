@@ -1,5 +1,6 @@
 """仅属于 HTTP 边界的请求/响应结构；商品主体复用领域契约。"""
 
+from datetime import datetime
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -77,6 +78,8 @@ class ManagedFileResponse(BaseModel):
 class SingleImageJobResponse(BaseModel):
     id: UUID
     status: str
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
     product_source: ProductSourceKind
     image_text_language: ImageTextLanguage
     product_title: str | None = None

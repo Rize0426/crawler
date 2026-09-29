@@ -202,19 +202,66 @@ def _taobao_render_wait_ms() -> int:
 
 
 def _parse_detail_page(page: Any) -> dict[str, Any]:
-    """抽取淘宝商详页公开标题、价格、描述和商品图片。"""
+    """抽取淘宝商详页公开标题、价格、描述和同商品图片。"""
 
     return page.evaluate(
         """() => {
           const text = selector => document.querySelector(selector)?.textContent?.replace(/\\s+/g, ' ').trim() || '';
-          const images = [...document.querySelectorAll('meta[property="og:image"], img')]
-            .map(node => node.getAttribute('content') || node.src || node.dataset.src || '')
-            .filter(Boolean);
+          const images = [];
+          const seen = new Set();
+          const addImage = value => {
+            for (const part of String(value || '').split(',')) {
+              let url = part.trim().replace(/\\s+\\d+(?:\\.\\d+)?[wx]$/i, '');
+              if (!url || url.startsWith('data:') || url.startsWith('blob:')) continue;
+              url = url.replace(/\\\\\\//g, '/');
+              if (url.startsWith('//')) url = `https:${url}`;
+              if (!/^https?:\\/\\//i.test(url) || seen.has(url)) continue;
+              seen.add(url);
+              images.push(url);
+            }
+          };
+          const addNodeImages = node => {
+            for (const attribute of [
+              'content', 'href', 'src', 'srcset', 'data-src', 'data-srcset',
+              'data-lazy-src', 'data-original', 'data-ks-lazyload', 'data-img', 'data-url'
+            ]) addImage(node.getAttribute?.(attribute));
+            addImage(node.currentSrc);
+          };
+
+          // OpenGraph、预加载资源和商品图库都属于当前详情页主体；不扫描推荐区的全部图片。
+          document.querySelectorAll(
+            'meta[property="og:image"], meta[name="twitter:image"], link[rel="image_src"], ' +
+            'link[rel="preload"][as="image"], ' +
+            '#J_ImgBooth, #J_UlThumb img, [class*="gallery" i] img, ' +
+            '[class*="mainPic" i] img, [class*="preview" i] img, ' +
+            '[data-spm*="gallery"] img'
+          ).forEach(addNodeImages);
+
+          // 结构化 Product 数据常在首屏 HTML 内，可在不触发额外导航的情况下补到图库 URL。
+          const visitProductJson = value => {
+            if (!value || typeof value !== 'object') return;
+            if (Array.isArray(value)) {
+              value.forEach(visitProductJson);
+              return;
+            }
+            const type = value['@type'];
+            const isProduct = type === 'Product' || (Array.isArray(type) && type.includes('Product'));
+            if (isProduct) {
+              const productImages = value.image;
+              if (Array.isArray(productImages)) productImages.forEach(addImage);
+              else if (productImages && typeof productImages === 'object') addImage(productImages.url || productImages.contentUrl);
+              else addImage(productImages);
+            }
+            if (value['@graph']) visitProductJson(value['@graph']);
+          };
+          document.querySelectorAll('script[type="application/ld+json"]').forEach(node => {
+            try { visitProductJson(JSON.parse(node.textContent || '')); } catch (_) {}
+          });
           return {
-            title: text('meta[property="og:title"]') || text('h1') || document.title,
+            title: document.querySelector('meta[property="og:title"]')?.content || text('h1') || document.title,
             price: text('[class*="price"], [class*="Price"]'),
             description: text('[class*="desc"], [id*="desc"], [class*="detail"]'),
-            images: [...new Set(images)],
+            images,
             text: document.body?.innerText || ''
           };
         }"""
@@ -650,8 +697,21 @@ class TaobaoPlaywrightAdapter:
         """移除淘宝 CDN 尺寸后缀，优先下载原始详情图。"""
 
         value = _normalize_url(url)
-        value = re.sub(r"_\d+x\d+(?=\.(?:jpg|jpeg|png|webp)(?:\?|$))", "", value, flags=re.I)
-        value = re.sub(r"_\d+x\d+\.[^/?]+(?=\?|$)", "", value, flags=re.I)
+        # 淘宝/天猫常见 ``.jpg_80x80.jpg``、``_430x430q90.jpg`` 和
+        # ``.jpg_.webp`` 都是派生缩略图；仅移除末尾派生段，不改动商品图片主键。
+        value = re.sub(
+            r"(\.(?:jpe?g|png|webp))_(?:\d+x\d+(?:q\d+)?|q\d+|\.webp)"
+            r"(?:\.(?:jpe?g|png|webp))?(?=\?|#|$)",
+            r"\1",
+            value,
+            flags=re.I,
+        )
+        value = re.sub(
+            r"_\d+x\d+(?:q\d+)?(?=\.(?:jpe?g|png|webp)(?:\?|#|$))",
+            "",
+            value,
+            flags=re.I,
+        )
         return value
 
     def collect_candidates(self, request: ProductSearchRequest) -> ProductCollectionResult:
@@ -1005,7 +1065,15 @@ class TaobaoPlaywrightAdapter:
                             record["description"] = _clean_text(data.get("description"))
                             record["summary"] = record["description"] or record.get("summary", "")
                             record["pricing"] = _clean_text(data.get("price")) or record.get("pricing", "")
-                            pictures = [self.normalize_image_url(item) for item in data.get("images", []) if item]
+                            existing_pictures = [
+                                self.normalize_image_url(item)
+                                for item in record.get("designExtension", {}).get("design_pictures", [])
+                                if item
+                            ]
+                            detail_pictures = [
+                                self.normalize_image_url(item) for item in data.get("images", []) if item
+                            ]
+                            pictures = list(dict.fromkeys([*existing_pictures, *detail_pictures]))
                             if pictures:
                                 record["designExtension"] = {
                                     "design_pictures": list(dict.fromkeys(pictures))[:20]
@@ -1014,6 +1082,9 @@ class TaobaoPlaywrightAdapter:
                             detail_succeeded_count += 1
                             detail_audits.append({
                                 "id": identifier, "status": "success", "budget": budget,
+                                "search_card_image_count": len(existing_pictures),
+                                "detail_image_count": len(detail_pictures),
+                                "merged_image_count": len(pictures),
                             })
                         except _TaobaoRiskPause as pause:
                             risk_guard.update(pause.audit_fields())

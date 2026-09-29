@@ -54,7 +54,7 @@
 4. 远程服务器只通过 SSH 隧道访问 noVNC：
 
    ```text
-   ssh -L 6080:127.0.0.1:6080 user@server
+   ssh -L 6080:127.0.0.1:6080 root@192.168.0.221
    http://127.0.0.1:6080/vnc.html?autoconnect=true
    ```
 
