@@ -67,6 +67,21 @@ def _normalize_url(url: str) -> str:
     return value
 
 
+def _canonical_detail_url(record: dict[str, Any]) -> str:
+    """构造不带搜索/实验追踪参数的淘宝商品详情 URL。"""
+
+    url = _clean_text(record.get("url"))
+    identifier = _clean_text(record.get("id") or record.get("asin"))
+    if not identifier.isdigit():
+        identifier = _item_id(url, "")
+    if not identifier.isdigit():
+        return url
+    host = (urlsplit(url).hostname or "item.taobao.com").lower()
+    if host not in {"item.taobao.com", "detail.tmall.com"}:
+        return url
+    return f"https://{host}/item.htm?id={identifier}"
+
+
 def _access_gate_markers(url: str, title: str, body_text: str, html: str = "") -> list[str]:
     """返回页面中可解释的访问门禁标记，供审计记录而不保存整页 HTML。"""
 
@@ -201,6 +216,14 @@ def _taobao_render_wait_ms() -> int:
         return 1200
 
 
+def _load_lazy_detail_content(page: Any) -> None:
+    """逐屏加载已通过门禁检查的商品详情图文，不触发额外页面导航。"""
+
+    for _ in range(8):
+        page.mouse.wheel(0, 900)
+        page.wait_for_timeout(600)
+
+
 def _parse_detail_page(page: Any) -> dict[str, Any]:
     """抽取淘宝商详页公开标题、价格、描述和同商品图片。"""
 
@@ -235,6 +258,13 @@ def _parse_detail_page(page: Any) -> dict[str, Any]:
             '#J_ImgBooth, #J_UlThumb img, [class*="gallery" i] img, ' +
             '[class*="mainPic" i] img, [class*="preview" i] img, ' +
             '[data-spm*="gallery"] img'
+          ).forEach(addNodeImages);
+
+          // 图文详情通常延迟加载；仅扫描当前商品详情容器，避开全页推荐商品。
+          document.querySelectorAll(
+            '#description img, #J_DivItemDesc img, #J_DetailDesc img, ' +
+            '#detail .detail-content img, [class*="itemDesc" i] img, ' +
+            '[data-spm*="description"] img'
           ).forEach(addNodeImages);
 
           // 结构化 Product 数据常在首屏 HTML 内，可在不触发额外导航的情况下补到图库 URL。
@@ -1019,8 +1049,9 @@ class TaobaoPlaywrightAdapter:
                         try:
                             budget = _reserve_navigation(active_profile_dir, "detail")
                             detail_attempted_count += 1
+                            detail_url = _canonical_detail_url(record)
                             response = page.goto(
-                                str(record.get("url") or ""),
+                                detail_url,
                                 wait_until="domcontentloaded", timeout=45_000,
                             )
                             if render_wait_ms:
@@ -1048,6 +1079,7 @@ class TaobaoPlaywrightAdapter:
                                 })
                                 detail_audits.append({
                                     "id": identifier, "status": "access_gate",
+                                    "detail_url": detail_url,
                                     "http_status": http_status, "gate_markers": gate_markers,
                                     "budget": budget,
                                 })
@@ -1067,6 +1099,7 @@ class TaobaoPlaywrightAdapter:
                                 # 门禁代表当前 Profile 已进入风控，继续访问只会累积风险。
                                 break
                             _record_navigation_markers(active_profile_dir, gate_markers)
+                            _load_lazy_detail_content(page)
                             data = _parse_detail_page(page)
                             record["title"] = _clean_text(data.get("title")) or record.get("title", "")
                             record["description"] = _clean_text(data.get("description"))
@@ -1088,7 +1121,8 @@ class TaobaoPlaywrightAdapter:
                             record["detail_status"] = "success"
                             detail_succeeded_count += 1
                             detail_audits.append({
-                                "id": identifier, "status": "success", "budget": budget,
+                                "id": identifier, "status": "success",
+                                "detail_url": detail_url, "budget": budget,
                                 "search_card_image_count": len(existing_pictures),
                                 "detail_image_count": len(detail_pictures),
                                 "merged_image_count": len(pictures),

@@ -67,6 +67,20 @@ def _profile_browser_context(context: MagicMock, profile_dir: Path):
 
 
 class TaobaoCollectBudgetTests(unittest.TestCase):
+    def test_canonical_detail_url_drops_search_tracking_parameters(self) -> None:
+        """详情请求只保留商品 ID，并正确保留淘宝或天猫商品域名。"""
+
+        from app.product_sources.taobao import _canonical_detail_url
+
+        self.assertEqual(_canonical_detail_url({
+            "id": "848410628971",
+            "url": "https://item.taobao.com/item.htm?id=848410628971&spm=search&skuId=12",
+        }), "https://item.taobao.com/item.htm?id=848410628971")
+        self.assertEqual(_canonical_detail_url({
+            "id": "932556994879",
+            "url": "https://detail.tmall.com/item.htm?id=932556994879&xxc=taobaoSearch",
+        }), "https://detail.tmall.com/item.htm?id=932556994879")
+
     def test_detail_extractor_does_not_scan_global_thumbnail_or_picture_nodes(self) -> None:
         """详情补图选择器不得把推荐商品缩略图当作当前 Top1 图集。"""
 
@@ -79,7 +93,21 @@ class TaobaoCollectBudgetTests(unittest.TestCase):
         self.assertNotIn('[class*="thumb" i] img', script)
         self.assertNotIn('picture source', script)
         self.assertIn('#J_UlThumb img', script)
+        self.assertIn('#J_DivItemDesc img', script)
+        self.assertIn('[data-spm*="description"] img', script)
         self.assertIn('script[type="application/ld+json"]', script)
+
+    def test_lazy_detail_loader_scrolls_in_bounded_steps(self) -> None:
+        """详情懒图加载只滚动有限步数，不产生额外导航。"""
+
+        page = MagicMock()
+        from app.product_sources.taobao import _load_lazy_detail_content
+
+        _load_lazy_detail_content(page)
+
+        self.assertEqual(page.mouse.wheel.call_count, 8)
+        self.assertEqual(page.wait_for_timeout.call_args_list[0].args, (600,))
+        self.assertEqual(page.goto.call_count, 0)
 
     def test_search_uses_shallow_pages_keeps_five_and_stops_at_ten(self) -> None:
         """先横向搜索各关键词第一页，累计十条后不得继续发起导航。"""
@@ -574,6 +602,7 @@ class TaobaoCollectBudgetTests(unittest.TestCase):
             ))
 
         self.assertEqual(page.goto.call_count, 1)
+        self.assertEqual(page.mouse.wheel.call_count, 0)
         parse.assert_not_called()
         sleep.assert_not_called()
         self.assertEqual(
@@ -614,6 +643,7 @@ class TaobaoCollectBudgetTests(unittest.TestCase):
                     "https://img.alicdn.com/detail-b.jpg",
                 ],
             }),
+            patch("app.product_sources.taobao._load_lazy_detail_content") as load_content,
         ):
             result = TaobaoPlaywrightAdapter().enrich_details(ProductDetailRequest(
                 records=(record,), output_dir=Path(directory), limit=1,
@@ -627,6 +657,7 @@ class TaobaoCollectBudgetTests(unittest.TestCase):
         self.assertEqual(result.audit["detail_audits"][0]["search_card_image_count"], 1)
         self.assertEqual(result.audit["detail_audits"][0]["detail_image_count"], 3)
         self.assertEqual(result.audit["detail_audits"][0]["merged_image_count"], 3)
+        load_content.assert_called_once_with(page)
 
 
 if __name__ == "__main__":

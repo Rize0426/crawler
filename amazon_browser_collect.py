@@ -95,6 +95,14 @@ def parse_search_page(page, query: str, page_number: int) -> list[dict]:
     return products
 
 
+def _load_amazon_detail_content(page) -> None:
+    """逐屏加载当前 Amazon 商品图库与详情内容中的懒加载图片。"""
+
+    for _ in range(8):
+        page.mouse.wheel(0, 900)
+        page.wait_for_timeout(600)
+
+
 def merge_candidate(existing: dict, incoming: dict) -> None:
     existing["discoveries"].extend(incoming["discoveries"])
     existing["sponsored"] = existing["sponsored"] or incoming["sponsored"]
@@ -121,7 +129,44 @@ def detail_snapshot(page) -> dict:
           const landing = document.querySelector('#landingImage');
           let dynamicImages = [];
           try { dynamicImages = Object.keys(JSON.parse(landing?.getAttribute('data-a-dynamic-image') || '{}')); } catch (_) {}
-          const thumbs = [...document.querySelectorAll('#altImages img')].map(e => e.src).filter(Boolean);
+          const images = [];
+          const seenImages = new Set();
+          const addImage = value => {
+            for (const part of String(value || '').split(',')) {
+              const url = part.trim().replace(/\s+\d+(?:\.\d+)?[wx]$/i, '');
+              if (/^https?:\/\//i.test(url) && !seenImages.has(url)) {
+                seenImages.add(url);
+                images.push(url);
+              }
+            }
+          };
+          const addImageNode = node => {
+            for (const attribute of [
+              'data-old-hires', 'data-a-hi-res-src', 'data-a-dynamic-image',
+              'data-src', 'srcset', 'src'
+            ]) {
+              const value = node.getAttribute?.(attribute);
+              if (attribute === 'data-a-dynamic-image') {
+                try {
+                  const dimensions = JSON.parse(value || '{}');
+                  Object.entries(dimensions)
+                    .sort((left, right) => (right[1]?.[0] * right[1]?.[1]) - (left[1]?.[0] * left[1]?.[1]))
+                    .forEach(([url]) => addImage(url));
+                } catch (_) {}
+              } else {
+                addImage(value);
+              }
+            }
+            addImage(node.currentSrc);
+          };
+          if (landing) addImageNode(landing);
+          dynamicImages.forEach(addImage);
+          document.querySelectorAll('#altImages img, #imageBlock_feature_div img').forEach(addImageNode);
+          // A+ and product description images belong to this ASIN; do not collect page-wide recommendations.
+          document.querySelectorAll(
+            '#aplus img, #aplus_feature_div img, #dpx-aplus-product-description_feature_div img, ' +
+            '#productDescription img, #productDescription_feature_div img, [data-feature-name="aplus"] img'
+          ).forEach(addImageNode);
           const variantNodes = [...document.querySelectorAll('#twister_feature_div [data-defaultasin], #twister_feature_div [data-asin]')];
           
           // BSR direct detection
@@ -161,7 +206,7 @@ def detail_snapshot(page) -> dict:
               '#wayfinding-breadcrumbs_feature_div li a',
               '#wayfinding-breadcrumbs_container li a'
             ]),
-            images: [...new Set([landing?.getAttribute('data-old-hires'), landing?.src, ...dynamicImages, ...thumbs].filter(Boolean))],
+            images,
             detailsText: [text('#detailBullets_feature_div'), text('#productDetails'), text('#prodDetails'), text('#productDetails_detailBullets_sections1'), text('#productDetails_techSpec_section_1')].filter(Boolean).join(' '),
             directBsr: directBsr,
             attributes: [...document.querySelectorAll('#productFactsDesktopExpander .product-facts-detail, #productDetails tr, #prodDetails tr, #detailBullets_feature_div li')].map(row => {
@@ -189,6 +234,7 @@ def enrich_detail(page, product: dict, issues: list[dict], snapshot_dir: Path | 
             product["detail_status"] = "captcha_or_robot_page"
             issues.append({"stage": "detail", "asin": asin, "issue": "captcha_or_robot_page"})
             return False
+        _load_amazon_detail_content(page)
         data = detail_snapshot(page)
         html = data.pop("html", "")
         if snapshot_dir:
@@ -212,7 +258,10 @@ def enrich_detail(page, product: dict, issues: list[dict], snapshot_dir: Path | 
         product["categories"] = [clean_text(value) for value in data["categories"]]
         product["variants"] = list({item["asin"]: item for item in data["variants"]}.values())
         if data["images"]:
-            product["designExtension"] = {"design_pictures": data["images"][:12]}
+            existing_images = product.get("designExtension", {}).get("design_pictures", [])
+            product["designExtension"] = {
+                "design_pictures": list(dict.fromkeys([*existing_images, *data["images"]]))[:20]
+            }
         details_text = clean_text(data["detailsText"])
         product["attributes"] = {
             clean_text(item["label"]): clean_text(item["value"])

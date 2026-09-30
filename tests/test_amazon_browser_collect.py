@@ -42,6 +42,70 @@ def _playwright_mock(*, page_url: str = "https://www.amazon.com/s?k=query", titl
 
 
 class AmazonBrowserCollectBudgetTests(unittest.TestCase):
+    def test_detail_snapshot_targets_product_gallery_and_description_images(self) -> None:
+        """详情图片选择范围限定在当前商品图库与 A+ 内容。"""
+
+        page = MagicMock()
+        amazon_browser_collect.detail_snapshot(page)
+        script = page.evaluate.call_args.args[0]
+
+        self.assertIn("#landingImage", script)
+        self.assertIn("data-a-dynamic-image", script)
+        self.assertIn("#altImages img", script)
+        self.assertIn("#aplus img", script)
+        self.assertIn("#productDescription_feature_div img", script)
+        self.assertNotIn("document.querySelectorAll('img')", script)
+
+    def test_lazy_detail_loader_scrolls_in_bounded_steps(self) -> None:
+        page = MagicMock()
+
+        amazon_browser_collect._load_amazon_detail_content(page)
+
+        self.assertEqual(page.mouse.wheel.call_count, 8)
+        self.assertEqual(page.wait_for_timeout.call_args_list[0].args, (600,))
+        self.assertEqual(page.goto.call_count, 0)
+
+    def test_enrichment_loads_lazy_images_and_preserves_search_card_image(self) -> None:
+        page = MagicMock()
+        page.url = "https://www.amazon.com/dp/ASIN000001"
+        page.title.return_value = "Product"
+        product = _product(1)
+        product["designExtension"] = {"design_pictures": ["https://images.example/card.jpg"]}
+        product["summary"] = "Product summary"
+        product["pricing"] = "$10"
+        product["bought"] = ""
+        data = {
+            "title": "Product", "byline": "Brand", "bullets": [], "description": "",
+            "aplus": "", "price": "$10", "rating": "4.5 out of 5 stars", "reviews": "12",
+            "bought": "", "availability": "In stock", "categories": [],
+            "variants": [], "images": ["https://images.example/gallery.jpg"],
+            "detailsText": "", "directBsr": "", "attributes": [], "html": "",
+        }
+        with (
+            patch.object(amazon_browser_collect, "_load_amazon_detail_content") as load_content,
+            patch.object(amazon_browser_collect, "detail_snapshot", return_value=data),
+        ):
+            succeeded = amazon_browser_collect.enrich_detail(page, product, [], None)
+
+        self.assertTrue(succeeded)
+        load_content.assert_called_once_with(page)
+        self.assertEqual(product["designExtension"]["design_pictures"], [
+            "https://images.example/card.jpg", "https://images.example/gallery.jpg",
+        ])
+
+    def test_captcha_page_skips_lazy_image_loading(self) -> None:
+        page = MagicMock()
+        page.url = "https://www.amazon.com/errors/validateCaptcha"
+        page.title.return_value = "Amazon CAPTCHA"
+        issues: list[dict] = []
+
+        with patch.object(amazon_browser_collect, "_load_amazon_detail_content") as load_content:
+            succeeded = amazon_browser_collect.enrich_detail(page, _product(1), issues, None)
+
+        self.assertFalse(succeeded)
+        self.assertEqual(issues[0]["issue"], "captcha_or_robot_page")
+        load_content.assert_not_called()
+
     def test_detail_audit_only_counts_current_navigation_and_caps_it_at_ten(self) -> None:
         products = [_product(index, detail_status="success") for index in range(12)]
         manager, _ = _playwright_mock()
