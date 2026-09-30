@@ -44,6 +44,14 @@ class ImageModuleContractTests(unittest.TestCase):
         self.assertIn("不生成占位数字或事实标签", prompt)
         self.assertIn("不得猜测或编造数字、单位", prompt)
 
+    def test_dimensions_slot_does_not_invent_unseen_product_views_or_parts(self) -> None:
+        module = load_image_modules(IMAGE_MODULES_CONFIG)[3]
+        prompt = image_prompt(module, "商品标题：三脚商品", "{{product_copy}}", "zh-CN")
+        self.assertIn("锁定输入商品图的原有视角", prompt)
+        self.assertIn("不生成正视、侧视、顶视、背视或其他输入图中未显示的视角", prompt)
+        self.assertIn("不得增减、遮挡或重排支脚", prompt)
+        self.assertIn("不得生成或使用商品的其他视角图", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()
