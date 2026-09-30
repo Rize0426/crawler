@@ -32,14 +32,25 @@ IMAGE_TRANSIENT_RETRY_MAX_DELAY = 60.0
 IMAGE_EDIT_TIMEOUT_SECONDS = 300
 
 
-def load_image_modules(path: Path) -> list[dict[str, str]]:
+IMAGE_MODULE_FIELDS = (
+    "objective",
+    "consumer_question",
+    "layout",
+    "camera",
+    "facts_required",
+    "fallback",
+    "forbidden_elements",
+)
+
+
+def load_image_modules(path: Path) -> list[dict[str, Any]]:
     """从配置文件加载图片槽位，避免在流程代码中写死商品或模块提示。"""
 
     value = json.loads(path.read_text(encoding="utf-8-sig"))
     modules = value.get("modules") if isinstance(value, dict) else None
     if not isinstance(modules, list) or not modules:
         raise ValueError(f"Image module configuration must contain a non-empty modules list: {path}")
-    normalized: list[dict[str, str]] = []
+    normalized: list[dict[str, Any]] = []
     slots: set[str] = set()
     for index, item in enumerate(modules, 1):
         if not isinstance(item, dict):
@@ -48,22 +59,94 @@ def load_image_modules(path: Path) -> list[dict[str, str]]:
         brief = str(item.get("brief") or "").strip()
         if not slot or not brief:
             raise ValueError(f"Image module {index} requires slot and brief: {path}")
+        for field in IMAGE_MODULE_FIELDS:
+            value = item.get(field)
+            if field in {"facts_required", "forbidden_elements"}:
+                if not isinstance(value, list) or not all(str(entry).strip() for entry in value):
+                    raise ValueError(f"Image module {index} requires a non-empty {field} list: {path}")
+            elif not isinstance(value, str) or not value.strip():
+                raise ValueError(f"Image module {index} requires {field}: {path}")
         if slot in slots:
             raise ValueError(f"Duplicate image module slot {slot!r}: {path}")
         slots.add(slot)
-        normalized.append({"slot": slot, "brief": brief})
+        normalized.append(
+            {
+                "slot": slot,
+                "brief": brief,
+                **{
+                    field: ([str(entry).strip() for entry in item[field]] if field in {"facts_required", "forbidden_elements"} else str(item[field]).strip())
+                    for field in IMAGE_MODULE_FIELDS
+                },
+            }
+        )
     return normalized
 
 
+def _module_contract(module: dict[str, Any] | str) -> tuple[str, str]:
+    """Return a stable slot label and its high-priority visual contract.
+
+    ``str`` remains accepted for old callers/tests; configured generation paths
+    pass the complete module object loaded from ``image_modules.json``.
+    """
+
+    if isinstance(module, str):
+        return module.strip(), f"本次单张图片生成主题：{module.strip()}"
+    slot = str(module.get("slot") or "").strip()
+    brief = str(module.get("brief") or slot).strip()
+    if not slot:
+        raise ValueError("Image module requires slot")
+    facts = "；".join(str(value).strip() for value in module.get("facts_required", []) if str(value).strip())
+    forbidden = "；".join(str(value).strip() for value in module.get("forbidden_elements", []) if str(value).strip())
+    contract = (
+        "【最高优先级：本槽位任务合同】\n"
+        f"槽位：{slot}\n"
+        f"模块名称：{brief}\n"
+        f"唯一任务目标：{str(module.get('objective') or '').strip()}\n"
+        f"消费者问题：{str(module.get('consumer_question') or '').strip()}\n"
+        f"构图规则：{str(module.get('layout') or '').strip()}\n"
+        f"镜头规则：{str(module.get('camera') or '').strip()}\n"
+        f"允许使用的事实字段：{facts or '仅输入商品图可见外观'}\n"
+        f"事实缺失时的替代方案：{str(module.get('fallback') or '').strip()}\n"
+        f"硬性禁止：{forbidden or '不得编造商品事实'}\n"
+        "该合同优先于后续通用模板中的布局建议。只完成本槽位唯一任务，不能把其他槽位的布局、文字机制或装饰带入本图。"
+    )
+    return slot, contract
+
+
+def _module_execution_override(module: dict[str, Any] | str) -> str:
+    """Return a final, slot-specific override after any platform template text."""
+
+    if isinstance(module, str):
+        return ""
+    slot = str(module.get("slot") or "").strip()
+    forbidden = "；".join(str(value).strip() for value in module.get("forbidden_elements", []) if str(value).strip())
+    fallback = str(module.get("fallback") or "").strip()
+    return (
+        "\n【最终执行覆盖：只执行当前槽位】\n"
+        f"当前槽位：{slot}\n"
+        f"当前槽位唯一目标：{str(module.get('objective') or '').strip()}\n"
+        f"当前槽位构图：{str(module.get('layout') or '').strip()}\n"
+        f"当前槽位镜头：{str(module.get('camera') or '').strip()}\n"
+        f"字段缺失时只能采用：{fallback}\n"
+        f"以下元素绝对禁止出现：{forbidden}\n"
+        "即使前面的平台模板提到 Hero、生活场景、卖点、对比、局部放大、标签、图标或其他整组图模块，也不能把它们带入当前槽位，除非当前槽位合同明确允许。"
+    )
+
+
 def image_prompt(
-    module_brief: str,
+    module_brief: dict[str, Any] | str,
     product_copy: str,
     prompt_template: str,
     image_text_language: ImageTextLanguage | str = ImageTextLanguage.EN,
     *,
     external_reference_count: int | None = None,
 ) -> str:
-    """把商品信息 TXT 注入选定语言模板，并追加当前图片主题。"""
+    """把商品信息 TXT 注入选定语言模板，并追加当前图片槽位合同。
+
+    The three text boxes are inserted as the only product-fact source. A slot
+    may use a non-factual visual fallback when fields are absent, but may not
+    invent dimensions, materials, performance, or other claims.
+    """
 
     template = prompt_template.strip()
     missing = [placeholder for placeholder in PROMPT_PLACEHOLDERS if placeholder not in template]
@@ -85,13 +168,13 @@ def image_prompt(
         "Do not create small body-copy paragraphs. If exact legible typesetting is uncertain, omit that phrase instead of rendering broken or pseudo text."
     )
     annotation_quality_instruction = (
-        "标注图形质量约束：局部放大和标注最多 3 处。连接线只能使用连续实线，起点和终点都必须明确贴合对应元素；"
-        "禁止虚线、点线、悬空线段、半截箭头和无归属装饰线。重复图标卡片最多 3 个，必须等大、对齐、居中且互不重叠。"
-        "无法保证完整连接或规整对齐时，直接省略对应装饰。"
+        "标注图形质量约束：所有局部放大、编号、尺寸线和连接线都必须服从本槽位任务合同，不能因为通用模板而添加。"
+        "允许的连接线只能使用连续实线，起点和终点都必须明确贴合对应元素；禁止虚线、点线、悬空线段、半截箭头和无归属装饰线。"
+        "通用模板中的重复图标卡片最多 3 个也不是必选项，合同未要求时不得添加；无法保证完整连接或规整对齐时，直接省略对应装饰。"
         if language == ImageTextLanguage.ZH_CN else
-        "Annotation quality rule: use no more than three callouts. Connector lines must be continuous solid lines with both endpoints clearly attached; "
-        "do not use dashed, dotted, floating, broken, or decorative line fragments. Use at most three repeated icon tiles, all equal-sized, aligned, centered, "
-        "and non-overlapping. Omit decoration when a complete connector or orderly alignment cannot be rendered."
+        "Annotation quality rule: every callout, number, dimension line, and connector must follow the slot contract; do not add it merely because a generic template suggests it. "
+        "Allowed connectors must be continuous solid lines with both endpoints clearly attached; do not use dashed, dotted, floating, broken, or decorative line fragments. "
+        "Repeated icon tiles (even if a generic template allows up to three) are optional and must not be added unless the contract asks for them. Omit decoration when a complete connector or orderly alignment cannot be rendered."
     )
     canvas_instruction = (
         "画布必须按 3:4 竖版构图；商品主体、标题、标签和标注端点均放在中央安全区域，四周保留一致边距。"
@@ -113,12 +196,26 @@ def image_prompt(
             f"本次实际提供 {count} 张外部版式参考图（{external_labels}），它们仅用于版式、配色和信息层级参考。"
             f"不得假设或引用 @图片{count + 2} 及其后的不存在图片，也不得复制外部参考图中的商品主体、文字、标注线或图标。\n"
         )
+    _slot, contract = _module_contract(module_brief)
+    fact_guard = (
+        "事实来源约束：上方三个输入文本框（商品标题、商品名称、商品信息）是唯一文字事实来源。"
+        "文本框明确提供的尺寸、功能、材质、包装、变体等字段必须原样带入并可用于本图；"
+        "缺失字段只能按本槽位合同采用非量化、基于输入图可见外观的替代视觉，不得猜测或编造数字、单位、功效、性能、材质、认证或包装内容。"
+        if language == ImageTextLanguage.ZH_CN else
+        "Fact-source rule: the three input text boxes (title, name, information) are the only factual source."
+        " Explicit dimensions, functions, materials, package contents, and variants may be carried into this image;"
+        " missing fields may only use the slot contract's non-quantitative, visible-appearance fallback. Never invent numbers, units, benefits, performance, materials, certifications, or package contents."
+    )
+    # Put the slot contract before the shared platform template so it cannot be
+    # diluted by generic Hero/feature/layout instructions in that template.
     return (
-        template.replace("{{product_copy}}", str(product_copy or "").strip())
+        f"{contract}\n{fact_guard}\n\n"
+        + template.replace("{{product_copy}}", str(product_copy or "").strip())
         + reference_instruction
-        + f"\n本次单张图片生成主题：{module_brief.strip()}\n"
+        + f"\n本次单张图片生成主题：{_slot}\n"
         + f"图片文案语言：{language.value}。{language_instruction}\n"
         + f"{canvas_instruction}\n{copy_quality_instruction}\n{annotation_quality_instruction}\n"
+        + _module_execution_override(module_brief)
     )
 
 

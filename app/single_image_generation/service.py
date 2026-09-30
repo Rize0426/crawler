@@ -351,7 +351,7 @@ def execute_single_image_job(job_id: UUID) -> None:
                     )
                     if is_product_main
                     else image_prompt(
-                        module["brief"], product_copy, template, job.image_text_language,
+                        module, product_copy, template, job.image_text_language,
                         external_reference_count=len(selected_paths),
                     )
                 )

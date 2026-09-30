@@ -675,7 +675,7 @@ def run_single_image_generation(
             )
             if is_product_main
             else image_prompt(
-                module["brief"], product_copy, prompt_template, language,
+                module, product_copy, prompt_template, language,
                 external_reference_count=len(selected),
             )
         )

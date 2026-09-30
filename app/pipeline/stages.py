@@ -459,7 +459,7 @@ def generate_images(context: PipelineContext) -> StageResult:
         issues: list[ValidationIssue] = []
         for module in modules:
             prompt = image_prompt(
-                module["brief"], product_copy, template, current.image_text_language,
+                module, product_copy, template, current.image_text_language,
                 external_reference_count=len(reference_paths),
             )
             (prompt_dir / f"{module['slot']}.txt").write_text(prompt, encoding="utf-8")
