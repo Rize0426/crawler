@@ -9,17 +9,21 @@ from typing import Any
 from PIL import Image, ImageFilter, ImageStat
 
 
-CLASSIFIER_VERSION = "local-rules-v3"
+CLASSIFIER_VERSION = "local-rules-v4"
 _DIMENSION_PHRASES = (
-    "尺寸图", "尺寸表", "尺码表", "规格图", "规格表", "尺寸标注", "尺寸参数", "规格参数", "测量图", "测量表",
+    "尺寸图", "尺寸表", "尺码表", "尺寸标注", "尺寸参数", "测量图", "测量表",
 )
 _DIMENSION_ENGLISH_PATTERN = re.compile(
-    r"\b(?:dimensions|measurement|measurements|size\s+chart|size\s+table|dimension\s+chart|specification\s+table)\b",
+    r"\b(?:dimensions|measurement|measurements|size\s+chart|size\s+table|dimension\s+chart)\b",
     re.I,
 )
 _DIMENSION_VALUE_PATTERN = re.compile(
-    r"\d+(?:[.,]\d+)?\s*(?:(?:mm|cm|in|inch|inches)(?![a-z])|毫米|厘米|英寸)"
-    r"|\d+(?:[.,]\d+)?\s*[x×*]\s*\d+(?:[.,]\d+)?",
+    r"\d+(?:[.,]\d+)?\s*(?:(?:mm|cm|in|inch|inches)(?![a-z])|毫米|厘米|英寸)",
+    re.I,
+)
+_MARKETING_SIZE_PATTERN = re.compile(r"(?:超大|特大|大)尺寸|\blarge\s+size\b|\boversized\b", re.I)
+_MAIN_FILENAME_PATTERN = re.compile(
+    r"(?:^|[\s_-])main(?:[\s_-]+image)?(?:$|[\s_-])|主图(?!案)",
     re.I,
 )
 _DETAIL_TERMS = ("细节", "特写", "detail", "closeup", "close-up", "macro")
@@ -36,10 +40,14 @@ def _filename_has_dimension_hint(path: Path) -> bool:
 
     stem = path.stem.casefold()
     searchable = re.sub(r"[_-]+", " ", stem)
+    has_measurement = bool(_DIMENSION_VALUE_PATTERN.search(searchable))
+    if _MARKETING_SIZE_PATTERN.search(searchable) and not has_measurement:
+        return False
     return (
         any(phrase in searchable for phrase in _DIMENSION_PHRASES)
+        and "尺寸图案" not in searchable
         or bool(_DIMENSION_ENGLISH_PATTERN.search(searchable))
-        or bool(_DIMENSION_VALUE_PATTERN.search(searchable))
+        or has_measurement
     )
 
 
@@ -88,17 +96,18 @@ def classify_image(path: Path, sku_candidates: list[str] | None = None) -> dict[
     dimension_hint = _filename_has_dimension_hint(path)
     package_hint = any(term in tokens for term in _PACKAGE_TERMS)
     detail_hint = any(term in tokens for term in _DETAIL_TERMS)
+    main_role_hint = bool(_MAIN_FILENAME_PATTERN.search(path.stem.casefold()))
     white_background = brightness >= 0.84 and edge_ratio <= 0.34
     is_subject = not package_hint
     if dimension_hint:
         role = "spec_1_image"
     elif detail_hint or edge_ratio >= 0.42:
         role = "detail"
-    elif white_background:
+    elif main_role_hint:
         role = "main"
     else:
         role = "other"
-    confidence = 0.9 if dimension_hint or package_hint else (0.72 if white_background else 0.55)
+    confidence = 0.9 if dimension_hint or package_hint else (0.85 if main_role_hint else 0.55)
     return {
         "file": str(path.resolve()),
         "width": width,
@@ -118,6 +127,7 @@ def classify_image(path: Path, sku_candidates: list[str] | None = None) -> dict[
             "filename_dimension_hint": dimension_hint,
             "filename_package_hint": package_hint,
             "filename_detail_hint": detail_hint,
+            "filename_main_role_hint": main_role_hint,
             "white_background_hint": white_background,
             "edge_ratio": round(edge_ratio, 4),
         },

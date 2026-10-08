@@ -23,7 +23,7 @@ from app.vision.local_classifier import CLASSIFIER_VERSION, classify_images, sel
 from app.vision.rate_limit import vision_request_slot
 
 
-VISION_SCHEMA_VERSION = 7
+VISION_SCHEMA_VERSION = 8
 IMAGE_COPY_FIELDS = ("image_title", "product_name", "product_info")
 
 # 视觉解析的字段是稳定的内部契约，模型输出的中英文别名会在边界处归一化。
@@ -46,8 +46,6 @@ _FORM_FIELD_ALIASES = {
 _ROLE_ALIASES = {
     "main": "main",
     "main_image": "main",
-    "white_background": "main",
-    "white_bg": "main",
     "主图": "main",
     "白底主图": "main",
     "size_chart": "spec_1_image",
@@ -202,7 +200,10 @@ def _analysis_prompt(image_names: list[str], txt_text: str, sku_candidates: list
         "你是商品目录视觉解析器。请同时分析同一商品目录中的全部图片和商品 TXT 内容，"
         "只根据图片可见内容与 TXT 明文提取，不要臆造品牌、材质、尺寸、认证、数量或不可见功能。"
         "图片角色必须从 main_image、size_chart_images、detail_images、excluded_style_references 中选择："
-        "main_image 仅用于明确标记为商品主图的图片（通常是纯白背景且无遮挡的商品主图）；"
+        "main_image 用于视觉上符合商品主图标准的图片：纯白背景、无任何可见文字/水印/图标/尺寸线、"
+        "只展示单一商品主体且无遮挡。必须根据图片内容识别，不要求文件名含 main 或主图；即使文件名是 source-004.jpg"
+        "也要把符合上述条件的图片标记为 main_image，并设置 white_background=true、has_visible_text=false、"
+        "single_product_subject=true；"
         "如果没有明确主图，main_image 必须返回 null，不得把 detail_images 中的白底图、正视图或第一张图顶替为主图。"
         "size_chart_images 只允许用于清晰包含"
         "具体数值与明确测量单位的图片（如 211.4 mm、12 cm、4 in）。测量标尺、尺寸标注线和尺码参数表"
@@ -213,7 +214,10 @@ def _analysis_prompt(image_names: list[str], txt_text: str, sku_candidates: list
         "不得进入最终商品图片列表。white_background 和 front_view 只作为审计元数据返回，不参与替代主图。"
         "保持每张输入图片的 file 字段为输入文件名或 1 开始的序号。每张图片都必须返回 sku_labels 数组；"
         "只能逐字使用下方 SKU 候选中的完整编码，可以多选，无法确认或候选为空时返回空数组，禁止生成或改写编码。"
-        "每张图片还必须返回 is_dimension_image、dimension_evidence_type 和 dimension_evidence_text；"
+        "每张图片还必须返回 has_visible_text、single_product_subject、is_dimension_image、"
+        "dimension_evidence_type 和 dimension_evidence_text；"
+        "has_visible_text 只要看见标题、卖点、颜色名称、水印、图标文字或尺寸数字就必须为 true。"
+        "single_product_subject 只有在画面只展示一个无遮挡商品主体时才可为 true。"
         "dimension_evidence_type 只能是 measurement、size_table、ruler、none 之一。"
         "dimension_evidence_text 必须逐字抄录图片中可见的尺寸证据（包括数值和 mm/cm/in/inch/毫米/厘米/英寸等单位；"
         "尺码表单位在表头时连同表头一起抄录），禁止概括、翻译或补写；没有这类原文证据时必须返回空字符串并将类型设为 none。"
@@ -225,7 +229,8 @@ def _analysis_prompt(image_names: list[str], txt_text: str, sku_candidates: list
         "只返回一个 JSON 对象，不要 Markdown 代码块，结构必须为："
         '{"same_subject":true,"main_image":1,"size_chart_images":[2],'
         '"detail_images":[3],"excluded_style_references":[4],'
-        '"images":[{"file":"...","role":"main_image","sku_labels":[],"is_dimension_image":false,'
+        '"images":[{"file":"...","role":"main_image","sku_labels":[],"has_visible_text":false,'
+        '"single_product_subject":true,"is_dimension_image":false,'
         '"dimension_evidence_type":"none","dimension_evidence_text":"",'
         '"white_background":true,"front_view":true,"confidence":0.0}],'
         '"form_data":{"product_name":"","category":"","specifications":"",'
@@ -386,6 +391,21 @@ def _normalize_analysis(
         dimension_evidence_text = (
             raw_dimension_evidence.strip() if isinstance(raw_dimension_evidence, str) else ""
         )
+        has_visible_text = item.get("has_visible_text") if isinstance(item.get("has_visible_text"), bool) else None
+        single_product_subject = (
+            item.get("single_product_subject")
+            if isinstance(item.get("single_product_subject"), bool) else None
+        )
+        white_background = (
+            item.get("white_background")
+            if isinstance(item.get("white_background"), bool) else None
+        )
+        # 视觉分类阶段保证 main 的语义：模型显式报告有字或多主体时，不能仅凭顶层候选覆盖为主图。
+        if role == "main" and (has_visible_text is True or single_product_subject is False):
+            role = "detail"
+            normalization_warnings.append(
+                f"模型将 {path.name} 标为主图但视觉证据显示存在文字或多主体，已归入详情图"
+            )
         # 尺寸图采用失败关闭策略：旧响应或模型角色判断缺少可审计原文证据时一律回到详情图。
         if role == "spec_1_image" and not _has_auditable_dimension_evidence(dimension_evidence_text):
             role = "detail"
@@ -412,7 +432,9 @@ def _normalize_analysis(
             "dimension_evidence_type": dimension_evidence_type or None,
             "dimension_evidence_text": dimension_evidence_text or None,
             "is_style_reference": role == "style_reference" or bool(item.get("is_style_reference")),
-            "white_background": bool(item.get("white_background", False)),
+            "white_background": white_background is True,
+            "has_visible_text": has_visible_text,
+            "single_product_subject": single_product_subject,
             "front_view": bool(item.get("front_view", False)),
             "confidence": confidence,
             "source": "image_api",
@@ -436,6 +458,22 @@ def _normalize_analysis(
     main = next((item for item in normalized_images if item["role"] == "main"), None)
     warnings = [str(item) for item in value.get("warnings", []) if str(item).strip()] if isinstance(value.get("warnings"), list) else []
     warnings.extend(normalization_warnings)
+    if main is None:
+        # 视觉分类边界可把“白底 + 无字 + 单一主体”的完整证据归一化为 main；
+        # 下游排序和导出仍然只消费 role=main，不再自行读取白底属性。
+        main = next((
+            item for item in normalized_images
+            if item["role"] in {"detail", "other"}
+            and item["white_background"] is True
+            and item["has_visible_text"] is False
+            and item["single_product_subject"] is True
+        ), None)
+        if main is not None:
+            main["role"] = "main"
+            main["category"] = "main_image"
+            main["is_dimension_image"] = False
+            main["visual_main_evidence"] = "white_background_no_text_single_product"
+            warnings.append("视觉证据确认白底无字单一商品主图，已归一化为 role=main")
     if main is None:
         warnings.append("未检测到明确 role=main 的商品主图，主图保持为空并需人工复核")
     size_chart = [item["file"] for item in normalized_images if item["role"] == "spec_1_image"]

@@ -127,10 +127,18 @@ def _asset_values(image_results: list[dict[str, Any]], asset_bundle: dict[str, A
     if asset_bundle:
         main_asset = asset_bundle.get("main") or {}
         aggregated = list(asset_bundle.get("detail_images") or asset_bundle.get("banner_images") or [])
-        main = str(asset_bundle.get("aggregated_main") or "")
-        if not main and main_asset.get("ok") and main_asset.get("role") == "main":
-            main = str(main_asset.get("public_url") or main_asset.get("local_path") or "")
         input_assets = list(asset_bundle.get("all_input_assets") or asset_bundle.get("input_assets") or [])
+        main = ""
+        if main_asset.get("ok") and main_asset.get("role") == "main":
+            main = str(main_asset.get("public_url") or main_asset.get("local_path") or "")
+        if not main:
+            explicit_main = next((
+                item for item in input_assets
+                if item.get("ok") and item.get("role") == "main"
+                and (item.get("public_url") or item.get("local_path"))
+            ), None)
+            if explicit_main is not None:
+                main = str(explicit_main.get("public_url") or explicit_main.get("local_path") or "")
         excluded_roles = {"sku", "spec_1_image", "spec_2_image", "spec_3_image", "style_reference"}
         details = aggregated or [
             item.get("public_url") or item.get("local_path")
@@ -139,6 +147,15 @@ def _asset_values(image_results: list[dict[str, Any]], asset_bundle: dict[str, A
             and item.get("role") not in excluded_roles
             and (item.get("public_url") or item.get("local_path"))
         ]
+        ordered_details: list[str] = []
+        seen_details: set[str] = set()
+        for value in ([main] if main else []) + details:
+            url = str(value or "").strip()
+            if not url or url in seen_details:
+                continue
+            seen_details.add(url)
+            ordered_details.append(url)
+        details = ordered_details
         spec_role_indexes = {"spec_1_image": 1, "spec_2_image": 2, "spec_3_image": 3}
         for item in input_assets:
             sku_id = str(item.get("sku_id") or "")

@@ -55,6 +55,10 @@ Image order suggestion:
             root = Path(directory)
             paths = [
                 root / "大尺寸浮雕细节.jpg",
+                root / "大尺寸图案细节.jpg",
+                root / "大尺寸图片展示.jpg",
+                root / "200x300.jpg",
+                root / "规格图-材质说明.jpg",
                 root / "商品尺寸图.png",
                 root / "产品-211.4mm-x-89.1mm.jpg",
                 root / "产品211.4毫米尺寸.jpg",
@@ -65,11 +69,37 @@ Image order suggestion:
 
         self.assertEqual(images[0]["role"], "detail")
         self.assertFalse(images[0]["is_dimension_image"])
+        self.assertEqual(images[1]["role"], "detail")
+        self.assertFalse(images[1]["is_dimension_image"])
+        self.assertEqual(images[2]["role"], "other")
+        self.assertFalse(images[2]["is_dimension_image"])
+        self.assertEqual(images[3]["role"], "other")
+        self.assertFalse(images[3]["is_dimension_image"])
+        self.assertEqual(images[4]["role"], "other")
+        self.assertFalse(images[4]["is_dimension_image"])
         self.assertEqual(
-            [item["role"] for item in images[1:]],
+            [item["role"] for item in images[5:]],
             ["spec_1_image", "spec_1_image", "spec_1_image"],
         )
-        self.assertTrue(all(item["is_dimension_image"] for item in images[1:]))
+        self.assertTrue(all(item["is_dimension_image"] for item in images[5:]))
+
+    def test_local_main_role_uses_explicit_filename_not_white_pixels(self) -> None:
+        """本地降级仅从明确主图文件名产生 main，白底像素只保留为审计信号。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            white_detail = root / "white-background-detail.jpg"
+            explicit_main = root / "商品主图.jpg"
+            Image.new("RGB", (320, 240), "white").save(white_detail)
+            Image.new("RGB", (320, 240), "gray").save(explicit_main)
+            detail_result = classify_image(white_detail)
+            main_result = classify_image(explicit_main)
+
+        self.assertEqual(detail_result["role"], "detail")
+        self.assertTrue(detail_result["signals"]["white_background_hint"])
+        self.assertFalse(detail_result["signals"]["filename_main_role_hint"])
+        self.assertEqual(main_result["role"], "main")
+        self.assertTrue(main_result["signals"]["filename_main_role_hint"])
 
     def test_local_classifier_matches_only_filename_sku_candidates(self) -> None:
         """本地分类只从文件名命中候选 SKU，未知编码保持空标签。"""
@@ -258,6 +288,11 @@ Image order suggestion:
         self.assertIn("dimension_evidence_type", prompt)
         self.assertIn("dimension_evidence_text", prompt)
         self.assertIn("逐字抄录图片中可见的尺寸证据", prompt)
+        self.assertIn("纯白背景、无任何可见文字/水印/图标/尺寸线", prompt)
+        self.assertIn("不要求文件名含 main 或主图", prompt)
+        self.assertIn("source-004.jpg", prompt)
+        self.assertIn("has_visible_text", prompt)
+        self.assertIn("single_product_subject", prompt)
         self.assertIn('SKU 候选（只能原样返回）：["SKU-A", "SKU-B"]', prompt)
         self.assertIn("sku_labels", prompt)
 
@@ -384,29 +419,162 @@ Image order suggestion:
         self.assertTrue(any("未检测到明确 role=main" in warning for warning in result["warnings"]))
         self.assertTrue(result["requires_review"])
 
+    def test_multi_image_analysis_does_not_alias_white_background_role_to_main(self) -> None:
+        """模型返回 white_background 角色时不得绕过 role=main 合同。"""
+
+        response = {
+            "output_text": json.dumps({
+                "images": [
+                    {
+                        "file": 1, "role": "white_background", "white_background": True,
+                        "front_view": True, "confidence": 0.98,
+                    },
+                ],
+            }),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "white-detail.jpg"
+            Image.new("RGB", (320, 240), "white").save(path)
+            with patch.object(vision_module, "http_json", return_value=response), patch.object(
+                vision_module, "vision_request_slot", return_value=nullcontext()
+            ):
+                result = analyze_product_images(
+                    [path],
+                    {"AIHUB_IMAGE_BASE_URL": "https://images.example/v1", "AIHUB_IMAGE_API_KEY": "image-key"},
+                )
+
+        self.assertIsNone(result["main_image"])
+        self.assertEqual(result["images"][0]["role"], "other")
+        self.assertEqual(result["detail_images"], [str(path.resolve())])
+
+    def test_visual_evidence_promotes_only_clean_white_product_to_main_role(self) -> None:
+        """视觉分类可写入 main，但带字白底详情图不能参与主图竞争。"""
+
+        response = {
+            "output_text": json.dumps({
+                "images": [
+                    {
+                        "file": 1, "role": "detail_images", "white_background": True,
+                        "has_visible_text": True, "single_product_subject": True,
+                        "front_view": True, "confidence": 0.98,
+                    },
+                    {
+                        "file": 2, "role": "detail_images", "white_background": True,
+                        "has_visible_text": False, "single_product_subject": True,
+                        "front_view": True, "confidence": 0.96,
+                    },
+                ],
+            }),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = [root / "source-003.jpg", root / "source-004.jpg"]
+            for path in paths:
+                Image.new("RGB", (320, 240), "white").save(path)
+            with patch.object(vision_module, "http_json", return_value=response), patch.object(
+                vision_module, "vision_request_slot", return_value=nullcontext()
+            ):
+                result = analyze_product_images(
+                    paths,
+                    {"AIHUB_IMAGE_BASE_URL": "https://images.example/v1", "AIHUB_IMAGE_API_KEY": "image-key"},
+                )
+
+        self.assertEqual(Path(result["main_image"]).name, "source-004.jpg")
+        self.assertEqual(result["images"][1]["role"], "main")
+        self.assertEqual(
+            result["images"][1]["visual_main_evidence"],
+            "white_background_no_text_single_product",
+        )
+        self.assertEqual([Path(item).name for item in result["detail_images"]], ["source-003.jpg"])
+        self.assertTrue(any("已归一化为 role=main" in warning for warning in result["warnings"]))
+
+    def test_top_level_main_candidate_with_visible_text_is_rejected(self) -> None:
+        """顶层 main 候选不能覆盖明细中的带字证据。"""
+
+        response = {
+            "output_text": json.dumps({
+                "main_image": 1,
+                "detail_images": [2],
+                "images": [
+                    {
+                        "file": 1, "role": "detail_images", "white_background": True,
+                        "has_visible_text": True, "single_product_subject": True,
+                        "front_view": True, "confidence": 0.98,
+                    },
+                    {"file": 2, "role": "detail_images", "confidence": 0.9},
+                ],
+            }),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = [root / "source-003.jpg", root / "detail.jpg"]
+            for path in paths:
+                Image.new("RGB", (320, 240), "white").save(path)
+            with patch.object(vision_module, "http_json", return_value=response), patch.object(
+                vision_module, "vision_request_slot", return_value=nullcontext()
+            ):
+                result = analyze_product_images(
+                    paths,
+                    {"AIHUB_IMAGE_BASE_URL": "https://images.example/v1", "AIHUB_IMAGE_API_KEY": "image-key"},
+                )
+
+        self.assertIsNone(result["main_image"])
+        self.assertEqual([Path(item).name for item in result["detail_images"]], ["source-003.jpg", "detail.jpg"])
+        self.assertTrue(any("存在文字或多主体" in warning for warning in result["warnings"]))
+
+    def test_visual_main_evidence_requires_boolean_white_background(self) -> None:
+        """字符串 white_background 值不得被 Python 真值规则误升为主图。"""
+
+        response = {
+            "output_text": json.dumps({
+                "images": [{
+                    "file": 1, "role": "detail_images", "white_background": "false",
+                    "has_visible_text": False, "single_product_subject": True,
+                    "confidence": 0.95,
+                }],
+            }),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "source-003.jpg"
+            Image.new("RGB", (320, 240), "white").save(path)
+            with patch.object(vision_module, "http_json", return_value=response), patch.object(
+                vision_module, "vision_request_slot", return_value=nullcontext()
+            ):
+                result = analyze_product_images(
+                    [path],
+                    {"AIHUB_IMAGE_BASE_URL": "https://images.example/v1", "AIHUB_IMAGE_API_KEY": "image-key"},
+                )
+
+        self.assertIsNone(result["main_image"])
+        self.assertFalse(result["images"][0]["white_background"])
+        self.assertEqual(result["images"][0]["role"], "detail")
+
     def test_multi_image_analysis_falls_back_to_local_roles(self) -> None:
         """主备视觉请求失败时应保留 TXT 字段并排除文件名标记的风格图。"""
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            main = root / "暗色商品.jpg"
+            product = root / "暗色商品.jpg"
             style = root / "style-reference.jpg"
             size = root / "商品尺寸图.png"
-            Image.new("RGB", (320, 240), "black").save(main)
+            Image.new("RGB", (320, 240), "black").save(product)
             Image.new("RGB", (320, 240), "gray").save(style)
             Image.new("RGB", (320, 240), "white").save(size)
             with patch.object(vision_module, "http_json", side_effect=RuntimeError("upstream down")), patch.object(
                 vision_module, "vision_request_slot", return_value=nullcontext()
             ):
                 result = analyze_product_images(
-                    [main, style, size],
+                    [product, style, size],
                     {"AIHUB_IMAGE_BASE_URL": "https://images.example/v1", "AIHUB_IMAGE_API_KEY": "image-key", "AIHUB_VISION_RETRIES": "0"},
                     txt_content="商品名称：降级商品\n卖点1：防漏\n",
                 )
         self.assertEqual(result["provider"], "local_rules")
-        self.assertEqual(Path(result["main_image"]).name, "暗色商品.jpg")
+        self.assertIsNone(result["main_image"])
+        self.assertIn(str(product.resolve()), result["detail_images"])
+        self.assertEqual([Path(item).name for item in result["size_chart_images"]], ["商品尺寸图.png"])
         self.assertEqual([Path(item).name for item in result["excluded_style_references"]], ["style-reference.jpg"])
         self.assertNotIn(str(style.resolve()), result["detail_images"])
+        self.assertTrue(any("未检测到明确 role=main" in warning for warning in result["warnings"]))
         self.assertEqual(result["form_data"]["product_name"], "降级商品")
         self.assertEqual(result["form_data"]["selling_points"], ["防漏"])
 

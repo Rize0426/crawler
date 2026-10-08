@@ -883,6 +883,25 @@ class PipelineLogicTests(unittest.TestCase):
 
         self.assertEqual(assets["main"], main_url)
 
+    def test_legacy_excel_ignores_stale_aggregated_main_without_main_role(self) -> None:
+        """旧缓存中的 aggregated_main 不得覆盖可追溯的 role=main 资产。"""
+
+        stale_detail = "https://cdn.example/stale-white-detail.jpg"
+        explicit_main = "https://cdn.example/explicit-main.jpg"
+        assets = _asset_values([], {
+            "public_access_complete": True,
+            "aggregated_main": stale_detail,
+            "main": {"ok": True, "role": "main", "public_url": explicit_main},
+            "detail_images": [stale_detail, explicit_main, explicit_main],
+            "all_input_assets": [
+                {"ok": True, "role": "detail", "public_url": stale_detail},
+                {"ok": True, "role": "main", "public_url": explicit_main},
+            ],
+        })
+
+        self.assertEqual(assets["main"], explicit_main)
+        self.assertEqual(assets["details"], [explicit_main, stale_detail])
+
     def test_legacy_excel_uses_inline_sku_image_only_when_selected(self) -> None:
         """资产映射缺失时只为显式勾选的 SKU 使用行内图片。"""
 
@@ -908,6 +927,10 @@ class PipelineLogicTests(unittest.TestCase):
         asset_bundle = {
             "public_access_complete": True,
             "aggregated_main": "https://cdn.example/main.jpg",
+            "main": {
+                "ok": True, "role": "main",
+                "public_url": "https://cdn.example/main.jpg",
+            },
             "detail_images": ["https://cdn.example/detail.jpg"],
             "input_assets": [],
         }
