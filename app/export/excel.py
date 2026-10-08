@@ -115,23 +115,50 @@ def write_review_excel(
 def _asset_values(image_results: list[dict[str, Any]], asset_bundle: dict[str, Any] | None) -> dict[str, Any]:
     """根据 OSS 结果或本地结果选择写入模板的图片地址。"""
 
+    sku_by_id: dict[str, str] = {}
+    spec_images_by_sku: dict[str, dict[int, str]] = {}
+    spec_requested_by_sku: dict[str, set[int]] = {}
     if asset_bundle:
         main_asset = asset_bundle.get("main") or {}
         aggregated = list(asset_bundle.get("detail_images") or asset_bundle.get("banner_images") or [])
         main = asset_bundle.get("aggregated_main") or (aggregated[0] if aggregated else "")
         if not main and main_asset.get("ok"):
             main = main_asset.get("public_url") or main_asset.get("local_path")
+        input_assets = list(asset_bundle.get("all_input_assets") or asset_bundle.get("input_assets") or [])
+        excluded_roles = {"sku", "spec_1_image", "spec_2_image", "spec_3_image", "style_reference"}
         details = aggregated or [
             item.get("public_url") or item.get("local_path")
-            for item in [*(asset_bundle.get("all_input_assets") or asset_bundle.get("input_assets") or []), *(asset_bundle.get("details") or [])]
-            if item.get("ok") and (item.get("public_url") or item.get("local_path"))
+            for item in [*input_assets, *(asset_bundle.get("details") or [])]
+            if item.get("ok")
+            and item.get("role") not in excluded_roles
+            and (item.get("public_url") or item.get("local_path"))
         ]
+        spec_role_indexes = {"spec_1_image": 1, "spec_2_image": 2, "spec_3_image": 3}
+        for item in input_assets:
+            sku_id = str(item.get("sku_id") or "")
+            role = str(item.get("role") or "")
+            if not sku_id:
+                continue
+            if role == "sku" and item.get("ok") and item.get("public_url"):
+                sku_by_id[sku_id] = str(item["public_url"])
+            spec_index = spec_role_indexes.get(role)
+            if spec_index is None:
+                continue
+            spec_requested_by_sku.setdefault(sku_id, set()).add(spec_index)
+            if item.get("ok") and item.get("public_url"):
+                spec_images_by_sku.setdefault(sku_id, {})[spec_index] = str(item["public_url"])
     else:
         main = str(SEED_IMAGE.resolve())
         details = [item.get("output") for item in image_results if item.get("ok") and item.get("output")]
     if not details:
         details = [str(path.resolve()) for path in REFERENCE_IMAGES]
-    return {"main": main, "details": details}
+    return {
+        "main": main,
+        "details": details,
+        "sku_by_id": sku_by_id,
+        "spec_images_by_sku": spec_images_by_sku,
+        "spec_requested_by_sku": spec_requested_by_sku,
+    }
 
 
 def _validate_row(row: dict[str, Any], required: list[str], *, public_assets: bool) -> list[str]:
@@ -206,6 +233,18 @@ def write_import_draft(
         row_number = start_row + offset
         _copy_row_style(sheet, style_source, row_number, max_column)
         detail_images = ",".join(str(item) for item in assets["details"] if item)
+        sku_id = str(sku.get("id") or "")
+        spec_values = {index: sku.get(f"spec_{index}", "") for index in (1, 2, 3)}
+        mapped_spec_images = assets["spec_images_by_sku"].get(sku_id, {})
+        spec_images = {
+            index: (
+                mapped_spec_images.get(index) or sku.get(f"spec_{index}_image", "")
+                if spec_values[index] not in (None, "") else ""
+            )
+            for index in (1, 2, 3)
+        }
+        upload_sku_image = sku.get("upload_sku_image") is True
+        sku_image = assets["sku_by_id"].get(sku_id, "") if upload_sku_image else ""
         values = {
             "spu": product_facts.get("spu", ""),
             "title": str(listing.get("title") or "")[:150],
@@ -213,14 +252,14 @@ def write_import_draft(
             "main_image": assets["main"],
             "weight_kg": product_facts.get("weight_kg"),
             "package_dimensions_cm": product_facts.get("package_dimensions_cm", ""),
-            "spec_1": sku.get("spec_1", ""),
-            "spec_1_image": sku.get("spec_1_image", assets["main"]),
-            "spec_2": sku.get("spec_2", ""),
-            "spec_2_image": sku.get("spec_2_image", ""),
-            "spec_3": sku.get("spec_3", ""),
-            "spec_3_image": sku.get("spec_3_image", ""),
+            "spec_1": spec_values[1],
+            "spec_1_image": spec_images[1],
+            "spec_2": spec_values[2],
+            "spec_2_image": spec_images[2],
+            "spec_3": spec_values[3],
+            "spec_3_image": spec_images[3],
             "sku": sku.get("sku", ""),
-            "sku_image": sku.get("sku_image", assets["main"]),
+            "sku_image": sku_image,
             "price": sku.get("price"),
             "inventory": sku.get("inventory"),
             "carousel_images": detail_images,
@@ -231,6 +270,14 @@ def write_import_draft(
             "dangerous_goods_code": product_facts.get("dangerous_goods_code"),
         }
         blockers = _validate_row(values, required, public_assets=public_assets)
+        if upload_sku_image and not sku_image:
+            blockers.append("sku_image:selected_but_unavailable")
+        requested_specs = assets["spec_requested_by_sku"].get(sku_id, set())
+        blockers.extend(
+            f"spec_{index}_image:selected_but_unavailable"
+            for index in requested_specs
+            if spec_values[index] not in (None, "") and not spec_images[index]
+        )
         all_blockers.extend(f"row {row_number}: {blocker}" for blocker in blockers)
         for field, column in columns.items():
             sheet.cell(row_number, column, values.get(field, ""))

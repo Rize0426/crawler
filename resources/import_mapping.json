@@ -36,7 +36,6 @@
     "weight_kg",
     "package_dimensions_cm",
     "sku",
-    "sku_image",
     "price",
     "inventory",
     "carousel_images",

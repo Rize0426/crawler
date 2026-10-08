@@ -23,7 +23,7 @@ from app.vision.local_classifier import CLASSIFIER_VERSION, classify_images, sel
 from app.vision.rate_limit import vision_request_slot
 
 
-VISION_SCHEMA_VERSION = 5
+VISION_SCHEMA_VERSION = 6
 IMAGE_COPY_FIELDS = ("image_title", "product_name", "product_info")
 
 # 视觉解析的字段是稳定的内部契约，模型输出的中英文别名会在边界处归一化。
@@ -50,12 +50,14 @@ _ROLE_ALIASES = {
     "white_bg": "main",
     "主图": "main",
     "白底主图": "main",
-    "size_chart": "spec_2_image",
-    "size_chart_image": "spec_2_image",
-    "size_chart_images": "spec_2_image",
-    "spec_2_image": "spec_2_image",
-    "尺寸图": "spec_2_image",
-    "规格图": "spec_2_image",
+    "size_chart": "spec_1_image",
+    "size_chart_image": "spec_1_image",
+    "size_chart_images": "spec_1_image",
+    "spec_1_image": "spec_1_image",
+    # 旧视觉模型曾把尺寸图标为规格 2；导入边界统一迁移到规格 1。
+    "spec_2_image": "spec_1_image",
+    "尺寸图": "spec_1_image",
+    "规格图": "spec_1_image",
     "detail": "detail",
     "detail_image": "detail",
     "detail_images": "detail",
@@ -151,19 +153,39 @@ def _filename_marked_front_view(path: Path) -> bool:
     return any(marker in tokens for marker in _FRONT_VIEW_MARKERS)
 
 
-def _analysis_prompt(image_names: list[str], txt_text: str) -> str:
+def _normalize_sku_candidates(sku_candidates: list[str] | None) -> list[str]:
+    """清理视觉分类可使用的 SKU 候选，并保留草稿中的原始编码。"""
+
+    return list(dict.fromkeys(
+        str(candidate).strip() for candidate in (sku_candidates or []) if str(candidate).strip()
+    ))
+
+
+def _normalize_sku_labels(value: Any, sku_candidates: list[str]) -> list[str]:
+    """只接受模型从候选清单逐字返回的 SKU 编码。"""
+
+    labels = value if isinstance(value, list) else ([value] if isinstance(value, str) else [])
+    allowed = set(sku_candidates)
+    return list(dict.fromkeys(
+        str(label).strip() for label in labels
+        if str(label).strip() in allowed
+    ))
+
+
+def _analysis_prompt(image_names: list[str], txt_text: str, sku_candidates: list[str]) -> str:
     """生成多图分类与表单提取提示词；不修改任何生图提示词模板。"""
 
     names = ", ".join(f"{index + 1}:{name}" for index, name in enumerate(image_names))
     return (
         "你是商品目录视觉解析器。请同时分析同一商品目录中的全部图片和商品 TXT 内容，"
         "只根据图片可见内容与 TXT 明文提取，不要臆造品牌、材质、尺寸、认证、数量或不可见功能。"
-        "图片角色必须从 main_image、size_chart_images、detail_images、excluded_style_references 中选择："
-        "main_image 仅用于纯白背景且无遮挡的商品主图；size_chart_images 用于含测量标尺、尺码参数表、"
+        "图片角色必须从 main_image、spec_1_image、detail_images、excluded_style_references 中选择："
+        "main_image 仅用于纯白背景且无遮挡的商品主图；spec_1_image 用于含测量标尺、尺码参数表、"
         "cm/inch/Size 或表格的图片；detail_images 为其余商品展示/细节图；excluded_style_references 是风格参考图，"
         "不得进入最终商品图片列表。若没有纯白主图，请将最接近正视角的图片标记为 main_image，"
         "并设置 white_background=false、front_view=true；若仍无法判断则按输入顺序选择第一张。"
-        "保持每张输入图片的 file 字段为输入文件名或 1 开始的序号。"
+        "保持每张输入图片的 file 字段为输入文件名或 1 开始的序号。每张图片都必须返回 sku_labels 数组；"
+        "只能逐字使用下方 SKU 候选中的完整编码，可以多选，无法确认或候选为空时返回空数组，禁止生成或改写编码。"
         "商品表单字段必须放在 form_data 中，键名使用 product_name、category、specifications、"
         "material、selling_points、description、core_keyword；缺失字段返回空字符串或空数组。"
         "如果 TXT 同时包含 Amazon listing asset guide、Image order suggestion 或交付文件说明，"
@@ -172,11 +194,12 @@ def _analysis_prompt(image_names: list[str], txt_text: str) -> str:
         "只返回一个 JSON 对象，不要 Markdown 代码块，结构必须为："
         '{"same_subject":true,"main_image":1,"size_chart_images":[2],'
         '"detail_images":[3],"excluded_style_references":[4],'
-        '"images":[{"file":"...","role":"main_image",'
+        '"images":[{"file":"...","role":"main_image","sku_labels":[], '
         '"white_background":true,"front_view":true,"confidence":0.0}],'
         '"form_data":{"product_name":"","category":"","specifications":"",'
         '"material":"","selling_points":[],"description":"","core_keyword":""},'
         '"warnings":[]}。\n'
+        f"SKU 候选（只能原样返回）：{json.dumps(sku_candidates, ensure_ascii=False)}\n"
         f"输入图片（按序号）：{names}\n"
         f"商品 TXT 内容：\n{txt_text}"
     )
@@ -226,10 +249,13 @@ def _normalize_form_data(value: Any, txt_text: str = "") -> dict[str, Any]:
     return normalized
 
 
-def _local_analysis(paths: list[Path], txt_text: str, warning: str | None = None) -> dict[str, Any]:
+def _local_analysis(
+    paths: list[Path], txt_text: str, warning: str | None = None,
+    sku_candidates: list[str] | None = None,
+) -> dict[str, Any]:
     """API 不可用时使用本地规则，并输出与云端相同的图片分组字段。"""
 
-    result = classify_images(paths)
+    result = classify_images(paths, sku_candidates)
     images = list(result.get("images") or [])
     style_indices: set[int] = set()
     for index, path in enumerate(paths, 1):
@@ -237,6 +263,8 @@ def _local_analysis(paths: list[Path], txt_text: str, warning: str | None = None
             style_indices.add(index)
             if index <= len(images):
                 images[index - 1]["role"] = "style_reference"
+                images[index - 1]["category"] = "excluded_style_references"
+                images[index - 1]["is_dimension_image"] = False
                 images[index - 1]["is_style_reference"] = True
     main_candidates = [
         item for index, item in enumerate(images, 1)
@@ -255,12 +283,14 @@ def _local_analysis(paths: list[Path], txt_text: str, warning: str | None = None
                 index for index in range(1, len(paths) + 1)
                 if index not in style_indices
                 and index <= len(images)
-                and images[index - 1].get("role") != "spec_2_image"
+                and images[index - 1].get("role") != "spec_1_image"
             ),
             None,
         )
         if fallback_index is not None and fallback_index <= len(images):
             images[fallback_index - 1]["role"] = "main"
+            images[fallback_index - 1]["category"] = "main_image"
+            images[fallback_index - 1]["is_dimension_image"] = False
             images[fallback_index - 1]["fallback_main"] = True
             main = images[fallback_index - 1]
             result.setdefault("warnings", []).append(
@@ -268,7 +298,7 @@ def _local_analysis(paths: list[Path], txt_text: str, warning: str | None = None
             )
     size_chart = [
         item["file"] for index, item in enumerate(images, 1)
-        if item.get("role") == "spec_2_image" and index not in style_indices
+        if item.get("role") == "spec_1_image" and index not in style_indices
     ]
     details = [
         item["file"] for index, item in enumerate(images, 1)
@@ -298,7 +328,10 @@ def _local_analysis(paths: list[Path], txt_text: str, warning: str | None = None
     return result
 
 
-def _normalize_analysis(value: dict[str, Any], paths: list[Path], txt_text: str, model: str, response: dict[str, Any], attempts: list[dict[str, Any]]) -> dict[str, Any]:
+def _normalize_analysis(
+    value: dict[str, Any], paths: list[Path], txt_text: str, model: str,
+    response: dict[str, Any], attempts: list[dict[str, Any]], sku_candidates: list[str],
+) -> dict[str, Any]:
     """校验并归一化视觉模型结果，确保图片路径只来自输入目录。"""
 
     raw_images = value.get("images") if isinstance(value.get("images"), list) else []
@@ -322,10 +355,14 @@ def _normalize_analysis(value: dict[str, Any], paths: list[Path], txt_text: str,
             if candidate is not None:
                 if role == "main" and explicit_main_path is None:
                     explicit_main_path = candidate
-                grouped_images.append(item)
+                detailed = next((
+                    raw for raw in raw_images
+                    if _image_entry_for_path(raw, paths)[0] == candidate
+                ), {})
+                grouped_images.append({**detailed, **item})
 
     add_group(value.get("main_image"), "main", single=True)
-    add_group(value.get("size_chart_images"), "spec_2_image")
+    add_group(value.get("size_chart_images"), "spec_1_image")
     add_group(value.get("detail_images"), "detail")
     add_group(
         value.get("excluded_style_references", value.get("style_reference_images")),
@@ -352,11 +389,12 @@ def _normalize_analysis(value: dict[str, Any], paths: list[Path], txt_text: str,
             "height": item.get("height"),
             "role": role,
             "category": {
-                "main": "main_image", "spec_2_image": "size_chart_images",
+                "main": "main_image", "spec_1_image": "spec_1_image",
                 "detail": "detail_images", "style_reference": "excluded_style_references",
             }.get(role, "other"),
+            "sku_labels": _normalize_sku_labels(item.get("sku_labels"), sku_candidates),
             "is_subject": role != "style_reference",
-            "is_dimension_image": role == "spec_2_image",
+            "is_dimension_image": role == "spec_1_image",
             "is_style_reference": role == "style_reference" or bool(item.get("is_style_reference")),
             "white_background": bool(item.get("white_background", False)),
             "front_view": bool(item.get("front_view", False)),
@@ -369,7 +407,7 @@ def _normalize_analysis(value: dict[str, Any], paths: list[Path], txt_text: str,
         key = str(path.resolve())
         if key not in seen:
             normalized_images.append({
-                "file": key, "role": "other", "is_subject": True,
+                "file": key, "role": "other", "sku_labels": [], "is_subject": True,
                 "is_dimension_image": False, "white_background": False,
                 "front_view": False, "confidence": 0.0, "source": "image_api",
                 "category": "other", "is_style_reference": False,
@@ -386,22 +424,32 @@ def _normalize_analysis(value: dict[str, Any], paths: list[Path], txt_text: str,
     )
     warnings = [str(item) for item in value.get("warnings", []) if str(item).strip()] if isinstance(value.get("warnings"), list) else []
     if main is None:
-        main = next((item for item in normalized_images if item.get("front_view") and item["role"] != "style_reference"), None)
-        if main is None and normalized_images:
-            main = next((item for item in normalized_images if item["role"] != "style_reference"), normalized_images[0])
+        main_excluded_roles = {
+            "style_reference", "sku", "spec_1_image", "spec_2_image", "spec_3_image",
+        }
+        main = next((
+            item for item in normalized_images
+            if item.get("front_view") and item["role"] not in main_excluded_roles
+        ), None)
+        if main is None:
+            main = next((
+                item for item in normalized_images if item["role"] not in main_excluded_roles
+            ), None)
         if main is not None:
             main["role"] = "main"
+            main["category"] = "main_image"
+            main["is_dimension_image"] = False
             main["fallback_main"] = True
             warnings.append("未检测到白底主图，已按正视角或输入顺序降级选择主图")
-    size_chart = [item["file"] for item in normalized_images if item["role"] == "spec_2_image"]
-    # 模型明确标记为 other 的普通展示图也属于详情图，只有风格图和尺寸图被排除。
+    size_chart = [item["file"] for item in normalized_images if item["role"] == "spec_1_image"]
+    # 模型明确标记为 other 的普通展示图也属于详情图，风格图和规格图不会混入。
     details = [
         item["file"] for item in normalized_images
         if item["role"] in {"detail", "other"}
     ]
     excluded = [item["file"] for item in normalized_images if item["role"] == "style_reference"]
     if len(size_chart) > 1:
-        warnings.append("检测到多张尺寸图，领域表单最多回填第一张，其余保留在审计结果")
+        warnings.append("检测到多张规格1图片，将按 SKU 标签关联；未唯一关联的图片需要人工确认")
     form_data = _normalize_form_data(value.get("form_data") or value.get("product_info"), txt_text)
     confidence_values = [float(item.get("confidence") or 0.0) for item in normalized_images]
     if any(score < 0.6 for score in confidence_values):
@@ -435,6 +483,7 @@ def analyze_product_images(
     txt_path: Path | str | None = None,
     text_path: Path | str | None = None,
     txt_content: str | None = None,
+    sku_candidates: list[str] | None = None,
 ) -> dict[str, Any]:
     """用生图 API 一次解析同目录图片和 TXT，失败时降级到本地规则。"""
 
@@ -448,6 +497,7 @@ def analyze_product_images(
             "warnings": ["未上传图片，无法执行视觉分类"], "requires_review": True,
         }
     paths = [Path(path) for path in paths]
+    sku_candidates = _normalize_sku_candidates(sku_candidates)
     try:
         txt_text = _read_analysis_text(txt_path if txt_path is not None else text_path, txt_content)
     except Exception as error:
@@ -459,8 +509,11 @@ def analyze_product_images(
         config = load_dotenv(Path(__file__).resolve().parents[2] / ".env")
     base_url, api_key = image_api_connection(config)
     if not base_url or not api_key:
-        return _local_analysis(paths, txt_text, txt_warning or "未配置生图 API 地址或密钥，已使用本地图片规则降级")
-    prompt = _analysis_prompt([path.name for path in paths], txt_text)
+        return _local_analysis(
+            paths, txt_text, txt_warning or "未配置生图 API 地址或密钥，已使用本地图片规则降级",
+            sku_candidates,
+        )
+    prompt = _analysis_prompt([path.name for path in paths], txt_text, sku_candidates)
     attempts: list[dict[str, Any]] = []
     rate_limits: list[float] = []
     models = vision_description_models(config)
@@ -487,7 +540,9 @@ def analyze_product_images(
                     )
                 parsed = _json_object(_response_text(response))
                 attempts.append({"model": model, "retry": retry_index, "ok": True})
-                result = _normalize_analysis(parsed, paths, txt_text, model, response, attempts)
+                result = _normalize_analysis(
+                    parsed, paths, txt_text, model, response, attempts, sku_candidates,
+                )
                 if txt_warning:
                     result["warnings"] = list(dict.fromkeys([*result["warnings"], txt_warning]))
                     result["requires_review"] = True
@@ -507,7 +562,10 @@ def analyze_product_images(
                     continue
     if rate_limits and len(rate_limits) >= len(models) * (retry_count + 1):
         raise VisionRateLimited("商品目录视觉解析主备模型均被限流", retry_after=max(rate_limits))
-    fallback = _local_analysis(paths, txt_text, "视觉 API 主备模型均失败，已使用本地图片规则降级")
+    fallback = _local_analysis(
+        paths, txt_text, "视觉 API 主备模型均失败，已使用本地图片规则降级",
+        sku_candidates,
+    )
     fallback["attempts"] = attempts
     if txt_warning:
         fallback["warnings"] = list(dict.fromkeys([*fallback["warnings"], txt_warning]))

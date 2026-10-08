@@ -67,11 +67,13 @@ class ImageTextLanguage(StrEnum):
 class AssetRole(StrEnum):
     MAIN = "main"
     DETAIL = "detail"
+    SPEC_1_IMAGE = "spec_1_image"
     SPEC_2_IMAGE = "spec_2_image"
+    SPEC_3_IMAGE = "spec_3_image"
     STYLE_REFERENCE = "style_reference"
     OTHER = "other"
     SKU = "sku"
-    # 旧角色只用于读取历史快照；模型序列化后统一收敛到六种角色。
+    # 旧角色只用于读取历史快照；模型序列化后统一收敛到稳定角色集合。
     CUTOUT = "other"
     FRONT = "other"
     SIDE = "other"
@@ -131,6 +133,7 @@ class InputAsset(BaseModel):
     height: int = Field(gt=0)
     sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     sku_id: UUID | None = None
+    sku_labels: list[str] = Field(default_factory=list)
     position: int = Field(default=0, ge=0)
     processing_requirements: list[str] = Field(default_factory=list)
     valid: bool = True
@@ -165,6 +168,7 @@ class SkuDraft(BaseModel):
     price: SourceField[float] = Field(default_factory=SourceField[float])
     stock: SourceField[int] = Field(default_factory=SourceField[int])
     image: SourceField[str] = Field(default_factory=SourceField[str])
+    upload_sku_image: bool = False
 
 
 class ListingDraft(BaseModel):
@@ -217,12 +221,23 @@ class ProductDraft(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def require_one_spec_2_image(self) -> "ProductDraft":
-        """每个商品只允许一张尺寸图，避免 Excel 单图字段发生静默覆盖。"""
+    def require_one_image_per_sku_slot(self) -> "ProductDraft":
+        """已关联 SKU 的图片槽位必须唯一，未关联图片保留给人工复核。"""
 
-        count = sum(asset.role == AssetRole.SPEC_2_IMAGE for asset in self.assets)
-        if count > 1:
-            raise ValueError("每个商品只能选择一张规格2（尺寸图）")
+        slotted_roles = {
+            AssetRole.SKU,
+            AssetRole.SPEC_1_IMAGE,
+            AssetRole.SPEC_2_IMAGE,
+            AssetRole.SPEC_3_IMAGE,
+        }
+        occupied: set[tuple[UUID, AssetRole]] = set()
+        for asset in self.assets:
+            if asset.sku_id is None or asset.role not in slotted_roles:
+                continue
+            slot = (asset.sku_id, asset.role)
+            if slot in occupied:
+                raise ValueError(f"每个 SKU 的 {asset.role.value} 槽位只能选择一张图片")
+            occupied.add(slot)
         return self
 
 

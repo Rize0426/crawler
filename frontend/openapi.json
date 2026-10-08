@@ -2189,7 +2189,9 @@
         "enum": [
           "main",
           "detail",
+          "spec_1_image",
           "spec_2_image",
+          "spec_3_image",
           "style_reference",
           "other",
           "sku",
@@ -2577,6 +2579,13 @@
               }
             ],
             "title": "Sku Id"
+          },
+          "sku_labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Sku Labels"
           },
           "position": {
             "type": "integer",
@@ -3279,6 +3288,11 @@
           },
           "image": {
             "$ref": "#/components/schemas/SourceField_str_"
+          },
+          "upload_sku_image": {
+            "type": "boolean",
+            "title": "Upload Sku Image",
+            "default": false
           }
         },
         "type": "object",
@@ -3315,6 +3329,11 @@
           },
           "image": {
             "$ref": "#/components/schemas/SourceField_str_"
+          },
+          "upload_sku_image": {
+            "type": "boolean",
+            "title": "Upload Sku Image",
+            "default": false
           }
         },
         "type": "object",

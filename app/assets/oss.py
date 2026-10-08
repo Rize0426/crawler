@@ -73,7 +73,11 @@ def aggregate_uploaded_images(
 ) -> dict[str, Any]:
     """聚合全部已上传图片，去重并把白底主图置于首位。"""
 
-    candidates = [item for item in [*input_assets, *generated_assets] if item.get("ok") and item.get("public_url")]
+    excluded_roles = {"sku", "spec_1_image", "spec_2_image", "spec_3_image", "style_reference"}
+    candidates = [
+        item for item in [*input_assets, *generated_assets]
+        if item.get("ok") and item.get("public_url") and item.get("role") not in excluded_roles
+    ]
     unique: list[dict[str, Any]] = []
     seen: set[str] = set()
     for item in candidates:
@@ -91,7 +95,10 @@ def aggregate_uploaded_images(
     white_main = next((item for item in white_candidates if item.get("role") == "main"), None)
     white_main = white_main or (white_candidates[0] if white_candidates else None)
     if white_main is None:
-        white_main = next((item for item in input_assets if item.get("ok") and item.get("public_url")), None)
+        white_main = next((
+            item for item in input_assets
+            if item.get("ok") and item.get("public_url") and item.get("role") not in excluded_roles
+        ), None)
     ordered = [item for item in unique if item is not white_main]
     if white_main is not None:
         ordered.insert(0, white_main)
@@ -205,21 +212,27 @@ def upload_pipeline_assets(
                 uploaded = store.upload(path, product_id=product_id, role=role)
                 uploaded.update({
                     "role": role, "sku_id": item.get("sku_id"),
+                    "sku_labels": list(item.get("sku_labels") or []),
                     "position": item.get("position", 0),
                     "white_background": bool(item.get("white_background")),
                 })
                 uploaded_all_inputs.append(uploaded)
                 # 保持旧调用方的稳定角色视图；全量集合通过 all_input_assets 暴露。
-                if role in {"main", "sku", "spec_2_image", "detail"}:
+                if role in {
+                    "main", "sku", "spec_1_image", "spec_2_image", "spec_3_image", "detail",
+                }:
                     uploaded_inputs.append(uploaded)
             except Exception as error:
                 failed = {
                     "ok": False, "local_path": str(path.resolve()), "role": role,
                     "sku_id": item.get("sku_id"), "position": item.get("position", 0),
+                    "sku_labels": list(item.get("sku_labels") or []),
                     "error": str(error)[:500],
                 }
                 uploaded_all_inputs.append(failed)
-                if role in {"main", "sku", "spec_2_image", "detail"}:
+                if role in {
+                    "main", "sku", "spec_1_image", "spec_2_image", "spec_3_image", "detail",
+                }:
                     uploaded_inputs.append(failed)
                 issues.append({"asset": role, "error": str(error)[:500]})
         main = next((item for item in uploaded_all_inputs if item.get("role") == "main"), None)

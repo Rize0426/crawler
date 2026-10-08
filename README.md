@@ -89,6 +89,143 @@ VM 上的 `git pull --ff-only origin main` 只会拉取已推送的提交；未�
 Python 依赖、Playwright Chromium 和 RAR 解包工具。因此 VM 上的“完整构建”必须使用下面
 的两个 Compose 文件执行 `up -d --build`，不能只运行前端 `npm run build`。
 
+### Windows 本机 Docker 部署（含淘宝登录）
+
+本流程在 Windows PowerShell 中运行，使用 Docker Desktop 和 Compose v2。它使用 Linux
+容器中的 Chromium 持久 Profile，并将其保存在 Docker 外部卷 `taobao_profile`；不要与
+下面的 `storage-state` JSON 备用模式混用。首次运行前安装并启动 Docker Desktop，然后执行：
+
+```powershell
+Set-Location D:\cmy\crawler
+docker version
+docker compose version
+
+# 只在没有本机 .env 时从模板创建；已有配置不会被覆盖。
+if (!(Test-Path .\.env)) { Copy-Item .\.env.example .\.env }
+notepad .\.env
+```
+
+首次部署时，在记事本中至少把 `POSTGRES_PASSWORD=replace-me` 改成强密码；按需填写
+AIHUB、Amazon ES 和 OSS 配置并保存。数据库卷创建后再改数据库密码不会自动更新已有
+PostgreSQL 用户密码。不要提交 `.env` 或真实凭证。默认 `TAOBAO_PROFILE_VOLUME` 为
+`taobao_profile`；如果在 `.env` 中改了卷名，后续 `docker volume create` 也必须使用相同
+名称。
+
+先建立登录态卷并校验 Compose 合并配置，然后启动人工登录桌面。维护容器和 worker 不能
+同时打开这个 Profile；`stop worker` 在首次部署时没有运行中的 worker 也可以执行：
+
+```powershell
+docker volume create taobao_profile
+docker volume inspect taobao_profile
+
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml config --quiet
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml stop -t 60 worker
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml --profile taobao-maintenance up -d --build taobao-login
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml --profile taobao-maintenance ps
+```
+
+在本机浏览器打开 <http://127.0.0.1:6080/vnc.html?autoconnect=true>，在 Chromium 中人工
+扫码或登录淘宝，并确认搜索页和商品详情页可以正常打开。此为本机部署，不需要 SSH 隧道；
+noVNC 端口只绑定到 `127.0.0.1`。登录完成后回到 PowerShell，优雅停止维护容器，让
+Chromium 将 Profile 写回卷，再构建并启动完整服务：
+
+```powershell
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml --profile taobao-maintenance stop -t 60 taobao-login
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml --profile taobao-maintenance logs --tail=50 taobao-login
+
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml --profile production up -d --build
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml --profile production ps
+Invoke-RestMethod http://127.0.0.1:8000/health
+(Invoke-WebRequest -UseBasicParsing http://127.0.0.1/).StatusCode
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml --profile production logs --tail=100 api worker frontend reverse-proxy
+```
+
+健康检查应返回 `status: ok`，首页状态码应为 `200`。正式入口是
+<http://127.0.0.1/>；前端开发端口为 5173，API 为 8000。需要重新登录时，先停止正式 worker，
+再按上面的 `taobao-maintenance up`、浏览器登录、`taobao-maintenance stop` 顺序操作，最后
+重新执行带 `--profile production` 的 `up -d --build`。不再使用服务时可执行：
+
+```powershell
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml --profile production down
+```
+
+普通 `down` 会保留数据库、任务文件和淘宝登录态卷；禁止使用 `down -v` 或 `docker volume rm`
+删除这些数据。基础 Compose 会将数据库、Redis、API 和前端端口发布到宿主网络接口，本机使用
+时仍应检查 Windows 防火墙，不要将这些端口暴露到不可信网络。淘宝验证码、403/429 或风控
+门禁应停止采集并等待冷却；noVNC 只用于人工登录，不绕过验证。
+
+#### 本机代码更新后的重新部署
+
+应用代码会复制进 Docker 镜像，因此代码更新后只执行 `docker compose restart` 不会加载新
+代码，必须重新构建镜像。`.env`、数据库、任务文件和 `taobao_profile` 卷不需要重新创建，
+登录仍有效时也不需要再次扫码。如果代码来自远程仓库，先确认没有需要保留的本机未提交改动，
+再执行以下可选的同步命令；代码已经在当前工作区更新时跳过这三行：
+
+```powershell
+Set-Location D:\cmy\crawler
+git status --short
+git fetch origin
+git pull --ff-only origin main
+```
+
+完整重新部署按下面顺序执行。先构建新镜像可以让旧服务在构建期间继续运行；切换前再优雅停止
+worker，确保它释放并写回淘宝 Profile：
+
+```powershell
+Set-Location D:\cmy\crawler
+
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml config --quiet
+
+# 确保人工登录容器没有占用 Profile；未启动时执行此命令也不会删除登录态。
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml --profile taobao-maintenance stop -t 60 taobao-login
+
+# 构建包含当前后端、worker 和前端代码的新镜像。
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml --profile production build
+
+# 让旧 worker 优雅退出，再使用新镜像重建服务并等待健康检查。
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml stop -t 60 worker
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml --profile production up -d --remove-orphans --wait --wait-timeout 180
+
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml --profile production ps
+Invoke-RestMethod http://127.0.0.1:8000/health
+(Invoke-WebRequest -UseBasicParsing http://127.0.0.1/).StatusCode
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml --profile production logs --tail=100 api worker frontend reverse-proxy
+```
+
+API 容器启动时会自动执行数据库迁移。健康检查应返回 `status: ok`，首页状态码应为 `200`。
+如果登录已经失效或出现登录门禁，再按上一节的顺序停止 worker、启动 `taobao-login`、通过
+noVNC 人工登录、优雅停止 `taobao-login`，然后重新执行本节的 `up` 和验收命令。普通代码
+更新不要删除或重建 `taobao_profile` 卷。
+
+#### 本机 502 Bad Gateway 快速恢复
+
+如果生产入口 <http://127.0.0.1/> 返回 `502 Bad Gateway`，先重启前端并等待其健康，再重启
+外层反向代理，使 Nginx 重新解析前端容器地址：
+
+```powershell
+Set-Location D:\cmy\crawler
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml --profile production restart frontend
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml --profile production up -d --wait --wait-timeout 120 frontend
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml --profile production restart reverse-proxy
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml --profile production ps frontend reverse-proxy
+(Invoke-WebRequest -UseBasicParsing http://127.0.0.1/).StatusCode
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml --profile production logs --tail=100 frontend reverse-proxy
+```
+
+基础开发模式没有 `reverse-proxy` 服务，访问 5173 端口出现 Bad Gateway 时执行：
+
+```powershell
+Set-Location D:\cmy\crawler
+docker compose restart frontend
+docker compose up -d --wait --wait-timeout 120 frontend
+(Invoke-WebRequest -UseBasicParsing http://127.0.0.1:5173/).StatusCode
+docker compose logs --tail=100 frontend
+```
+
+页面应恢复为状态码 `200`。如果只有 `/api/` 返回 502，先检查
+`http://127.0.0.1:8000/health` 和 `api` 日志；API 未健康时应修复或重启 `api`，单独重启前端
+不能修复后端故障。此排障不需要重启 worker，也不会影响淘宝 Profile。
+
 ### VM 首次部署
 
 以下步骤在目标 VM 上执行。首次部署前确认 Docker Engine、Docker Compose v2、Git 和可用的
@@ -149,13 +286,20 @@ Python 依赖、Playwright Chromium 和 RAR 解包工具。因此 VM 上的“�
      --profile taobao-maintenance ps
    ```
 
-   在本机另开 PowerShell/终端建立 SSH 隧道（不要把 6080 直接暴露到公网）：
+   在本机另开一个 PowerShell 建立 SSH 隧道，并保持该窗口运行（不要把 6080 直接暴露到
+   公网）：
 
    ```powershell
-   ssh -N -L 6080:127.0.0.1:6080 root@192.168.0.221
+   ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -L 127.0.0.1:6080:127.0.0.1:6080 root@192.168.0.221
    ```
 
-   浏览器打开 <http://127.0.0.1:6080/vnc.html?autoconnect=true>，在 noVNC 中人工扫码或
+   再开一个本机 PowerShell，用命令打开 noVNC：
+
+   ```powershell
+   Start-Process 'http://127.0.0.1:6080/vnc.html?autoconnect=true'
+   ```
+
+   在 noVNC 中人工扫码或
    登录，确认淘宝搜索页和商品详情页可以正常打开。脚本不接收密码或 Cookie 文本，也不绕过
    验证码、风控或 IP 门禁。若本机 6080 已占用，可将隧道左侧改为 6081，并访问
    `http://127.0.0.1:6081/vnc.html?autoconnect=true`。
@@ -223,12 +367,30 @@ docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.tao
   --profile taobao-maintenance up -d --build taobao-login
 ```
 
-在本机通过 SSH 隧道打开 noVNC，确认或重新完成淘宝登录，然后回到 VM 执行：
+保持原来的 VM SSH 窗口不动，在本机另开第二个 PowerShell，建立 SSH 隧道并保持该命令
+运行：
+
+```powershell
+ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -L 127.0.0.1:6080:127.0.0.1:6080 root@192.168.0.221
+```
+
+再开第三个本机 PowerShell，打开 noVNC：
+
+```powershell
+Start-Process 'http://127.0.0.1:6080/vnc.html?autoconnect=true'
+```
+
+在 noVNC 的 Chromium 中确认淘宝搜索页和商品详情页仍能打开；登录失效时人工扫码或重新
+登录。确认完成后回到第一个 PowerShell 中仍保持连接的 VM shell，执行以下完整命令：
 
 ```bash
+cd /opt/crawler
+
 # 5. 让 Chromium 完整退出并写回 taobao_profile
 docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \
   --profile taobao-maintenance stop -t 60 taobao-login
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \
+  --profile taobao-maintenance logs --tail=50 taobao-login
 
 # 6. 重新构建并重建完整生产栈；不要使用旧的单文件 Compose 命令
 docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \
@@ -242,6 +404,29 @@ curl -fsS http://127.0.0.1/
 docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \
   --profile production logs --tail=150 api worker
 ```
+
+维护容器停止后 noVNC 页面会断开，这是正常现象。验收完成后回到运行 SSH 隧道的第二个
+PowerShell，按 `Ctrl+C` 关闭隧道；不要在 `taobao-login` 仍运行时直接关闭或强制删除容器。
+
+#### VM 502 Bad Gateway 快速恢复
+
+如果 VM 的 <http://192.168.0.221/> 返回 `502 Bad Gateway`，在 VM SSH shell 中执行下面的
+完整命令。先等待前端健康，再重启反向代理，避免它继续使用前端容器的旧地址：
+
+```bash
+cd /opt/crawler
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \--profile production restart frontend
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \--profile production up -d --wait --wait-timeout 120 frontend
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \--profile production restart reverse-proxy
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \--profile production ps frontend reverse-proxy
+curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1/
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \
+  --profile production logs --tail=100 frontend reverse-proxy
+```
+
+状态码应恢复为 `200`。如果只有 `/api/` 返回 502，先执行
+`curl -fsS http://127.0.0.1:8000/health` 并检查 `api` 日志；API 未健康时应修复或重启 `api`，
+而不是反复重启前端。不要为处理 Bad Gateway 重启 worker 或删除任何数据卷。
 
 更新镜像或执行普通 `up --build` 不会删除 `taobao_profile`；真正会丢失登录态和业务数据的
 操作是 `docker compose down -v`、`docker volume rm` 或手动删除卷内容。生产环境禁止执行这些
@@ -438,8 +623,11 @@ OSS_OBJECT_ACL=
 ## 启动网页工作台
 
 以下命令均在项目根目录 `D:\cmy\crawler` 的 PowerShell 中执行。
-这些基础 Compose 命令用于本机开发；`192.168.0.221` 的正式部署必须使用上面的淘宝
-override，不能省略第二个 `-f` 参数。
+这些基础 Compose 命令用于一般本机开发；基础模式的 worker 从 `storage/taobao-auth` 加载
+JSON 登录态，不与维护容器共用浏览器 Profile。需要本机 Docker worker 直接复用持久化淘宝
+Profile 时，使用前面的“Windows 本机 Docker 部署（含淘宝登录）”命令；JSON 登录态流程见
+后面的 `storage-state` 备用流程。`192.168.0.221` 的正式部署必须使用上面的淘宝 override，
+不能省略第二个 `-f` 参数。
 
 ### 首次安装
 
@@ -451,7 +639,7 @@ npm ci
 Set-Location ..
 ```
 
-### Docker 全栈启动（推荐）
+### Docker 全栈启动（基础开发模式）
 
 Docker Engine 启动后，使用 Compose 一次启动 PostgreSQL、Redis、API、Dramatiq worker 和前端：
 

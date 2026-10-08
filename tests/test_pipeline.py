@@ -893,26 +893,46 @@ class PipelineLogicTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             paths = []
-            for name in ("main", "front", "sku", "dimension", "feature", "scene", "detail", "extra"):
+            for name in (
+                "main", "front", "sku", "spec-1", "spec-2", "spec-3",
+                "feature", "scene", "detail", "extra",
+            ):
                 path = root / f"{name}.png"
                 Image.new("RGB", (16, 16), "blue").save(path)
                 paths.append(path)
             generated = [
                 {"ok": True, "output": str(path), "slot": slot}
-                for path, slot in zip(paths[4:], ("feature", "scene", "detail", "extra"))
+                for path, slot in zip(paths[6:], ("feature", "scene", "detail", "extra"))
             ]
             input_assets = [
                 {"path": str(paths[0]), "role": "main", "position": 0},
                 {"path": str(paths[1]), "role": "front", "position": 1},
-                {"path": str(paths[2]), "role": "sku", "sku_id": "sku-id", "position": 2},
-                {"path": str(paths[3]), "role": "spec_2_image", "position": 3},
+                {
+                    "path": str(paths[2]), "role": "sku", "sku_id": "sku-id",
+                    "sku_labels": ["Black"], "position": 2,
+                },
+                {"path": str(paths[3]), "role": "spec_1_image", "sku_id": "sku-id", "position": 3},
+                {"path": str(paths[4]), "role": "spec_2_image", "sku_id": "sku-id", "position": 4},
+                {"path": str(paths[5]), "role": "spec_3_image", "sku_id": "sku-id", "position": 5},
             ]
             with patch("app.assets.oss.OssAssetStore", FakeStore):
                 result = upload_pipeline_assets({}, paths[0], generated, product_id="product", input_assets=input_assets)
             self.assertTrue(result["upload_complete"])
             self.assertTrue(result["public_access_complete"])
-            self.assertEqual([item["role"] for item in result["input_assets"]], ["main", "sku", "spec_2_image"])
+            self.assertEqual(
+                [item["role"] for item in result["input_assets"]],
+                ["main", "sku", "spec_1_image", "spec_2_image", "spec_3_image"],
+            )
             self.assertEqual(result["input_assets"][1]["sku_id"], "sku-id")
+            self.assertEqual(result["input_assets"][1]["sku_labels"], ["Black"])
+            optional_urls = {
+                "https://cdn.example/sku.jpg",
+                "https://cdn.example/spec_1_image.jpg",
+                "https://cdn.example/spec_2_image.jpg",
+                "https://cdn.example/spec_3_image.jpg",
+            }
+            self.assertTrue(optional_urls.isdisjoint(result["detail_images"]))
+            self.assertTrue(optional_urls.isdisjoint(result["banner_images"]))
 
     def test_preflight_validates_services_without_exposing_values(self) -> None:
         """Preflight reports key names and blockers, never credential values."""

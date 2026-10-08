@@ -28,7 +28,15 @@ let eventSource: EventSource | null = null
 
 function cloneDraft(product: ProductDraft): ProductDraft {
   // Vue Query 返回的响应可能被包装为 Proxy，JSON 契约克隆可避免 structuredClone 的 DataCloneError。
-  return JSON.parse(JSON.stringify(product)) as ProductDraft
+  const draft = JSON.parse(JSON.stringify(product)) as ProductDraft
+  // 兼容旧批次与尚未更新的 OpenAPI 快照，确保新增字段在页面内具有稳定默认值。
+  draft.skus.forEach((sku) => { sku.upload_sku_image = sku.upload_sku_image === true })
+  draft.assets.forEach((asset) => {
+    asset.sku_labels = Array.isArray(asset.sku_labels)
+      ? asset.sku_labels.filter((label) => typeof label === 'string' && label.trim())
+      : []
+  })
+  return draft
 }
 
 const batch = useQuery({ queryKey: computed(() => ['batch', batchId.value]), queryFn: () => api.getBatch(batchId.value), refetchInterval: 10000 })
@@ -46,7 +54,9 @@ const imageSections = computed(() => {
   const assets = localDraft.value?.assets ?? []
   const definitions = [
     { key: 'main', label: '商品主图', roles: ['main'] },
-    { key: 'spec2', label: '规格2（尺寸图，可选且限 1 张）', roles: ['spec_2_image'] },
+    { key: 'spec1', label: '规格 1 图片', roles: ['spec_1_image'] },
+    { key: 'spec2', label: '规格 2 图片', roles: ['spec_2_image'] },
+    { key: 'spec3', label: '规格 3 图片', roles: ['spec_3_image'] },
     { key: 'sku', label: 'SKU 图片（可选）', roles: ['sku'] },
     { key: 'generated', label: '商品详情图', roles: ['detail'] },
     { key: 'reference', label: '风格参考图', roles: ['style_reference'] },
@@ -141,27 +151,72 @@ const importStatusLabel: Record<string, string> = { pending: '等待解析', par
 const sourceLabel: Record<string, string> = { manual: '人工填写', structured_file: '结构化文件', txt: '文本解析', llm: '模型生成', vision: '图片识别', default: '未填写' }
 const assetRoleLabel: Record<string, string> = {
   main: '商品主图', detail: '商品详情图', style_reference: '风格参考图', sku: 'SKU 图',
-  spec_2_image: '规格2（尺寸图）', other: '其他',
+  spec_1_image: '规格 1 图片', spec_2_image: '规格 2 图片', spec_3_image: '规格 3 图片', other: '其他',
 }
 const artifactKindLabel: Record<string, string> = {
   batch_full_draft: '主结果', optimized_copy: '优化文案',
 }
 const assetRoleOptions = Object.entries(assetRoleLabel).map(([value, label]) => ({ value, label }))
+const slottedAssetRoles = new Set(['sku', 'spec_1_image', 'spec_2_image', 'spec_3_image'])
 
-function setAssetRole(assetId: string, role: string) {
+function enforceUniqueAssetSlot(assetId: string) {
   if (!localDraft.value) return
+  const target = localDraft.value.assets.find((asset) => asset.id === assetId)
+  if (!target?.sku_id || !slottedAssetRoles.has(target.role)) return
+  const duplicates = localDraft.value.assets.filter((asset) => (
+    asset.id !== target.id && asset.sku_id === target.sku_id && asset.role === target.role
+  ))
+  if (!duplicates.length) return
+  duplicates.forEach((asset) => {
+    asset.role = 'other'
+    asset.sku_id = null
+  })
+  ElMessage.warning(`同一 SKU 的${assetRoleLabel[target.role]}只能保留一张，${duplicates.length} 张原图片已移到“其他”`)
+}
+
+function setAssetRole(assetId: string, role: unknown) {
+  if (typeof role !== 'string' || !Object.prototype.hasOwnProperty.call(assetRoleLabel, role)) return
+  if (!localDraft.value) return
+  const target = localDraft.value.assets.find((asset) => asset.id === assetId)
+  if (!target) return
   if (role === 'main') {
     localDraft.value.assets.forEach((asset) => {
-      if (asset.id !== assetId && asset.role === 'main') asset.role = 'other'
+      if (asset.id !== assetId && asset.role === 'main') {
+        asset.role = 'other'
+        asset.sku_id = null
+      }
     })
   }
-  if (role === 'spec_2_image') {
-    localDraft.value.assets.forEach((asset) => {
-      if (asset.id !== assetId && asset.role === 'spec_2_image') asset.role = 'other'
-    })
-  }
+  target.role = role
+  if (!slottedAssetRoles.has(role)) target.sku_id = null
+  enforceUniqueAssetSlot(assetId)
+}
+
+function setAssetSku(assetId: string, skuId: unknown) {
+  if (!localDraft.value) return
   const target = localDraft.value.assets.find((asset) => asset.id === assetId)
-  if (target) target.role = role
+  if (!target) return
+  target.sku_id = typeof skuId === 'string' && skuId ? skuId : null
+  enforceUniqueAssetSlot(assetId)
+}
+
+function assetBindingWarning(asset: ProductDraft['assets'][number]): string {
+  if (!slottedAssetRoles.has(asset.role)) return ''
+  if (!asset.sku_id) return '请选择对应 SKU'
+  const sku = localDraft.value?.skus.find((item) => item.id === asset.sku_id)
+  if (!sku) return '关联的 SKU 已不存在'
+  const slotAssets = localDraft.value?.assets.filter((item) => (
+    item.sku_id === asset.sku_id && item.role === asset.role
+  )) ?? []
+  if (slotAssets.length > 1) return `同一 SKU 的${assetRoleLabel[asset.role]}已关联 ${slotAssets.length} 张，请重新选择`
+  if (asset.role === 'sku' && !sku.upload_sku_image) return '该 SKU 尚未勾选上传 SKU 图片'
+  const specField = asset.role === 'spec_1_image'
+    ? 'spec_1'
+    : asset.role === 'spec_2_image'
+      ? 'spec_2'
+      : asset.role === 'spec_3_image' ? 'spec_3' : null
+  if (specField && !sku[specField].value?.trim()) return `该 SKU 尚未填写${assetRoleLabel[asset.role].replace('图片', '')}`
+  return ''
 }
 
 function markManual(field: { source: string; confirmed: boolean }) {
@@ -191,6 +246,7 @@ function addSku() {
   Object.values(template).forEach((field) => {
     if (field && typeof field === 'object' && 'value' in field) field.value = null
   })
+  template.upload_sku_image = false
   localDraft.value.skus.push(template)
 }
 
@@ -349,7 +405,13 @@ onBeforeUnmount(() => eventSource?.close())
               <div class="section-heading"><h2>SKU</h2><el-button :icon="Plus" @click="addSku">新增变体</el-button></div>
               <div class="sku-editor-list">
                 <article v-for="(sku, index) in localDraft.skus" :key="sku.id" class="sku-editor-row">
-                  <div class="sku-row-heading"><strong>变体 {{ index + 1 }}</strong><el-button :icon="X" circle title="删除 SKU" :disabled="localDraft.skus.length === 1" @click="removeSku(index)" /></div>
+                  <div class="sku-row-heading">
+                    <strong>变体 {{ index + 1 }}</strong>
+                    <div class="sku-row-actions">
+                      <el-checkbox v-model="sku.upload_sku_image">上传 SKU 图片</el-checkbox>
+                      <el-button :icon="X" circle title="删除 SKU" :disabled="localDraft.skus.length === 1" @click="removeSku(index)" />
+                    </div>
+                  </div>
                   <el-form label-position="top" class="form-grid sku-form-grid">
                     <el-form-item label="SKU 编码" required><el-input v-model="sku.sku.value" maxlength="150" show-word-limit @update:model-value="markManual(sku.sku)" /></el-form-item>
                     <el-form-item label="规格 1" required><el-input v-model="sku.spec_1.value" placeholder="color:Black" @update:model-value="markManual(sku.spec_1)" /></el-form-item>
@@ -371,8 +433,10 @@ onBeforeUnmount(() => eventSource?.close())
                     <div v-for="asset in section.assets" :key="asset.id" class="asset-item">
                       <img :src="`/api/v1/assets/${asset.id}/preview`" :alt="asset.filename" />
                       <div class="asset-meta">
-                        <el-select :model-value="asset.role" size="small" @change="(role: string) => setAssetRole(asset.id, role)"><el-option v-for="option in assetRoleOptions" :key="option.value" :label="option.label" :value="option.value" /></el-select><span>{{ asset.width }} × {{ asset.height }}</span><small>{{ asset.filename }}</small>
-                        <div class="asset-controls"><el-select v-model="asset.sku_id" size="small" clearable filterable placeholder="全部 SKU 共用"><el-option v-for="(sku, index) in localDraft.skus" :key="sku.id" :label="sku.sku.value || `变体 ${index + 1}`" :value="sku.id" /></el-select></div>
+                        <el-select :model-value="asset.role" size="small" @change="setAssetRole(asset.id, $event)"><el-option v-for="option in assetRoleOptions" :key="option.value" :label="option.label" :value="option.value" /></el-select><span>{{ asset.width }} × {{ asset.height }}</span><small>{{ asset.filename }}</small>
+                        <div v-if="asset.sku_labels.length" class="detected-sku-labels"><small>识别 SKU</small><el-tag v-for="(label, labelIndex) in asset.sku_labels" :key="`${asset.id}-${labelIndex}-${label}`" size="small" effect="plain">{{ label }}</el-tag></div>
+                        <div v-if="slottedAssetRoles.has(asset.role)" class="asset-controls"><el-select :model-value="asset.sku_id" size="small" clearable filterable placeholder="选择对应 SKU" @change="setAssetSku(asset.id, $event)"><el-option v-for="(sku, index) in localDraft.skus" :key="sku.id" :label="sku.sku.value || `变体 ${index + 1}`" :value="sku.id" /></el-select></div>
+                        <small v-if="assetBindingWarning(asset)" class="asset-binding-warning">{{ assetBindingWarning(asset) }}</small>
                       </div>
                     </div>
                   </div>

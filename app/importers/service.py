@@ -677,6 +677,10 @@ def import_json(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
             for name in ("sku", "spec_1", "spec_2", "spec_3", "spec_image", "price", "stock", "image"):
                 if name in item:
                     setattr(sku, name, _source(item[name], path.name, FieldSource.STRUCTURED_FILE))
+            if "upload_sku_image" in item:
+                if not isinstance(item["upload_sku_image"], bool):
+                    raise ValueError("SKU_IMAGE_UPLOAD_FLAG_INVALID: upload_sku_image 必须为布尔值")
+                sku.upload_sku_image = item["upload_sku_image"]
             skus.append(sku)
         if skus:
             result.skus = skus

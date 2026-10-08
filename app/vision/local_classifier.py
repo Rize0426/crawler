@@ -9,7 +9,7 @@ from typing import Any
 from PIL import Image, ImageFilter, ImageStat
 
 
-CLASSIFIER_VERSION = "local-rules-v1"
+CLASSIFIER_VERSION = "local-rules-v2"
 _DIMENSION_TERMS = ("尺寸", "规格", "dimension", "dimensions", "size", "spec", "measurement", "measure")
 _DETAIL_TERMS = ("细节", "特写", "detail", "closeup", "close-up", "macro")
 _PACKAGE_TERMS = ("包装", "说明书", "package", "packaging", "manual", "instruction")
@@ -20,6 +20,31 @@ def _name_tokens(path: Path) -> str:
     return re.sub(r"[\W_]+", " ", path.stem.lower(), flags=re.UNICODE).strip()
 
 
+def _sku_labels_from_filename(path: Path, sku_candidates: list[str] | None) -> list[str]:
+    """仅在文件名明确包含候选 SKU 编码时返回标签，避免猜测未知 SKU。"""
+
+    candidates = list(dict.fromkeys(
+        str(candidate).strip() for candidate in (sku_candidates or []) if str(candidate).strip()
+    ))
+    stem = path.stem.casefold()
+    matches: list[tuple[int, int, str]] = []
+    for candidate in candidates:
+        pattern = re.compile(
+            rf"(?<![0-9a-z]){re.escape(candidate.casefold())}(?![0-9a-z])"
+        )
+        match = pattern.search(stem)
+        if match:
+            matches.append((match.start(), match.end(), candidate))
+    # 候选编码存在前缀关系时只保留文件名中更长的完整编码。
+    return [
+        label for start, end, label in matches
+        if not any(
+            other_start <= start and end <= other_end and (other_end - other_start) > (end - start)
+            for other_start, other_end, _ in matches
+        )
+    ]
+
+
 def _edge_ratio(image: Image.Image) -> float:
     """用边缘像素比例估计图片是否主要展示结构或细节。"""
     gray = image.convert("L").resize((96, 96))
@@ -28,7 +53,7 @@ def _edge_ratio(image: Image.Image) -> float:
     return sum(value >= 48 for value in values) / max(len(values), 1)
 
 
-def classify_image(path: Path) -> dict[str, Any]:
+def classify_image(path: Path, sku_candidates: list[str] | None = None) -> dict[str, Any]:
     """为单张图片输出主体、尺寸图和角色分类。"""
     tokens = _name_tokens(path)
     with Image.open(path) as source:
@@ -45,7 +70,7 @@ def classify_image(path: Path) -> dict[str, Any]:
     white_background = brightness >= 0.84 and edge_ratio <= 0.34
     is_subject = not package_hint
     if dimension_hint:
-        role = "spec_2_image"
+        role = "spec_1_image"
     elif detail_hint or edge_ratio >= 0.42:
         role = "detail"
     elif white_background:
@@ -59,6 +84,10 @@ def classify_image(path: Path) -> dict[str, Any]:
         "height": height,
         "aspect_ratio": round(width / height, 4) if height else None,
         "role": role,
+        "category": {
+            "main": "main_image", "spec_1_image": "spec_1_image", "detail": "detail_images",
+        }.get(role, "other"),
+        "sku_labels": _sku_labels_from_filename(path, sku_candidates),
         "is_subject": is_subject,
         "is_dimension_image": dimension_hint,
         "confidence": confidence,
@@ -74,18 +103,20 @@ def classify_image(path: Path) -> dict[str, Any]:
     }
 
 
-def classify_images(paths: list[Path]) -> dict[str, Any]:
+def classify_images(paths: list[Path], sku_candidates: list[str] | None = None) -> dict[str, Any]:
     """串行分类图片并返回可写入导入审计的结果。"""
     results: list[dict[str, Any]] = []
     warnings: list[str] = []
     for path in paths:
         try:
-            results.append(classify_image(path))
+            results.append(classify_image(path, sku_candidates))
         except Exception as error:
             warnings.append(f"图片分类失败：{path.name}: {str(error)[:200]}")
             results.append({
                 "file": str(path.resolve()),
                 "role": "other",
+                "category": "other",
+                "sku_labels": _sku_labels_from_filename(path, sku_candidates),
                 "is_subject": None,
                 "is_dimension_image": False,
                 "confidence": 0.0,
@@ -117,7 +148,7 @@ def select_local_references(paths: list[Path], count: int = 3) -> list[int]:
     if not paths:
         raise ValueError("没有可选择的参考图")
     count = min(max(int(count), 1), len(paths))
-    priority = {"main": 0, "spec_2_image": 1, "detail": 2, "other": 3}
+    priority = {"main": 0, "spec_1_image": 1, "detail": 2, "other": 3}
     classified = [(index, classify_image(path)) for index, path in enumerate(paths, 1)]
     classified.sort(key=lambda item: priority.get(item[1]["role"], 9))
     selected: list[int] = []

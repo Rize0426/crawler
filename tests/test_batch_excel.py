@@ -133,13 +133,30 @@ class BatchExcelTests(unittest.TestCase):
         rows, _ = product_rows(product, assets, first_excel_row=3)
         self.assertEqual(rows[0]["package_dimensions_cm"], "0.1x12.5x3")
 
-    def test_spec_2_image_url_fills_every_sku_row(self) -> None:
+    def test_variant_images_are_mapped_per_sku_without_cross_talk(self) -> None:
         batch = Batch.model_validate_json((FIXTURES / "three_products_four_skus.json").read_text(encoding="utf-8"))
         product = next(item for item in batch.products if len(item.skus) == 2)
         complete_product(product)
+        for index, sku in enumerate(product.skus, 1):
+            sku.spec_1.value = f"color:Color {index}"
+            sku.spec_2.value = f"size:Size {index}"
+            sku.spec_3.value = f"style:Style {index}"
+        product.skus[0].upload_sku_image = True
+        spec_images = {
+            str(sku.id): {
+                slot: f"https://cdn.example/{sku.sku.value}-spec-{slot}.jpg"
+                for slot in (1, 2, 3)
+            }
+            for sku in product.skus
+        }
         assets = VerifiedAssetUrls(
-            main="https://cdn.example/main.jpg", sku="https://cdn.example/sku.jpg",
-            spec_2_image="https://cdn.example/dimensions.jpg", spec_2_requested=True,
+            main="https://cdn.example/main.jpg",
+            sku_by_id={
+                str(sku.id): f"https://cdn.example/{sku.sku.value}-sku.jpg"
+                for sku in product.skus
+            },
+            spec_images_by_sku=spec_images,
+            spec_requested_by_sku={str(sku.id): {1, 2, 3} for sku in product.skus},
             carousel=("https://cdn.example/carousel.jpg",), details=("https://cdn.example/detail.jpg",), verified=True,
         )
         with tempfile.TemporaryDirectory() as directory:
@@ -148,22 +165,135 @@ class BatchExcelTests(unittest.TestCase):
             )
             workbook = load_workbook(report["artifacts"]["ready"], read_only=True)
             sheet = workbook["0"]
-            values = [sheet.cell(row, 10).value for row in range(3, 5)]
+            values = [
+                tuple(sheet.cell(row, column).value for column in (8, 10, 12, 14))
+                for row in range(3, 5)
+            ]
             workbook.close()
-        self.assertEqual(values, ["https://cdn.example/dimensions.jpg"] * 2)
+        self.assertEqual(values, [
+            (*tuple(spec_images[str(product.skus[0].id)][slot] for slot in (1, 2, 3)),
+             f"https://cdn.example/{product.skus[0].sku.value}-sku.jpg"),
+            (*tuple(spec_images[str(product.skus[1].id)][slot] for slot in (1, 2, 3)), None),
+        ])
 
-    def test_selected_spec_2_image_without_verified_url_blocks_ready_export(self) -> None:
+    def test_legacy_global_variant_urls_do_not_fallback_into_sku_rows(self) -> None:
         batch = Batch.model_validate_json((FIXTURES / "single_product_single_sku.json").read_text(encoding="utf-8"))
         product = batch.products[0]
         complete_product(product)
+        sku = product.skus[0]
+        sku.upload_sku_image = True
+        sku.spec_2.value = "size:Medium"
+        sku_id = str(sku.id)
         assets = VerifiedAssetUrls(
-            main="https://cdn.example/main.jpg", sku="https://cdn.example/sku.jpg",
-            spec_2_requested=True, carousel=("https://cdn.example/carousel.jpg",),
+            main="https://cdn.example/main.jpg", sku="https://cdn.example/global-sku.jpg",
+            spec_2_image="https://cdn.example/global-spec-2.jpg", spec_2_requested=True,
+            spec_requested_by_sku={sku_id: {2}},
+            carousel=("https://cdn.example/carousel.jpg",),
+            details=("https://cdn.example/detail.jpg",), verified=True,
+        )
+        rows, issues = product_rows(product, assets, first_excel_row=3)
+        self.assertEqual(rows[0]["sku_image"], "")
+        self.assertEqual(rows[0]["spec_2_image"], "")
+        self.assertEqual(
+            {issue.code for issue in issues if issue.field in {"sku_image", "spec_2_image"}},
+            {"SKU_IMAGE_UPLOAD_FAILED", "SPEC_2_IMAGE_UPLOAD_FAILED"},
+        )
+
+    def test_blank_spec_2_never_exports_a_spec_2_image(self) -> None:
+        batch = Batch.model_validate_json((FIXTURES / "single_product_single_sku.json").read_text(encoding="utf-8"))
+        product = batch.products[0]
+        complete_product(product)
+        sku_id = str(product.skus[0].id)
+        assets = VerifiedAssetUrls(
+            main="https://cdn.example/main.jpg",
+            spec_images_by_sku={sku_id: {2: "https://cdn.example/dimensions.jpg"}},
+            spec_requested_by_sku={sku_id: {2}}, carousel=("https://cdn.example/carousel.jpg",),
             details=("https://cdn.example/detail.jpg",), verified=True,
         )
         rows, issues = product_rows(product, assets, first_excel_row=3)
         self.assertEqual(rows[0]["spec_2_image"], "")
-        self.assertTrue(any(issue.code == "SPEC_2_IMAGE_UPLOAD_FAILED" for issue in issues))
+        self.assertFalse(any(issue.field == "spec_2_image" for issue in issues))
+        with tempfile.TemporaryDirectory() as directory:
+            report = export_batch(
+                str(batch.id), [product], {str(product.id): assets},
+                Path(directory), IMPORT_TEMPLATE, IMPORT_MAPPING,
+            )
+            workbook = load_workbook(report["artifacts"]["ready"], read_only=True)
+            exported = workbook["0"].cell(3, 10).value
+            workbook.close()
+        self.assertIsNone(exported)
+
+    def test_selected_spec_image_without_verified_url_blocks_ready_export(self) -> None:
+        batch = Batch.model_validate_json((FIXTURES / "single_product_single_sku.json").read_text(encoding="utf-8"))
+        product = batch.products[0]
+        complete_product(product)
+        product.skus[0].spec_1.value = "color:Black"
+        sku_id = str(product.skus[0].id)
+        assets = VerifiedAssetUrls(
+            main="https://cdn.example/main.jpg", spec_requested_by_sku={sku_id: {1}},
+            carousel=("https://cdn.example/carousel.jpg",),
+            details=("https://cdn.example/detail.jpg",), verified=True,
+        )
+        rows, issues = product_rows(product, assets, first_excel_row=3)
+        self.assertEqual(rows[0]["spec_1_image"], "")
+        self.assertTrue(any(issue.code == "SPEC_1_IMAGE_UPLOAD_FAILED" for issue in issues))
+
+    def test_sku_image_is_optional_and_blank_by_default(self) -> None:
+        batch = Batch.model_validate_json((FIXTURES / "single_product_single_sku.json").read_text(encoding="utf-8"))
+        product = batch.products[0]
+        complete_product(product)
+        assets = VerifiedAssetUrls(
+            main="https://cdn.example/main.jpg",
+            carousel=("https://cdn.example/carousel.jpg",),
+            details=("https://cdn.example/detail.jpg",), verified=True,
+        )
+        rows, issues = product_rows(product, assets, first_excel_row=3)
+        self.assertEqual(rows[0]["sku_image"], "")
+        self.assertFalse(any(issue.field == "sku_image" for issue in issues))
+        with tempfile.TemporaryDirectory() as directory:
+            report = export_batch(
+                str(batch.id), [product], {str(product.id): assets},
+                Path(directory), IMPORT_TEMPLATE, IMPORT_MAPPING,
+            )
+            workbook = load_workbook(report["artifacts"]["ready"], read_only=True)
+            exported = workbook["0"].cell(3, 14).value
+            workbook.close()
+        self.assertEqual(report["import_ready_row_count"], 1)
+        self.assertIsNone(exported)
+
+    def test_selected_sku_image_uses_only_its_sku_url(self) -> None:
+        batch = Batch.model_validate_json((FIXTURES / "single_product_single_sku.json").read_text(encoding="utf-8"))
+        product = batch.products[0]
+        complete_product(product)
+        product.skus[0].upload_sku_image = True
+        sku_id = str(product.skus[0].id)
+        assets = VerifiedAssetUrls(
+            main="https://cdn.example/main.jpg",
+            sku_by_id={sku_id: "https://cdn.example/sku.jpg"},
+            carousel=("https://cdn.example/carousel.jpg",),
+            details=("https://cdn.example/detail.jpg",), verified=True,
+        )
+        rows, issues = product_rows(product, assets, first_excel_row=3)
+        self.assertEqual(rows[0]["sku_image"], "https://cdn.example/sku.jpg")
+        self.assertFalse(any(issue.field == "sku_image" for issue in issues))
+
+    def test_selected_sku_image_without_verified_url_blocks_export(self) -> None:
+        batch = Batch.model_validate_json((FIXTURES / "single_product_single_sku.json").read_text(encoding="utf-8"))
+        product = batch.products[0]
+        complete_product(product)
+        product.skus[0].upload_sku_image = True
+        assets = VerifiedAssetUrls(
+            main="https://cdn.example/main.jpg",
+            carousel=("https://cdn.example/carousel.jpg",),
+            details=("https://cdn.example/detail.jpg",), verified=True,
+        )
+        rows, issues = product_rows(product, assets, first_excel_row=3)
+        self.assertEqual(rows[0]["sku_image"], "")
+        self.assertTrue(any(issue.code == "SKU_IMAGE_UPLOAD_FAILED" for issue in issues))
+
+    def test_mapping_does_not_require_optional_sku_image(self) -> None:
+        mapping = json.loads(IMPORT_MAPPING.read_text(encoding="utf-8"))
+        self.assertNotIn("sku_image", mapping["required_for_import"])
 
     def test_blocked_product_only_appears_in_full_draft(self) -> None:
         batch = Batch.model_validate_json((FIXTURES / "single_product_single_sku.json").read_text(encoding="utf-8"))

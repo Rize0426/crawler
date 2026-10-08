@@ -124,6 +124,32 @@ def _save_product(db, batch_id: UUID, draft: ProductDraft) -> ProductRecord:
     return record
 
 
+def _draft_sku_candidates(draft: ProductDraft) -> list[str]:
+    """返回可交给视觉模型的非空 SKU 编码，保持草稿顺序并去重。"""
+
+    return list(dict.fromkeys(
+        str(sku.sku.value).strip()
+        for sku in draft.skus
+        if sku.sku.value not in (None, "") and str(sku.sku.value).strip()
+    ))
+
+
+def _matched_sku_id(draft: ProductDraft, sku_labels: list[str]) -> UUID | None:
+    """单标签唯一命中时绑定 SKU；无标签且仅一个候选时采用该唯一候选。"""
+
+    skus_by_code: dict[str, list] = {}
+    for sku in draft.skus:
+        code = str(sku.sku.value or "").strip()
+        if code:
+            skus_by_code.setdefault(code, []).append(sku)
+    if len(sku_labels) == 1 and len(skus_by_code.get(sku_labels[0], [])) == 1:
+        return skus_by_code[sku_labels[0]][0].id
+    candidates = [items[0] for items in skus_by_code.values() if len(items) == 1]
+    if not sku_labels and len(skus_by_code) == 1 and len(candidates) == 1:
+        return candidates[0].id
+    return None
+
+
 @dramatiq.actor(queue_name="imports", max_retries=2, min_backoff=5000)
 def parse_import(import_id: str) -> None:
     """解析上传文件。校验失败只标记当前导入，不影响同批其他文件。"""
@@ -199,9 +225,10 @@ def parse_import(import_id: str) -> None:
                 source_file=txt_path_for_vision.name if txt_path_for_vision else "listing_translation",
             )
             image_paths = [Path(asset.path) for asset in draft.assets]
+            sku_candidates = _draft_sku_candidates(draft)
             vision = analyze_product_images(
                 image_paths, vision_config, txt_path=txt_path_for_vision,
-                txt_content=txt_content_for_vision,
+                txt_content=txt_content_for_vision, sku_candidates=sku_candidates,
             ) if image_paths else {
                 "available": False, "same_subject": None, "warnings": ["未上传图片，无法执行视觉分类"],
                 "requires_review": True, "form_data": {}, "main_image": None,
@@ -221,7 +248,7 @@ def parse_import(import_id: str) -> None:
             # TXT 是商品事实字段唯一来源，图片分类不得覆盖标题、关键词或规格字段。
             image_results = vision.get("images") if isinstance(vision.get("images"), list) else []
             roles = [item.get("role") for item in image_results]
-            spec_image_seen = False
+            occupied_spec_slots: set[tuple[UUID, str]] = set()
             for index, asset in enumerate(draft.assets):
                 if index < len(roles):
                     # 兼容云端白底标记与本地分类器的提示字段，统一传播到资产记录。
@@ -229,14 +256,28 @@ def parse_import(import_id: str) -> None:
                         image_results[index].get("white_background")
                         or image_results[index].get("white_background_hint")
                     )
+                    sku_labels = list(dict.fromkeys(
+                        str(label).strip()
+                        for label in (image_results[index].get("sku_labels") or [])
+                        if str(label).strip() in sku_candidates
+                    ))
+                    asset.sku_labels = sku_labels
+                    matched_sku_id = _matched_sku_id(draft, sku_labels)
+                    if matched_sku_id is not None:
+                        asset.sku_id = matched_sku_id
                     try:
                         role = str(roles[index])
-                        if role == AssetRole.SPEC_2_IMAGE.value:
-                            # 领域契约和 Excel 尺寸图槽位各只接收一张，额外尺寸图保留在视觉审计中。
-                            if spec_image_seen:
+                        if role in {
+                            AssetRole.SPEC_1_IMAGE.value,
+                            AssetRole.SPEC_2_IMAGE.value,
+                            AssetRole.SPEC_3_IMAGE.value,
+                        } and asset.sku_id is not None:
+                            slot = (asset.sku_id, role)
+                            # 同一 SKU 的同一规格槽位只保留首张，额外图片仍作为普通详情图保留。
+                            if slot in occupied_spec_slots:
                                 role = AssetRole.DETAIL.value
                             else:
-                                spec_image_seen = True
+                                occupied_spec_slots.add(slot)
                         asset.role = AssetRole(role)
                     except ValueError:
                         pass
@@ -244,11 +285,15 @@ def parse_import(import_id: str) -> None:
                 fallback_asset = next(
                     (
                         asset for asset in draft.assets
-                        if asset.role not in {AssetRole.STYLE_REFERENCE, AssetRole.SPEC_2_IMAGE}
+                        if asset.role not in {
+                            AssetRole.STYLE_REFERENCE, AssetRole.SKU,
+                            AssetRole.SPEC_1_IMAGE, AssetRole.SPEC_2_IMAGE, AssetRole.SPEC_3_IMAGE,
+                        }
                     ),
-                    draft.assets[0],
+                    None,
                 )
-                fallback_asset.role = AssetRole.MAIN
+                if fallback_asset is not None:
+                    fallback_asset.role = AssetRole.MAIN
             if vision.get("same_subject") is False:
                 draft.conflicts.append("视觉识别发现多种商品主体，请拆分或人工确认图片归属")
             product = _save_product(db, record.batch_id, draft)
@@ -426,6 +471,67 @@ def _apply_stage_data(db, product: ProductRecord, stage_name: str, data: dict) -
             record.public_verified = bool(item.get("ok") and item.get("public_reachable"))
 
 
+def _verified_asset_urls(records: list[AssetRecord]) -> VerifiedAssetUrls:
+    """按商品聚合已验证 URL，同时保留未上传成功的规格图片请求状态。"""
+
+    verified = [item for item in records if item.public_verified and item.public_url]
+    variant_roles = {"sku", "spec_1_image", "spec_2_image", "spec_3_image"}
+    general_verified = [
+        item for item in verified
+        if item.role not in {*variant_roles, "style_reference"}
+    ]
+    # 通用轮播和详情共用去重顺序，SKU/规格图片只能进入各自的 SKU 槽位。
+    unique_verified: list[AssetRecord] = []
+    seen_urls: set[str] = set()
+    for item in general_verified:
+        url = str(item.public_url)
+        if url in seen_urls:
+            continue
+        seen_urls.add(url)
+        unique_verified.append(item)
+    white_main_record = next(
+        (item for item in unique_verified if "white_background" in (item.processing_requirements or [])),
+        None,
+    )
+    main_record = white_main_record or next(
+        (item for item in unique_verified if item.role == "main"),
+        (unique_verified[0] if unique_verified else None),
+    )
+    ordered_records = [item for item in unique_verified if item is not main_record]
+    if main_record is not None:
+        ordered_records.insert(0, main_record)
+    ordered_urls = tuple(str(item.public_url) for item in ordered_records)
+    main = str(main_record.public_url) if main_record is not None else ""
+    sku_by_id = {
+        str(item.sku_id): str(item.public_url) for item in verified
+        if item.role == "sku" and item.sku_id and item.public_url
+    }
+    spec_role_indices = {
+        "spec_1_image": 1, "spec_2_image": 2, "spec_3_image": 3,
+    }
+    spec_images_by_sku: dict[str, dict[int, str]] = {}
+    for item in verified:
+        spec_index = spec_role_indices.get(item.role)
+        if spec_index is None or not item.sku_id or not item.public_url:
+            continue
+        spec_images_by_sku.setdefault(str(item.sku_id), {}).setdefault(
+            spec_index, str(item.public_url),
+        )
+    spec_requested_by_sku: dict[str, set[int]] = {}
+    for item in records:
+        spec_index = spec_role_indices.get(item.role)
+        if spec_index is None or not item.sku_id:
+            continue
+        spec_requested_by_sku.setdefault(str(item.sku_id), set()).add(spec_index)
+    return VerifiedAssetUrls(
+        main=main, sku_by_id=sku_by_id,
+        spec_images_by_sku=spec_images_by_sku,
+        spec_requested_by_sku=spec_requested_by_sku,
+        carousel=ordered_urls, details=ordered_urls,
+        verified=bool(ordered_urls and all(item.public_verified for item in ordered_records)),
+    )
+
+
 def _export_finished_batch(db, batch: BatchRecord) -> set[str] | None:
     """所有商品进入终态后幂等生成批次与单商品 Excel 产物。"""
 
@@ -440,44 +546,7 @@ def _export_finished_batch(db, batch: BatchRecord) -> set[str] | None:
     assets_by_product: dict[str, VerifiedAssetUrls] = {}
     for product in products:
         records = db.scalars(select(AssetRecord).where(AssetRecord.product_id == product.id).order_by(AssetRecord.position)).all()
-        verified = [item for item in records if item.public_verified and item.public_url]
-        # 以同一份去重排序结果同时驱动 Excel 轮播图和详情图。
-        unique_verified: list[AssetRecord] = []
-        seen_urls: set[str] = set()
-        for item in verified:
-            url = str(item.public_url)
-            if url in seen_urls:
-                continue
-            seen_urls.add(url)
-            unique_verified.append(item)
-        white_main_record = next(
-            (item for item in unique_verified if "white_background" in (item.processing_requirements or [])),
-            None,
-        )
-        main_record = white_main_record or next(
-            (item for item in unique_verified if item.role == "main"),
-            (unique_verified[0] if unique_verified else None),
-        )
-        ordered_records = [item for item in unique_verified if item is not main_record]
-        if main_record is not None:
-            ordered_records.insert(0, main_record)
-        ordered_urls = tuple(str(item.public_url) for item in ordered_records)
-        main = str(main_record.public_url) if main_record is not None else ""
-        sku = next((item.public_url for item in verified if item.role == "sku" and not item.sku_id), "") or ""
-        sku_by_id = {
-            str(item.sku_id): item.public_url for item in verified
-            if item.role == "sku" and item.sku_id and item.public_url
-        }
-        spec_2_image = next(
-            (item.public_url for item in verified if item.role == "spec_2_image"), ""
-        ) or ""
-        spec_2_requested = any(item.role == "spec_2_image" for item in records)
-        assets_by_product[str(product.id)] = VerifiedAssetUrls(
-            main=main, sku=sku, sku_by_id=sku_by_id,
-            spec_2_image=spec_2_image, spec_2_requested=spec_2_requested,
-            carousel=ordered_urls, details=ordered_urls,
-            verified=bool(ordered_urls and all(item.public_verified for item in ordered_records)),
-        )
+        assets_by_product[str(product.id)] = _verified_asset_urls(records)
 
     output_dir = get_settings().storage_root / "batches" / str(batch.id) / "artifacts"
     platform_template = get_platform_template(batch.template_key)

@@ -30,6 +30,7 @@ class PipelineAssetRef(BaseModel):
     path: Path
     role: str
     sku_id: UUID | None = None
+    sku_labels: list[str] = Field(default_factory=list)
     position: int = 0
     white_background: bool = False
 
@@ -160,8 +161,10 @@ def context_from_product(
         ),
         "skus": [
             {
-                "sku": item.sku.value, "spec_1": item.spec_1.value, "spec_2": item.spec_2.value,
+                "id": str(item.id), "sku": item.sku.value,
+                "spec_1": item.spec_1.value, "spec_2": item.spec_2.value,
                 "spec_3": item.spec_3.value, "price": item.price.value, "inventory": item.stock.value,
+                "upload_sku_image": item.upload_sku_image,
             }
             for item in draft.skus
         ],
@@ -175,13 +178,35 @@ def context_from_product(
         Path(asset.path) for asset in draft.assets
         if asset.valid and asset.role.value == "style_reference"
     ]
+    skus_by_id = {sku.id: sku for sku in draft.skus}
+    spec_fields_by_role = {
+        "spec_1_image": "spec_1",
+        "spec_2_image": "spec_2",
+        "spec_3_image": "spec_3",
+    }
+
+    def is_selected_for_upload(asset) -> bool:
+        """可选变体图片只有完成 SKU 关联且槽位启用时才进入上传阶段。"""
+
+        if not asset.valid or asset.role.value == "style_reference":
+            return False
+        if asset.role.value == "sku":
+            sku = skus_by_id.get(asset.sku_id)
+            return bool(sku and sku.upload_sku_image)
+        spec_field = spec_fields_by_role.get(asset.role.value)
+        if spec_field:
+            sku = skus_by_id.get(asset.sku_id)
+            return bool(sku and getattr(sku, spec_field).value not in (None, ""))
+        return True
+
     input_assets = [
         PipelineAssetRef(
             path=Path(asset.path), role=asset.role.value, sku_id=asset.sku_id,
-            position=asset.position, white_background=asset.white_background,
+            sku_labels=asset.sku_labels, position=asset.position,
+            white_background=asset.white_background,
         )
         for asset in sorted(draft.assets, key=lambda item: item.position)
-        if asset.valid and asset.role.value != "style_reference"
+        if is_selected_for_upload(asset)
     ]
     return PipelineContext(
         product_id=draft.id, seed_listing_path=seed_path, asset_guide_path=ASSET_GUIDE,

@@ -38,8 +38,26 @@ Image order suggestion:
             Image.new("RGB", (320, 240), "white").save(path)
             result = analyze_product_images([path], {"AIHUB_API_KEY": "must-not-be-read"})
         self.assertEqual(result["provider"], "local_rules")
-        self.assertEqual(result["images"][0]["role"], "spec_2_image")
+        self.assertEqual(result["images"][0]["role"], "spec_1_image")
+        self.assertEqual(result["images"][0]["category"], "spec_1_image")
         self.assertTrue(result["images"][0]["is_dimension_image"])
+
+    def test_local_classifier_matches_only_filename_sku_candidates(self) -> None:
+        """本地分类只从文件名命中候选 SKU，未知编码保持空标签。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            matched = root / "尺寸_SKU-001-RED.png"
+            unknown = root / "尺寸_UNKNOWN.png"
+            Image.new("RGB", (320, 240), "white").save(matched)
+            Image.new("RGB", (320, 240), "white").save(unknown)
+            result = analyze_product_images(
+                [matched, unknown], {},
+                sku_candidates=["SKU-001", "SKU-001-RED", "SKU-001-BLUE"],
+            )
+
+        self.assertEqual(result["images"][0]["sku_labels"], ["SKU-001-RED"])
+        self.assertEqual(result["images"][1]["sku_labels"], [])
 
     def test_single_image_description_uses_chinese_route(self) -> None:
         """单图视觉描述使用图片 API，并按中文路由返回淘宝检索字段。"""
@@ -155,8 +173,8 @@ Image order suggestion:
                 "detail_images": [3],
                 "style_reference_images": [4],
                 "images": [
-                    {"file": 1, "role": "main_image", "white_background": True, "front_view": True, "confidence": 0.98},
-                    {"file": 2, "role": "size_chart_images", "confidence": 0.92},
+                    {"file": 1, "role": "main_image", "sku_labels": ["SKU-A", "INVALID"], "white_background": True, "front_view": True, "confidence": 0.98},
+                    {"file": 2, "role": "size_chart_images", "sku_labels": ["SKU-A", "SKU-B"], "confidence": 0.92},
                     {"file": 3, "role": "detail_images", "confidence": 0.9},
                     {"file": 4, "role": "excluded_style_references", "confidence": 0.88},
                 ],
@@ -177,18 +195,26 @@ Image order suggestion:
                     paths,
                     {"AIHUB_IMAGE_BASE_URL": "https://images.example/v1", "AIHUB_IMAGE_API_KEY": "image-key"},
                     txt_content="商品名称：TXT 商品\n材质：塑料\n",
+                    sku_candidates=["SKU-A", "SKU-B"],
                 )
         self.assertEqual(result["provider"], "image_api")
         self.assertEqual(Path(result["main_image"]).name, "main.jpg")
         self.assertEqual([Path(item).name for item in result["size_chart_images"]], ["size.png"])
         self.assertEqual([Path(item).name for item in result["detail_images"]], ["detail.jpg"])
         self.assertEqual([Path(item).name for item in result["style_reference_images"]], ["style-reference.jpg"])
+        self.assertEqual(result["images"][0]["sku_labels"], ["SKU-A"])
+        self.assertEqual(result["images"][1]["sku_labels"], ["SKU-A", "SKU-B"])
+        self.assertEqual(result["images"][1]["role"], "spec_1_image")
+        self.assertEqual(result["images"][1]["category"], "spec_1_image")
         self.assertEqual(result["form_data"]["product_name"], "测试水杯")
         self.assertEqual(result["form_data"]["material"], "不锈钢")
         self.assertEqual(result["form_data"]["selling_points"], ["防漏"])
         payload = request.call_args.kwargs["payload"]
         self.assertEqual(payload["model"], "gpt-5.6-sol")
         self.assertEqual(len(payload["input"][0]["content"]), 5)
+        prompt = payload["input"][0]["content"][0]["text"]
+        self.assertIn('SKU 候选（只能原样返回）：["SKU-A", "SKU-B"]', prompt)
+        self.assertIn("sku_labels", prompt)
 
     def test_multi_image_analysis_falls_back_to_local_roles(self) -> None:
         """主备视觉请求失败时应保留 TXT 字段并排除文件名标记的风格图。"""

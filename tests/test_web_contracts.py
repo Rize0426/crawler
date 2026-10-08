@@ -66,16 +66,30 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(len(product.skus), 1)
         self.assertIsNone(product.skus[0].sku.value)
 
-    def test_product_rejects_multiple_spec_2_images(self) -> None:
-        assets = [
+    def test_variant_image_slots_are_unique_only_after_sku_linking(self) -> None:
+        sku_id = uuid4()
+        linked_assets = [
             InputAsset(
                 role=AssetRole.SPEC_2_IMAGE, path=f"dimension-{index}.jpg", filename=f"dimension-{index}.jpg",
-                mime_type="image/jpeg", width=100, height=100, sha256=str(index) * 64,
+                mime_type="image/jpeg", width=100, height=100, sha256=str(index) * 64, sku_id=sku_id,
             )
             for index in (1, 2)
         ]
-        with self.assertRaisesRegex(ValidationError, "每个商品只能选择一张规格2"):
-            ProductDraft(assets=assets)
+        with self.assertRaisesRegex(ValidationError, "每个 SKU 的 spec_2_image 槽位只能选择一张图片"):
+            ProductDraft(skus=[SkuDraft(id=sku_id)], assets=linked_assets)
+
+        pending_assets = [asset.model_copy(update={"sku_id": None}) for asset in linked_assets]
+        product = ProductDraft(assets=pending_assets)
+        self.assertEqual(len(product.assets), 2)
+
+    def test_sku_image_upload_is_disabled_by_default(self) -> None:
+        sku = SkuDraft()
+        asset = InputAsset(
+            role=AssetRole.SKU, path="sku.jpg", filename="sku.jpg", mime_type="image/jpeg",
+            width=100, height=100, sha256="a" * 64, sku_labels=["Black", "Large"],
+        )
+        self.assertFalse(sku.upload_sku_image)
+        self.assertEqual(asset.sku_labels, ["Black", "Large"])
 
     def test_legacy_asset_roles_are_normalized(self) -> None:
         base = {
@@ -804,6 +818,58 @@ english organizer search
 
 
 class PipelineIsolationTests(unittest.TestCase):
+    def test_product_context_filters_optional_variant_images(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = []
+            for index in range(7):
+                path = root / f"asset-{index}.png"
+                Image.new("RGB", (16, 16), "white").save(path)
+                paths.append(path)
+
+            sku = SkuDraft()
+            sku.spec_1.value = "color:Black"
+            sku.spec_3.value = "style:Classic"
+            product = ProductDraft(skus=[sku], assets=[
+                InputAsset(role=AssetRole.MAIN, path=str(paths[0]), filename=paths[0].name,
+                           mime_type="image/png", width=16, height=16, sha256="0" * 64),
+                InputAsset(role=AssetRole.SKU, sku_id=sku.id, sku_labels=["Black"],
+                           path=str(paths[1]), filename=paths[1].name, mime_type="image/png",
+                           width=16, height=16, sha256="1" * 64),
+                InputAsset(role=AssetRole.SPEC_1_IMAGE, sku_id=sku.id,
+                           path=str(paths[2]), filename=paths[2].name, mime_type="image/png",
+                           width=16, height=16, sha256="2" * 64),
+                InputAsset(role=AssetRole.SPEC_2_IMAGE, sku_id=sku.id,
+                           path=str(paths[3]), filename=paths[3].name, mime_type="image/png",
+                           width=16, height=16, sha256="3" * 64),
+                InputAsset(role=AssetRole.SPEC_3_IMAGE, sku_id=sku.id,
+                           path=str(paths[4]), filename=paths[4].name, mime_type="image/png",
+                           width=16, height=16, sha256="4" * 64),
+                InputAsset(role=AssetRole.SKU,
+                           path=str(paths[5]), filename=paths[5].name, mime_type="image/png",
+                           width=16, height=16, sha256="5" * 64),
+                InputAsset(role=AssetRole.SPEC_1_IMAGE,
+                           path=str(paths[6]), filename=paths[6].name, mime_type="image/png",
+                           width=16, height=16, sha256="6" * 64),
+            ])
+
+            context = context_from_product(product, root / "default")
+            self.assertEqual(
+                [asset.role for asset in context.input_assets],
+                ["main", "spec_1_image", "spec_3_image"],
+            )
+            facts = json.loads(context.product_facts_path.read_text(encoding="utf-8"))
+            self.assertEqual(facts["skus"][0]["id"], str(sku.id))
+            self.assertFalse(facts["skus"][0]["upload_sku_image"])
+
+            sku.upload_sku_image = True
+            enabled = context_from_product(product, root / "enabled")
+            self.assertEqual(
+                [asset.role for asset in enabled.input_assets],
+                ["main", "sku", "spec_1_image", "spec_3_image"],
+            )
+            self.assertEqual(enabled.input_assets[1].sku_labels, ["Black"])
+
     def test_product_context_uses_registered_template(self) -> None:
         template = get_platform_template("amazon-us-v1")
         with tempfile.TemporaryDirectory() as directory:

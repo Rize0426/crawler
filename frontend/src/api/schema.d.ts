@@ -579,7 +579,7 @@ export interface components {
          * AssetRole
          * @enum {string}
          */
-        AssetRole: "main" | "detail" | "spec_2_image" | "style_reference" | "other" | "sku" | "other" | "other" | "other" | "other" | "other" | "other" | "detail" | "detail";
+        AssetRole: "main" | "detail" | "spec_1_image" | "spec_2_image" | "spec_3_image" | "style_reference" | "other" | "sku" | "other" | "other" | "other" | "other" | "other" | "other" | "detail" | "detail";
         /** BatchCreate */
         BatchCreate: {
             /** Name */
@@ -792,6 +792,8 @@ export interface components {
             sha256: string;
             /** Sku Id */
             sku_id?: string | null;
+            /** Sku Labels */
+            sku_labels?: string[];
             /**
              * Position
              * @default 0
@@ -1091,6 +1093,11 @@ export interface components {
             price?: components["schemas"]["SourceField_float_"];
             stock?: components["schemas"]["SourceField_int_"];
             image?: components["schemas"]["SourceField_str_"];
+            /**
+             * Upload Sku Image
+             * @default false
+             */
+            upload_sku_image: boolean;
         };
         /**
          * SkuDraft
@@ -1110,6 +1117,11 @@ export interface components {
             price?: components["schemas"]["SourceField_float_"];
             stock?: components["schemas"]["SourceField_int_"];
             image?: components["schemas"]["SourceField_str_"];
+            /**
+             * Upload Sku Image
+             * @default false
+             */
+            upload_sku_image: boolean;
         };
         /** SourceField[float] */
         SourceField_float_: {

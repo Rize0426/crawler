@@ -26,13 +26,16 @@ class VerifiedAssetUrls:
     """仅接受已由 OSS 存在性和匿名访问检查确认的公网地址。"""
 
     main: str = ""
-    sku: str = ""
     sku_by_id: dict[str, str] = field(default_factory=dict)
-    spec_2_image: str = ""
-    spec_2_requested: bool = False
+    spec_images_by_sku: dict[str, dict[int, str]] = field(default_factory=dict)
+    spec_requested_by_sku: dict[str, set[int]] = field(default_factory=dict)
     carousel: tuple[str, ...] = ()
     details: tuple[str, ...] = ()
     verified: bool = False
+    # 旧 worker 构造参数暂时保留；新导出不会用全局图片回填任一 SKU 槽位。
+    sku: str = ""
+    spec_2_image: str = ""
+    spec_2_requested: bool = False
 
 
 def _field_value(field: Any) -> Any:
@@ -108,7 +111,19 @@ def product_rows(
     issues: list[ValidationIssue] = []
     for offset, sku in enumerate(product.skus):
         excel_row = first_excel_row + offset
-        sku_image = assets.sku_by_id.get(str(sku.id)) or assets.sku or assets.main
+        sku_id = str(sku.id)
+        sku_image = assets.sku_by_id.get(sku_id, "") if sku.upload_sku_image else ""
+        spec_images = assets.spec_images_by_sku.get(sku_id, {})
+        requested_specs = assets.spec_requested_by_sku.get(sku_id, set())
+        spec_values = {
+            1: _field_value(sku.spec_1),
+            2: _field_value(sku.spec_2),
+            3: _field_value(sku.spec_3),
+        }
+        written_spec_images = {
+            index: (spec_images.get(index, "") if value not in (None, "") else "")
+            for index, value in spec_values.items()
+        }
         sku_value = _field_value(sku.sku) or form_data.get("sku") or ""
         price_value = _field_value(sku.price)
         if price_value in (None, ""):
@@ -132,12 +147,12 @@ def product_rows(
                 _millimeters_to_centimeters(_field_value(product.package_width)),
                 _millimeters_to_centimeters(_field_value(product.package_height)),
             )),
-            "spec_1": _field_value(sku.spec_1),
-            "spec_1_image": sku_image,
-            "spec_2": _field_value(sku.spec_2),
-            "spec_2_image": assets.spec_2_image,
-            "spec_3": _field_value(sku.spec_3),
-            "spec_3_image": "",
+            "spec_1": spec_values[1],
+            "spec_1_image": written_spec_images[1],
+            "spec_2": spec_values[2],
+            "spec_2_image": written_spec_images[2],
+            "spec_3": spec_values[3],
+            "spec_3_image": written_spec_images[3],
             "sku": sku_value,
             "sku_image": sku_image,
             "price": price_value,
@@ -154,7 +169,7 @@ def product_rows(
         }
         required = {
             "spu", "title", "category_id", "main_image", "weight_kg", "package_dimensions_cm",
-            "sku", "sku_image", "price", "inventory", "carousel_images", "detail_images",
+            "sku", "price", "inventory", "carousel_images", "detail_images",
             "brand_id", "dangerous_goods_code",
         }
         for field in required:
@@ -164,16 +179,26 @@ def product_rows(
                     message=f"导出必填字段为空: {field}", product_id=product.id,
                     spu=_field_value(product.spu), sku=_field_value(sku.sku), field=field, excel_row=excel_row,
                 ))
-        if assets.spec_2_requested and not assets.spec_2_image:
+        if sku.upload_sku_image and not sku_image:
             issues.append(ValidationIssue(
-                level=IssueLevel.ERROR, code="SPEC_2_IMAGE_UPLOAD_FAILED",
-                message="已选择规格2（尺寸图），但未获得通过公网验证的 HTTPS 地址",
+                level=IssueLevel.ERROR, code="SKU_IMAGE_UPLOAD_FAILED",
+                message="已选择上传 SKU 图片，但未获得通过公网验证的 HTTPS 地址",
                 product_id=product.id, spu=_field_value(product.spu), sku=_field_value(sku.sku),
-                field="spec_2_image", excel_row=excel_row,
+                field="sku_image", excel_row=excel_row,
+            ))
+        for spec_index, spec_value in spec_values.items():
+            if spec_value in (None, "") or spec_index not in requested_specs or written_spec_images[spec_index]:
+                continue
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR, code=f"SPEC_{spec_index}_IMAGE_UPLOAD_FAILED",
+                message=f"已选择规格{spec_index}图片，但未获得通过公网验证的 HTTPS 地址",
+                product_id=product.id, spu=_field_value(product.spu), sku=_field_value(sku.sku),
+                field=f"spec_{spec_index}_image", excel_row=excel_row,
             ))
         image_urls = [
-            assets.main, sku_image, *carousel, *details,
-            *([assets.spec_2_image] if assets.spec_2_image else []),
+            assets.main, *carousel, *details,
+            *([sku_image] if sku_image else []),
+            *(value for value in written_spec_images.values() if value),
         ]
         if not assets.verified or not _validate_https(image_urls):
             issues.append(ValidationIssue(

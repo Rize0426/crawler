@@ -2,7 +2,7 @@
 
 import re
 
-from app.domain.contracts import FieldSource, IssueLevel, ProductDraft, ValidationIssue
+from app.domain.contracts import AssetRole, FieldSource, IssueLevel, ProductDraft, ValidationIssue
 
 
 def validate_product(product: ProductDraft) -> list[ValidationIssue]:
@@ -75,6 +75,40 @@ def validate_product(product: ProductDraft) -> list[ValidationIssue]:
             level=IssueLevel.ERROR, code="MAIN_IMAGE_REQUIRED", message="必须且只能指定一张商品主图",
             product_id=product.id, field="assets",
         ))
+    sku_by_id = {sku.id: (index, sku) for index, sku in enumerate(product.skus)}
+    spec_fields = {
+        AssetRole.SPEC_1_IMAGE: "spec_1",
+        AssetRole.SPEC_2_IMAGE: "spec_2",
+        AssetRole.SPEC_3_IMAGE: "spec_3",
+    }
+    slotted_roles = {AssetRole.SKU, *spec_fields}
+    for asset in product.assets:
+        if not asset.valid or asset.role not in slotted_roles:
+            continue
+        if asset.sku_id is None:
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR, code="IMAGE_SKU_REQUIRED",
+                message="SKU 图片和规格图片必须关联到具体 SKU",
+                product_id=product.id, field="assets",
+            ))
+            continue
+        linked = sku_by_id.get(asset.sku_id)
+        if linked is None:
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR, code="IMAGE_SKU_NOT_FOUND",
+                message="图片关联的 SKU 已不存在，请重新选择",
+                product_id=product.id, field="assets",
+            ))
+            continue
+        sku_index, linked_sku = linked
+        spec_field = spec_fields.get(asset.role)
+        if spec_field and getattr(linked_sku, spec_field).value in (None, ""):
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR, code="SPEC_IMAGE_WITHOUT_VALUE",
+                message=f"第 {sku_index + 1} 个变体未填写对应规格，不能关联该规格图片",
+                product_id=product.id, sku=linked_sku.sku.value,
+                field=f"skus.{sku_index}.{spec_field}",
+            ))
     for index, sku in enumerate(product.skus):
         for field_name, value, label in (
             ("sku", sku.sku.value, "SKU 编码"),
@@ -99,10 +133,14 @@ def validate_product(product: ProductDraft) -> list[ValidationIssue]:
                 level=IssueLevel.ERROR, code="STOCK_FORMAT", message=f"第 {index + 1} 个变体的库存须为 0-99999 的整数",
                 product_id=product.id, spu=product.spu.value, sku=sku_value, field=f"skus.{index}.stock",
             ))
-        # 规格2是可选项：为空时不阻断导出，有值时仍严格校验键值格式。
-        for field_name, value, label in (("spec_1", sku.spec_1.value, "规格 1"), ("spec_2", sku.spec_2.value, "规格 2")):
+        # 规格2、规格3是可选项：为空时不阻断导出，有值时仍严格校验键值格式。
+        for field_name, value, label in (
+            ("spec_1", sku.spec_1.value, "规格 1"),
+            ("spec_2", sku.spec_2.value, "规格 2"),
+            ("spec_3", sku.spec_3.value, "规格 3"),
+        ):
             raw = str(value or "")
-            if field_name == "spec_2" and not raw:
+            if field_name in {"spec_2", "spec_3"} and not raw:
                 continue
             if raw and ("：" in raw or ":" not in raw or any(not part.strip() for part in raw.split(":", 1))):
                 issues.append(ValidationIssue(
@@ -110,6 +148,16 @@ def validate_product(product: ProductDraft) -> list[ValidationIssue]:
                     message=f"第 {index + 1} 个变体的{label}须使用英文半角冒号，例如 color:Black",
                     product_id=product.id, spu=product.spu.value, sku=sku_value, field=f"skus.{index}.{field_name}",
                 ))
+        if sku.upload_sku_image and not any(
+            asset.valid and asset.role == AssetRole.SKU and asset.sku_id == sku.id
+            for asset in product.assets
+        ):
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR, code="SKU_IMAGE_REQUIRED",
+                message=f"第 {index + 1} 个变体已勾选上传 SKU 图片，请选择并关联一张图片",
+                product_id=product.id, spu=product.spu.value, sku=sku_value,
+                field=f"skus.{index}.upload_sku_image",
+            ))
     # LLM/视觉推测事实未经人工确认时禁止进入 ready。
     automatic_sources = {FieldSource.LLM, FieldSource.VISION}
     fields = {
