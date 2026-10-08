@@ -73,7 +73,6 @@ _ROLE_ALIASES = {
 
 # 文件名中明确写出的参考标记可用于 API 不可用时排除风格图。
 _STYLE_REFERENCE_MARKERS = ("style", "reference", "inspiration", "moodboard", "风格", "参考", "灵感", "竞品")
-_FRONT_VIEW_MARKERS = ("front", "main", "正面", "正视", "主图", "白底", "cutout")
 _DIMENSION_NUMBER_PATTERN = re.compile(r"\d+(?:[.,]\d+)?")
 _DIMENSION_VALUE_WITH_UNIT_PATTERN = re.compile(
     r"\d+(?:[.,]\d+)?\s*(?:(?:mm|cm|dm|m|inch|inches|ft|foot|feet)(?![a-z])"
@@ -156,13 +155,6 @@ def _filename_marked_style_reference(path: Path) -> bool:
 
     tokens = re.sub(r"[\W_]+", " ", path.stem.lower(), flags=re.UNICODE)
     return any(marker in tokens for marker in _STYLE_REFERENCE_MARKERS)
-
-
-def _filename_marked_front_view(path: Path) -> bool:
-    """判断文件名是否明确标注正视或主图，作为无白底图时的次级选择信号。"""
-
-    tokens = re.sub(r"[\W_]+", " ", path.stem.lower(), flags=re.UNICODE)
-    return any(marker in tokens for marker in _FRONT_VIEW_MARKERS)
 
 
 def _normalize_sku_candidates(sku_candidates: list[str] | None) -> list[str]:
