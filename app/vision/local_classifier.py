@@ -9,8 +9,19 @@ from typing import Any
 from PIL import Image, ImageFilter, ImageStat
 
 
-CLASSIFIER_VERSION = "local-rules-v2"
-_DIMENSION_TERMS = ("尺寸", "规格", "dimension", "dimensions", "size", "spec", "measurement", "measure")
+CLASSIFIER_VERSION = "local-rules-v3"
+_DIMENSION_PHRASES = (
+    "尺寸图", "尺寸表", "尺码表", "规格图", "规格表", "尺寸标注", "尺寸参数", "规格参数", "测量图", "测量表",
+)
+_DIMENSION_ENGLISH_PATTERN = re.compile(
+    r"\b(?:dimensions|measurement|measurements|size\s+chart|size\s+table|dimension\s+chart|specification\s+table)\b",
+    re.I,
+)
+_DIMENSION_VALUE_PATTERN = re.compile(
+    r"\d+(?:[.,]\d+)?\s*(?:(?:mm|cm|in|inch|inches)(?![a-z])|毫米|厘米|英寸)"
+    r"|\d+(?:[.,]\d+)?\s*[x×*]\s*\d+(?:[.,]\d+)?",
+    re.I,
+)
 _DETAIL_TERMS = ("细节", "特写", "detail", "closeup", "close-up", "macro")
 _PACKAGE_TERMS = ("包装", "说明书", "package", "packaging", "manual", "instruction")
 
@@ -18,6 +29,18 @@ _PACKAGE_TERMS = ("包装", "说明书", "package", "packaging", "manual", "inst
 def _name_tokens(path: Path) -> str:
     """将文件名标准化为可审计的分类文本。"""
     return re.sub(r"[\W_]+", " ", path.stem.lower(), flags=re.UNICODE).strip()
+
+
+def _filename_has_dimension_hint(path: Path) -> bool:
+    """仅接受明确尺寸图命名或数值尺寸组合，排除“大尺寸”等营销描述。"""
+
+    stem = path.stem.casefold()
+    searchable = re.sub(r"[_-]+", " ", stem)
+    return (
+        any(phrase in searchable for phrase in _DIMENSION_PHRASES)
+        or bool(_DIMENSION_ENGLISH_PATTERN.search(searchable))
+        or bool(_DIMENSION_VALUE_PATTERN.search(searchable))
+    )
 
 
 def _sku_labels_from_filename(path: Path, sku_candidates: list[str] | None) -> list[str]:
@@ -62,9 +85,7 @@ def classify_image(path: Path, sku_candidates: list[str] | None = None) -> dict[
         stat = ImageStat.Stat(image.resize((32, 32)))
         brightness = sum(stat.mean) / 3 / 255
         edge_ratio = _edge_ratio(image)
-    dimension_hint = any(term in tokens for term in _DIMENSION_TERMS) or bool(
-        re.search(r"(?:\d+(?:[.]\d+)?\s*(?:mm|cm|in|inch)|\d+\s*[x×*]\s*\d+)", tokens)
-    )
+    dimension_hint = _filename_has_dimension_hint(path)
     package_hint = any(term in tokens for term in _PACKAGE_TERMS)
     detail_hint = any(term in tokens for term in _DETAIL_TERMS)
     white_background = brightness >= 0.84 and edge_ratio <= 0.34

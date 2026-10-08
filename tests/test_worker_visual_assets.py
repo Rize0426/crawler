@@ -6,8 +6,13 @@ import unittest
 from types import SimpleNamespace
 from uuid import uuid4
 
-from app.domain.contracts import ProductDraft, SkuDraft
-from app.worker.actors import _draft_sku_candidates, _matched_sku_id, _verified_asset_urls
+from app.domain.contracts import AssetRole, InputAsset, ProductDraft, SkuDraft
+from app.worker.actors import (
+    _apply_visual_asset_classification,
+    _draft_sku_candidates,
+    _matched_sku_id,
+    _verified_asset_urls,
+)
 
 
 class WorkerVisualAssetTests(unittest.TestCase):
@@ -69,6 +74,90 @@ class WorkerVisualAssetTests(unittest.TestCase):
         )
         self.assertEqual(assets.spec_requested_by_sku, {str(sku_id): {1, 2}})
         self.assertTrue(assets.verified)
+
+    def test_main_role_precedes_earlier_white_detail(self) -> None:
+        white_requirement = ["white_background"]
+        detail_url = "https://cdn.example/position-0-detail.jpg"
+        main_url = "https://cdn.example/position-1-main.jpg"
+        records = [
+            SimpleNamespace(
+                role="detail", public_url=detail_url, public_verified=True,
+                sku_id=None, processing_requirements=white_requirement,
+            ),
+            SimpleNamespace(
+                role="main", public_url=main_url, public_verified=True,
+                sku_id=None, processing_requirements=[],
+            ),
+        ]
+
+        assets = _verified_asset_urls(records)
+
+        self.assertEqual(assets.main, main_url)
+        self.assertEqual(assets.carousel, (main_url, detail_url))
+        self.assertEqual(assets.details, (main_url, detail_url))
+
+    def test_main_is_empty_when_main_role_is_missing(self) -> None:
+        first_url = "https://cdn.example/position-0-detail.jpg"
+        white_url = "https://cdn.example/position-1-white-detail.jpg"
+        records = [
+            SimpleNamespace(
+                role="detail", public_url=first_url, public_verified=True,
+                sku_id=None, processing_requirements=[],
+            ),
+            SimpleNamespace(
+                role="detail", public_url=white_url, public_verified=True,
+                sku_id=None, processing_requirements=["white_background"],
+            ),
+        ]
+
+        assets = _verified_asset_urls(records)
+
+        self.assertEqual(assets.main, "")
+        self.assertEqual(assets.carousel, (first_url, white_url))
+        self.assertEqual(assets.details, (first_url, white_url))
+
+    def test_duplicate_size_images_keep_spec_role_for_manual_review(self) -> None:
+        draft = self._draft("SKU-A")
+        draft.assets = [
+            InputAsset(
+                path=f"size-{index}.jpg", filename=f"size-{index}.jpg",
+                mime_type="image/jpeg", width=800, height=800,
+                sha256=str(index) * 64, position=index,
+            )
+            for index in (1, 2)
+        ]
+
+        _apply_visual_asset_classification(draft, [
+            {"role": "spec_1_image", "sku_labels": ["SKU-A"]},
+            {"role": "spec_1_image", "sku_labels": ["SKU-A"]},
+        ], ["SKU-A"])
+
+        self.assertEqual(
+            [asset.role for asset in draft.assets],
+            [AssetRole.SPEC_1_IMAGE, AssetRole.SPEC_1_IMAGE],
+        )
+        self.assertEqual(draft.assets[0].sku_id, draft.skus[0].id)
+        self.assertIsNone(draft.assets[1].sku_id)
+        ProductDraft.model_validate(draft.model_dump(mode="json"))
+
+        records = [
+            SimpleNamespace(
+                role=asset.role.value,
+                public_url=f"https://cdn.example/{asset.filename}",
+                public_verified=True,
+                sku_id=asset.sku_id,
+                processing_requirements=[],
+            )
+            for asset in draft.assets
+        ]
+        urls = _verified_asset_urls(records)
+
+        self.assertEqual(urls.carousel, ())
+        self.assertEqual(urls.details, ())
+        self.assertEqual(
+            urls.spec_images_by_sku,
+            {str(draft.skus[0].id): {1: "https://cdn.example/size-1.jpg"}},
+        )
 
 
 if __name__ == "__main__":

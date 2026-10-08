@@ -20,12 +20,12 @@ import run_pipeline
 from app.pipeline import stages as pipeline_stages
 from app.assets.oss import OssAssetStore, sha256_file, upload_pipeline_assets
 from app.config import image_api_connection, validate_service_config, vision_description_models
-from app.domain.contracts import ImageTextLanguage
-from app.export.excel import write_import_draft
-from app.export.excel import load_product_facts
+from app.domain.contracts import AssetRole, ImageTextLanguage, InputAsset, ProductDraft
+from app.export.excel import _asset_values, _validate_row, load_product_facts, write_import_draft
 from app.generation import images as image_generation
 from app.generation import text as text_generation
 from app.http_client import HttpRequestError
+from app.pipeline.context import context_from_product
 from app.paths import (
     IMAGE_MODULES_CONFIG,
     IMAGE_PROMPT,
@@ -840,6 +840,122 @@ class PipelineLogicTests(unittest.TestCase):
             self.assertTrue(any("sku" in blocker for blocker in audit["blockers"]))
             workbook.close()
 
+    def test_legacy_excel_validates_all_spec_image_urls(self) -> None:
+        """旧导出路径的三个规格图片栏都必须执行 HTTPS 校验。"""
+
+        row = {
+            "spec_1_image": "http://cdn.example/spec-1.jpg",
+            "spec_2_image": "local-spec-2.jpg",
+            "spec_3_image": "ftp://cdn.example/spec-3.jpg",
+        }
+        blockers = _validate_row(row, [], public_assets=True)
+        self.assertEqual(
+            blockers,
+            [
+                "spec_1_image:https_required",
+                "spec_2_image:https_required",
+                "spec_3_image:https_required",
+            ],
+        )
+
+    def test_legacy_excel_does_not_promote_detail_image_to_main(self) -> None:
+        """缺少明确主图时，轮播首张和无角色 main 对象都不能顶替主图。"""
+
+        detail_url = "https://cdn.example/detail.jpg"
+        assets = _asset_values([], {
+            "aggregated_main": "",
+            "main": {"ok": True, "public_url": detail_url},
+            "detail_images": [detail_url],
+        })
+
+        self.assertEqual(assets["main"], "")
+        self.assertEqual(assets["details"], [detail_url])
+
+    def test_legacy_excel_accepts_explicit_main_role_fallback(self) -> None:
+        """聚合字段缺失时，只允许明确 role=main 的上传对象提供主图。"""
+
+        main_url = "https://cdn.example/main.jpg"
+        assets = _asset_values([], {
+            "aggregated_main": "",
+            "main": {"ok": True, "role": "main", "public_url": main_url},
+            "detail_images": [],
+        })
+
+        self.assertEqual(assets["main"], main_url)
+
+    def test_legacy_excel_uses_inline_sku_image_only_when_selected(self) -> None:
+        """资产映射缺失时只为显式勾选的 SKU 使用行内图片。"""
+
+        listing = {"title": "Generic Product", "bullet_points": [], "description": "Description"}
+        facts = {
+            "spu": "SPU-1", "category_id": "100", "weight_kg": 1,
+            "package_dimensions_cm": "1x2x3", "brand_id": "200", "dangerous_goods_code": 0,
+            "skus": [
+                {
+                    "id": "sku-selected", "sku": "SKU-SELECTED", "price": 10, "inventory": 1,
+                    "spec_1": "  ", "spec_2": "\t", "spec_3": "\n",
+                    "spec_1_image": "https://cdn.example/spec-1.jpg",
+                    "spec_2_image": "https://cdn.example/spec-2.jpg",
+                    "spec_3_image": "https://cdn.example/spec-3.jpg",
+                    "upload_sku_image": True, "sku_image": "https://cdn.example/selected.jpg",
+                },
+                {
+                    "id": "sku-default", "sku": "SKU-DEFAULT", "price": 11, "inventory": 2,
+                    "upload_sku_image": False, "sku_image": "https://cdn.example/must-not-export.jpg",
+                },
+            ],
+        }
+        asset_bundle = {
+            "public_access_complete": True,
+            "aggregated_main": "https://cdn.example/main.jpg",
+            "detail_images": ["https://cdn.example/detail.jpg"],
+            "input_assets": [],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "result.xlsx"
+            audit = write_import_draft(
+                target, listing, [], facts=facts, asset_bundle=asset_bundle,
+            )
+            workbook = load_workbook(target, read_only=True, data_only=False)
+            sheet = workbook["0"]
+            selected = [sheet.cell(3, column).value for column in (8, 10, 12, 14)]
+            default_sku_image = sheet.cell(4, 14).value
+            workbook.close()
+
+        self.assertTrue(audit["import_ready"])
+        self.assertEqual(selected, [None, None, None, "https://cdn.example/selected.jpg"])
+        self.assertIsNone(default_sku_image)
+
+    def test_product_context_refreshes_facts_and_keeps_seed_text(self) -> None:
+        """重复构建上下文时刷新业务事实，但保留首次固化的 seed 文本。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sku = ProductDraft().skus[0]
+            sku.sku.value = "SKU-OLD"
+            sku.spec_1.value = "color:Black"
+            product = ProductDraft(skus=[sku], assets=[InputAsset(
+                role=AssetRole.SPEC_1_IMAGE, sku_id=sku.id, path=str(root / "spec.png"),
+                filename="spec.png", mime_type="image/png", width=16, height=16, sha256="a" * 64,
+            )])
+            product.listing.english_title.value = "Original Title"
+            first = context_from_product(product, root / "output")
+            original_seed = first.seed_listing_path.read_text(encoding="utf-8")
+            self.assertEqual([asset.role for asset in first.input_assets], ["spec_1_image"])
+
+            product.listing.english_title.value = "Optimized Title"
+            sku.sku.value = "SKU-NEW"
+            sku.spec_1.value = " \t "
+            refreshed = context_from_product(product, root / "output")
+            facts = json.loads(refreshed.product_facts_path.read_text(encoding="utf-8"))
+            refreshed_seed = refreshed.seed_listing_path.read_text(encoding="utf-8")
+
+        self.assertEqual(facts["skus"][0]["sku"], "SKU-NEW")
+        self.assertEqual(facts["skus"][0]["spec_1"], " \t ")
+        self.assertEqual(refreshed_seed, original_seed)
+        self.assertNotIn("Optimized Title", original_seed)
+        self.assertFalse(refreshed.input_assets)
+
     def test_oss_upload_uses_sha256_key_and_is_idempotent(self) -> None:
         """A repeated local image must resolve to one stable OSS object key."""
 
@@ -933,6 +1049,93 @@ class PipelineLogicTests(unittest.TestCase):
             }
             self.assertTrue(optional_urls.isdisjoint(result["detail_images"]))
             self.assertTrue(optional_urls.isdisjoint(result["banner_images"]))
+
+    def test_pipeline_upload_tags_legacy_seed_as_main(self) -> None:
+        """无 input_assets 的兼容上传必须给种子图保留明确主图角色。"""
+
+        class FakeStore:
+            def __init__(self, config: dict[str, str]) -> None:
+                pass
+
+            def upload(self, path: Path, *, product_id: str, role: str) -> dict:
+                return {
+                    "ok": True, "local_path": str(path.resolve()),
+                    "public_url": "https://cdn.example/main.jpg", "public_reachable": True,
+                }
+
+        with tempfile.TemporaryDirectory() as directory:
+            seed = Path(directory) / "seed.png"
+            Image.new("RGB", (16, 16), "white").save(seed)
+            with patch("app.assets.oss.OssAssetStore", FakeStore):
+                result = upload_pipeline_assets({}, seed, [], product_id="product")
+
+        self.assertEqual(result["main"]["role"], "main")
+        self.assertEqual(result["aggregated_main"], "https://cdn.example/main.jpg")
+
+    def test_pipeline_main_upload_failure_keeps_role_and_no_detail_fallback(self) -> None:
+        """主图上传失败时保留角色供审计，生成详情图不得静默顶替主图。"""
+
+        class FakeStore:
+            def __init__(self, config: dict[str, str]) -> None:
+                pass
+
+            def upload(self, path: Path, *, product_id: str, role: str) -> dict:
+                if role == "main":
+                    raise RuntimeError("main upload failed")
+                return {
+                    "ok": True, "local_path": str(path.resolve()),
+                    "public_url": "https://cdn.example/detail.jpg", "public_reachable": True,
+                }
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            seed = root / "seed.png"
+            detail = root / "detail.png"
+            Image.new("RGB", (16, 16), "white").save(seed)
+            Image.new("RGB", (16, 16), "blue").save(detail)
+            with patch("app.assets.oss.OssAssetStore", FakeStore):
+                result = upload_pipeline_assets(
+                    {}, seed, [{"ok": True, "output": str(detail), "slot": "detail"}],
+                    product_id="product",
+                )
+
+        self.assertFalse(result["main"]["ok"])
+        self.assertEqual(result["main"]["role"], "main")
+        self.assertEqual(result["aggregated_main"], "")
+        self.assertEqual(result["detail_images"], ["https://cdn.example/detail.jpg"])
+
+    def test_pipeline_legacy_main_failure_is_in_input_audit(self) -> None:
+        """历史输入缺少主图且种子图上传失败时，失败记录必须进入输入资产审计。"""
+
+        class FakeStore:
+            def __init__(self, config: dict[str, str]) -> None:
+                pass
+
+            def upload(self, path: Path, *, product_id: str, role: str) -> dict:
+                if role == "main":
+                    raise RuntimeError("main upload failed")
+                return {
+                    "ok": True, "local_path": str(path.resolve()), "role": role,
+                    "public_url": "https://cdn.example/detail.jpg", "public_reachable": True,
+                }
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            seed = root / "seed.png"
+            detail = root / "detail.png"
+            Image.new("RGB", (16, 16), "white").save(seed)
+            Image.new("RGB", (16, 16), "blue").save(detail)
+            with patch("app.assets.oss.OssAssetStore", FakeStore):
+                result = upload_pipeline_assets(
+                    {}, seed, [], product_id="product",
+                    input_assets=[{"path": str(detail), "role": "detail", "position": 0}],
+                )
+
+        self.assertFalse(result["upload_complete"])
+        self.assertEqual(result["input_assets"][0]["role"], "main")
+        self.assertFalse(result["input_assets"][0]["ok"])
+        self.assertEqual(result["aggregated_main"], "")
+        self.assertEqual(result["detail_images"], ["https://cdn.example/detail.jpg"])
 
     def test_preflight_validates_services_without_exposing_values(self) -> None:
         """Preflight reports key names and blockers, never credential values."""

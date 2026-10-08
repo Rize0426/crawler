@@ -32,6 +32,14 @@ describe('批次 SKU 与规格图片交互', () => {
     expect(source).toContain("target.sku_id = typeof skuId === 'string' && skuId ? skuId : null")
   })
 
+  it('删除 SKU 时将其专用图片移至其他并解除关联', () => {
+    expect(source).toContain('const linkedAssets = localDraft.value.assets.filter((asset) => asset.sku_id === sku.id)')
+    expect(source).toContain('const dedicatedAssets = linkedAssets.filter((asset) => slottedAssetRoles.has(asset.role))')
+    expect(source).toContain('张 SKU/规格专用图片关联此 SKU，删除后将移至“其他”并取消 SKU 关联。')
+    expect(source).toMatch(/linkedAssets\.forEach\(\(asset\) => \{\s+if \(slottedAssetRoles\.has\(asset\.role\)\) asset\.role = 'other'\s+asset\.sku_id = null\s+\}\)/)
+    expect(source).not.toContain('删除并转为公共图片')
+  })
+
   it('窄屏下 SKU 操作和图片槽位不会撑出容器', () => {
     expect(styles).toContain('@media (max-width: 600px)')
     expect(styles).toContain('.sku-row-actions { flex: 1 1 100%; justify-content: space-between; }')

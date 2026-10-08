@@ -42,6 +42,12 @@ def _field_value(field: Any) -> Any:
     return field.value if field is not None else None
 
 
+def _has_nonblank_value(value: Any) -> bool:
+    """把仅含空白字符的规格值视为空。"""
+
+    return value is not None and bool(str(value).strip())
+
+
 def _millimeters_to_centimeters(value: Any) -> str:
     """使用十进制定点换算，避免 Excel 中出现二进制浮点噪声。"""
 
@@ -121,7 +127,7 @@ def product_rows(
             3: _field_value(sku.spec_3),
         }
         written_spec_images = {
-            index: (spec_images.get(index, "") if value not in (None, "") else "")
+            index: (spec_images.get(index, "") if _has_nonblank_value(value) else "")
             for index, value in spec_values.items()
         }
         sku_value = _field_value(sku.sku) or form_data.get("sku") or ""
@@ -187,7 +193,11 @@ def product_rows(
                 field="sku_image", excel_row=excel_row,
             ))
         for spec_index, spec_value in spec_values.items():
-            if spec_value in (None, "") or spec_index not in requested_specs or written_spec_images[spec_index]:
+            if (
+                not _has_nonblank_value(spec_value)
+                or spec_index not in requested_specs
+                or written_spec_images[spec_index]
+            ):
                 continue
             issues.append(ValidationIssue(
                 level=IssueLevel.ERROR, code=f"SPEC_{spec_index}_IMAGE_UPLOAD_FAILED",

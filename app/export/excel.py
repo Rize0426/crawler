@@ -26,6 +26,12 @@ def load_json_object(path: Path) -> dict[str, Any]:
     return value
 
 
+def _has_nonblank_value(value: Any) -> bool:
+    """把仅含空白字符的规格值视为空。"""
+
+    return value is not None and bool(str(value).strip())
+
+
 def load_product_facts(path: Path = PRODUCT_FACTS) -> dict[str, Any]:
     """读取业务事实，缺失值保持为空并由导出校验报告阻塞。"""
 
@@ -121,9 +127,9 @@ def _asset_values(image_results: list[dict[str, Any]], asset_bundle: dict[str, A
     if asset_bundle:
         main_asset = asset_bundle.get("main") or {}
         aggregated = list(asset_bundle.get("detail_images") or asset_bundle.get("banner_images") or [])
-        main = asset_bundle.get("aggregated_main") or (aggregated[0] if aggregated else "")
-        if not main and main_asset.get("ok"):
-            main = main_asset.get("public_url") or main_asset.get("local_path")
+        main = str(asset_bundle.get("aggregated_main") or "")
+        if not main and main_asset.get("ok") and main_asset.get("role") == "main":
+            main = str(main_asset.get("public_url") or main_asset.get("local_path") or "")
         input_assets = list(asset_bundle.get("all_input_assets") or asset_bundle.get("input_assets") or [])
         excluded_roles = {"sku", "spec_1_image", "spec_2_image", "spec_3_image", "style_reference"}
         details = aggregated or [
@@ -165,7 +171,10 @@ def _validate_row(row: dict[str, Any], required: list[str], *, public_assets: bo
     """校验单行必填字段和图片 HTTPS 要求，返回阻塞原因。"""
 
     blockers = [field for field in required if row.get(field) in (None, "", [])]
-    for field in ("main_image", "sku_image", "carousel_images", "detail_images"):
+    for field in (
+        "main_image", "sku_image", "spec_1_image", "spec_2_image", "spec_3_image",
+        "carousel_images", "detail_images",
+    ):
         value = str(row.get(field) or "")
         urls = [part.strip() for part in value.split(",") if part.strip()]
         if value and (not urls or any(not url.startswith("https://") for url in urls)):
@@ -239,12 +248,15 @@ def write_import_draft(
         spec_images = {
             index: (
                 mapped_spec_images.get(index) or sku.get(f"spec_{index}_image", "")
-                if spec_values[index] not in (None, "") else ""
+                if _has_nonblank_value(spec_values[index]) else ""
             )
             for index in (1, 2, 3)
         }
         upload_sku_image = sku.get("upload_sku_image") is True
-        sku_image = assets["sku_by_id"].get(sku_id, "") if upload_sku_image else ""
+        sku_image = (
+            assets["sku_by_id"].get(sku_id) or sku.get("sku_image", "")
+            if upload_sku_image else ""
+        )
         values = {
             "spu": product_facts.get("spu", ""),
             "title": str(listing.get("title") or "")[:150],
@@ -276,7 +288,7 @@ def write_import_draft(
         blockers.extend(
             f"spec_{index}_image:selected_but_unavailable"
             for index in requested_specs
-            if spec_values[index] not in (None, "") and not spec_images[index]
+            if _has_nonblank_value(spec_values[index]) and not spec_images[index]
         )
         all_blockers.extend(f"row {row_number}: {blocker}" for blocker in blockers)
         for field, column in columns.items():

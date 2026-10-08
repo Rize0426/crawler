@@ -71,7 +71,7 @@ def aggregate_uploaded_images(
     input_assets: list[dict[str, Any]],
     generated_assets: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """聚合全部已上传图片，去重并把白底主图置于首位。"""
+    """聚合全部已上传图片，去重并把明确标记的主图置于首位。"""
 
     excluded_roles = {"sku", "spec_1_image", "spec_2_image", "spec_3_image", "style_reference"}
     candidates = [
@@ -86,25 +86,13 @@ def aggregate_uploaded_images(
             continue
         seen.add(key)
         unique.append(item)
-    # 白底标记优先于角色名：视觉分类偶尔会把白底商品图标成 detail/other，
-    # 但它仍应作为详情图和轮播图的首张主图。风格参考图不参与主图竞争。
-    white_candidates = [
-        item for item in unique
-        if item.get("white_background") and item.get("role") != "style_reference"
-    ]
-    white_main = next((item for item in white_candidates if item.get("role") == "main"), None)
-    white_main = white_main or (white_candidates[0] if white_candidates else None)
-    if white_main is None:
-        white_main = next((
-            item for item in input_assets
-            if item.get("ok") and item.get("public_url") and item.get("role") not in excluded_roles
-        ), None)
-    ordered = [item for item in unique if item is not white_main]
-    if white_main is not None:
-        ordered.insert(0, white_main)
+    main = next((item for item in unique if item.get("role") == "main"), None)
+    ordered = [item for item in unique if item is not main]
+    if main is not None:
+        ordered.insert(0, main)
     urls = [str(item["public_url"]) for item in ordered]
     return {
-        "main": str(white_main.get("public_url")) if white_main else "",
+        "main": str(main.get("public_url")) if main else "",
         "urls": urls,
         "detail_images": urls,
         "banner_images": urls,
@@ -240,17 +228,27 @@ def upload_pipeline_assets(
             # 历史快照可能缺少角色标记，仍上传种子图并作为主图候选。
             try:
                 main = store.upload(seed_image, product_id=product_id, role="main")
+                main["role"] = "main"
                 main["white_background"] = False
                 uploaded_all_inputs.insert(0, main)
                 uploaded_inputs.insert(0, main)
             except Exception as error:
-                main = {"ok": False, "error": "Main image is unavailable"}
+                main = {
+                    "ok": False, "local_path": str(seed_image.resolve()),
+                    "role": "main", "error": "Main image is unavailable",
+                }
+                uploaded_all_inputs.insert(0, main)
+                uploaded_inputs.insert(0, main)
                 issues.append({"asset": "main", "error": str(error)[:500]})
     else:
         try:
             main = store.upload(seed_image, product_id=product_id, role="main")
+            main["role"] = "main"
         except Exception as error:
-            main = {"ok": False, "local_path": str(seed_image.resolve()), "error": str(error)[:500]}
+            main = {
+                "ok": False, "local_path": str(seed_image.resolve()),
+                "role": "main", "error": str(error)[:500],
+            }
             issues.append({"asset": "main", "error": str(error)[:500]})
 
     details: list[dict[str, Any]] = []

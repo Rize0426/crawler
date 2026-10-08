@@ -23,7 +23,7 @@ from app.vision.local_classifier import CLASSIFIER_VERSION, classify_images, sel
 from app.vision.rate_limit import vision_request_slot
 
 
-VISION_SCHEMA_VERSION = 6
+VISION_SCHEMA_VERSION = 7
 IMAGE_COPY_FIELDS = ("image_title", "product_name", "product_info")
 
 # 视觉解析的字段是稳定的内部契约，模型输出的中英文别名会在边界处归一化。
@@ -74,6 +74,18 @@ _ROLE_ALIASES = {
 # 文件名中明确写出的参考标记可用于 API 不可用时排除风格图。
 _STYLE_REFERENCE_MARKERS = ("style", "reference", "inspiration", "moodboard", "风格", "参考", "灵感", "竞品")
 _FRONT_VIEW_MARKERS = ("front", "main", "正面", "正视", "主图", "白底", "cutout")
+_DIMENSION_NUMBER_PATTERN = re.compile(r"\d+(?:[.,]\d+)?")
+_DIMENSION_VALUE_WITH_UNIT_PATTERN = re.compile(
+    r"\d+(?:[.,]\d+)?\s*(?:(?:mm|cm|dm|m|inch|inches|ft|foot|feet)(?![a-z])"
+    r"|in\.?\s*(?=[x×*;/,)]|$)|毫米|厘米|分米|米|英寸|英尺)",
+    re.I,
+)
+_DIMENSION_TABLE_UNIT_PATTERN = re.compile(
+    r"\(\s*(?:mm|cm|dm|m|in|inch|inches|ft|foot|feet)\s*\)"
+    r"|(?:单位|unit|measurement\s+unit)\s*[:：=]?\s*"
+    r"(?:mm|cm|dm|m|in|inch|inches|ft|foot|feet|毫米|厘米|分米|米|英寸|英尺)(?![a-z])",
+    re.I,
+)
 
 
 def _read_analysis_text(txt_path: Path | str | None, txt_content: str | None) -> str:
@@ -172,6 +184,24 @@ def _normalize_sku_labels(value: Any, sku_candidates: list[str]) -> list[str]:
     ))
 
 
+def _has_auditable_dimension_evidence(value: Any) -> bool:
+    """尺寸证据必须同时包含可见数值和明确测量单位。"""
+
+    if not isinstance(value, str):
+        return False
+    evidence = value.strip()
+    return bool(
+        evidence
+        and (
+            _DIMENSION_VALUE_WITH_UNIT_PATTERN.search(evidence)
+            or (
+                _DIMENSION_NUMBER_PATTERN.search(evidence)
+                and _DIMENSION_TABLE_UNIT_PATTERN.search(evidence)
+            )
+        )
+    )
+
+
 def _analysis_prompt(image_names: list[str], txt_text: str, sku_candidates: list[str]) -> str:
     """生成多图分类与表单提取提示词；不修改任何生图提示词模板。"""
 
@@ -179,13 +209,22 @@ def _analysis_prompt(image_names: list[str], txt_text: str, sku_candidates: list
     return (
         "你是商品目录视觉解析器。请同时分析同一商品目录中的全部图片和商品 TXT 内容，"
         "只根据图片可见内容与 TXT 明文提取，不要臆造品牌、材质、尺寸、认证、数量或不可见功能。"
-        "图片角色必须从 main_image、spec_1_image、detail_images、excluded_style_references 中选择："
-        "main_image 仅用于纯白背景且无遮挡的商品主图；spec_1_image 用于含测量标尺、尺码参数表、"
-        "cm/inch/Size 或表格的图片；detail_images 为其余商品展示/细节图；excluded_style_references 是风格参考图，"
-        "不得进入最终商品图片列表。若没有纯白主图，请将最接近正视角的图片标记为 main_image，"
-        "并设置 white_background=false、front_view=true；若仍无法判断则按输入顺序选择第一张。"
+        "图片角色必须从 main_image、size_chart_images、detail_images、excluded_style_references 中选择："
+        "main_image 仅用于明确标记为商品主图的图片（通常是纯白背景且无遮挡的商品主图）；"
+        "如果没有明确主图，main_image 必须返回 null，不得把 detail_images 中的白底图、正视图或第一张图顶替为主图。"
+        "size_chart_images 只允许用于清晰包含"
+        "具体数值与明确测量单位的图片（如 211.4 mm、12 cm、4 in）。测量标尺、尺寸标注线和尺码参数表"
+        "也必须能看见数值与 mm/cm/in/inch/毫米/厘米/英寸等单位，单位允许出现在表头。"
+        "单独出现“大尺寸”“大号”“large size”“Size”“浮雕细节”等营销描述，或只有普通文字/表格但"
+        "没有上述尺寸证据时，必须归入 detail_images，禁止归入 size_chart_images。"
+        "detail_images 为其余商品展示/细节图；excluded_style_references 是风格参考图，"
+        "不得进入最终商品图片列表。white_background 和 front_view 只作为审计元数据返回，不参与替代主图。"
         "保持每张输入图片的 file 字段为输入文件名或 1 开始的序号。每张图片都必须返回 sku_labels 数组；"
         "只能逐字使用下方 SKU 候选中的完整编码，可以多选，无法确认或候选为空时返回空数组，禁止生成或改写编码。"
+        "每张图片还必须返回 is_dimension_image、dimension_evidence_type 和 dimension_evidence_text；"
+        "dimension_evidence_type 只能是 measurement、size_table、ruler、none 之一。"
+        "dimension_evidence_text 必须逐字抄录图片中可见的尺寸证据（包括数值和 mm/cm/in/inch/毫米/厘米/英寸等单位；"
+        "尺码表单位在表头时连同表头一起抄录），禁止概括、翻译或补写；没有这类原文证据时必须返回空字符串并将类型设为 none。"
         "商品表单字段必须放在 form_data 中，键名使用 product_name、category、specifications、"
         "material、selling_points、description、core_keyword；缺失字段返回空字符串或空数组。"
         "如果 TXT 同时包含 Amazon listing asset guide、Image order suggestion 或交付文件说明，"
@@ -194,7 +233,8 @@ def _analysis_prompt(image_names: list[str], txt_text: str, sku_candidates: list
         "只返回一个 JSON 对象，不要 Markdown 代码块，结构必须为："
         '{"same_subject":true,"main_image":1,"size_chart_images":[2],'
         '"detail_images":[3],"excluded_style_references":[4],'
-        '"images":[{"file":"...","role":"main_image","sku_labels":[], '
+        '"images":[{"file":"...","role":"main_image","sku_labels":[],"is_dimension_image":false,'
+        '"dimension_evidence_type":"none","dimension_evidence_text":"",'
         '"white_background":true,"front_view":true,"confidence":0.0}],'
         '"form_data":{"product_name":"","category":"","specifications":"",'
         '"material":"","selling_points":[],"description":"","core_keyword":""},'
@@ -272,30 +312,9 @@ def _local_analysis(
     ]
     main = main_candidates[0] if main_candidates else None
     if main is None:
-        # 没有白底主图时优先使用文件名明确标记的正视图，再退回第一张非风格图。
-        front_index = next(
-            (index for index, path in enumerate(paths, 1)
-             if index not in style_indices and _filename_marked_front_view(path)),
-            None,
+        result.setdefault("warnings", []).append(
+            "未检测到明确 role=main 的商品主图，主图保持为空并需人工复核"
         )
-        fallback_index = front_index or next(
-            (
-                index for index in range(1, len(paths) + 1)
-                if index not in style_indices
-                and index <= len(images)
-                and images[index - 1].get("role") != "spec_1_image"
-            ),
-            None,
-        )
-        if fallback_index is not None and fallback_index <= len(images):
-            images[fallback_index - 1]["role"] = "main"
-            images[fallback_index - 1]["category"] = "main_image"
-            images[fallback_index - 1]["is_dimension_image"] = False
-            images[fallback_index - 1]["fallback_main"] = True
-            main = images[fallback_index - 1]
-            result.setdefault("warnings", []).append(
-                "未检测到白底主图，已按正视角或输入顺序兜底选择主图"
-            )
     size_chart = [
         item["file"] for index, item in enumerate(images, 1)
         if item.get("role") == "spec_1_image" and index not in style_indices
@@ -337,24 +356,15 @@ def _normalize_analysis(
     raw_images = value.get("images") if isinstance(value.get("images"), list) else []
     # 兼容网关只返回顶层分组数组而没有 images 明细的情况；顶层字段优先级更高。
     grouped_images: list[dict[str, Any]] = []
-    explicit_main_path: Path | None = None
-
     def add_group(value_to_add: Any, role: str, *, single: bool = False) -> None:
         """把序号、文件名或路径转换成统一的模型图片明细。"""
-
-        nonlocal explicit_main_path
         values = [value_to_add] if single else (
             value_to_add if isinstance(value_to_add, list) else ([value_to_add] if value_to_add not in (None, "") else [])
         )
         for raw_value in values:
             item = {"file": raw_value, "role": role, "confidence": 0.5}
-            if role == "main":
-                item["white_background"] = True
-                item["front_view"] = True
             candidate, _ = _image_entry_for_path(item, paths)
             if candidate is not None:
-                if role == "main" and explicit_main_path is None:
-                    explicit_main_path = candidate
                 detailed = next((
                     raw for raw in raw_images
                     if _image_entry_for_path(raw, paths)[0] == candidate
@@ -371,6 +381,7 @@ def _normalize_analysis(
     raw_images = [*grouped_images, *raw_images]
     normalized_images: list[dict[str, Any]] = []
     seen: set[str] = set()
+    normalization_warnings: list[str] = []
     for raw in raw_images:
         path, item = _image_entry_for_path(raw, paths)
         if path is None or str(path.resolve()) in seen:
@@ -378,6 +389,17 @@ def _normalize_analysis(
         seen.add(str(path.resolve()))
         raw_role = str(item.get("role") or item.get("category") or "other").strip().lower()
         role = _ROLE_ALIASES.get(raw_role, "other")
+        dimension_evidence_type = str(item.get("dimension_evidence_type") or "").strip().lower()
+        raw_dimension_evidence = item.get("dimension_evidence_text")
+        dimension_evidence_text = (
+            raw_dimension_evidence.strip() if isinstance(raw_dimension_evidence, str) else ""
+        )
+        # 尺寸图采用失败关闭策略：旧响应或模型角色判断缺少可审计原文证据时一律回到详情图。
+        if role == "spec_1_image" and not _has_auditable_dimension_evidence(dimension_evidence_text):
+            role = "detail"
+            normalization_warnings.append(
+                f"模型将 {path.name} 标为尺寸图但缺少“数值 + 测量单位”的可审计原文证据，已归入详情图"
+            )
         confidence = item.get("confidence", 0.0)
         try:
             confidence = max(0.0, min(float(confidence), 1.0))
@@ -395,6 +417,8 @@ def _normalize_analysis(
             "sku_labels": _normalize_sku_labels(item.get("sku_labels"), sku_candidates),
             "is_subject": role != "style_reference",
             "is_dimension_image": role == "spec_1_image",
+            "dimension_evidence_type": dimension_evidence_type or None,
+            "dimension_evidence_text": dimension_evidence_text or None,
             "is_style_reference": role == "style_reference" or bool(item.get("is_style_reference")),
             "white_background": bool(item.get("white_background", False)),
             "front_view": bool(item.get("front_view", False)),
@@ -415,32 +439,13 @@ def _normalize_analysis(
             })
     order = {str(path.resolve()): index for index, path in enumerate(paths)}
     normalized_images.sort(key=lambda item: order.get(str(item.get("file")), len(order)))
-    main = next(
-        (item for item in normalized_images
-         if item["role"] == "main" and (item["white_background"] or (
-             explicit_main_path is not None and item["file"] == str(explicit_main_path.resolve())
-         ))),
-        None,
-    )
+    # 主图身份只由归一化后的角色决定；white_background 仅保留为审计元数据，
+    # 不能覆盖或否定模型已经给出的 main 角色。
+    main = next((item for item in normalized_images if item["role"] == "main"), None)
     warnings = [str(item) for item in value.get("warnings", []) if str(item).strip()] if isinstance(value.get("warnings"), list) else []
+    warnings.extend(normalization_warnings)
     if main is None:
-        main_excluded_roles = {
-            "style_reference", "sku", "spec_1_image", "spec_2_image", "spec_3_image",
-        }
-        main = next((
-            item for item in normalized_images
-            if item.get("front_view") and item["role"] not in main_excluded_roles
-        ), None)
-        if main is None:
-            main = next((
-                item for item in normalized_images if item["role"] not in main_excluded_roles
-            ), None)
-        if main is not None:
-            main["role"] = "main"
-            main["category"] = "main_image"
-            main["is_dimension_image"] = False
-            main["fallback_main"] = True
-            warnings.append("未检测到白底主图，已按正视角或输入顺序降级选择主图")
+        warnings.append("未检测到明确 role=main 的商品主图，主图保持为空并需人工复核")
     size_chart = [item["file"] for item in normalized_images if item["role"] == "spec_1_image"]
     # 模型明确标记为 other 的普通展示图也属于详情图，风格图和规格图不会混入。
     details = [

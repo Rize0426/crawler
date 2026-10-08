@@ -199,29 +199,43 @@ class BatchExcelTests(unittest.TestCase):
             {"SKU_IMAGE_UPLOAD_FAILED", "SPEC_2_IMAGE_UPLOAD_FAILED"},
         )
 
-    def test_blank_spec_2_never_exports_a_spec_2_image(self) -> None:
+    def test_whitespace_only_specs_never_export_spec_images(self) -> None:
         batch = Batch.model_validate_json((FIXTURES / "single_product_single_sku.json").read_text(encoding="utf-8"))
         product = batch.products[0]
         complete_product(product)
-        sku_id = str(product.skus[0].id)
+        sku = product.skus[0]
+        for index in (1, 2, 3):
+            getattr(sku, f"spec_{index}").value = " \t "
+        sku_id = str(sku.id)
         assets = VerifiedAssetUrls(
             main="https://cdn.example/main.jpg",
-            spec_images_by_sku={sku_id: {2: "https://cdn.example/dimensions.jpg"}},
-            spec_requested_by_sku={sku_id: {2}}, carousel=("https://cdn.example/carousel.jpg",),
+            spec_images_by_sku={
+                sku_id: {
+                    index: f"https://cdn.example/spec-{index}.jpg"
+                    for index in (1, 2, 3)
+                }
+            },
+            spec_requested_by_sku={sku_id: {1, 2, 3}}, carousel=("https://cdn.example/carousel.jpg",),
             details=("https://cdn.example/detail.jpg",), verified=True,
         )
         rows, issues = product_rows(product, assets, first_excel_row=3)
-        self.assertEqual(rows[0]["spec_2_image"], "")
-        self.assertFalse(any(issue.field == "spec_2_image" for issue in issues))
+        self.assertEqual(
+            [rows[0][f"spec_{index}_image"] for index in (1, 2, 3)],
+            ["", "", ""],
+        )
+        self.assertFalse(any(
+            issue.field in {"spec_1_image", "spec_2_image", "spec_3_image"}
+            for issue in issues
+        ))
         with tempfile.TemporaryDirectory() as directory:
             report = export_batch(
                 str(batch.id), [product], {str(product.id): assets},
                 Path(directory), IMPORT_TEMPLATE, IMPORT_MAPPING,
             )
             workbook = load_workbook(report["artifacts"]["ready"], read_only=True)
-            exported = workbook["0"].cell(3, 10).value
+            exported = [workbook["0"].cell(3, column).value for column in (8, 10, 12)]
             workbook.close()
-        self.assertIsNone(exported)
+        self.assertEqual(exported, [None, None, None])
 
     def test_selected_spec_image_without_verified_url_blocks_ready_export(self) -> None:
         batch = Batch.model_validate_json((FIXTURES / "single_product_single_sku.json").read_text(encoding="utf-8"))

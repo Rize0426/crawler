@@ -13,6 +13,7 @@ from PIL import Image
 
 import app.importers.vision as vision_module
 from app.importers.vision import analyze_product_images, describe_single_product_image
+from app.vision.local_classifier import classify_image
 
 
 class LocalClassifierTests(unittest.TestCase):
@@ -33,22 +34,50 @@ Image order suggestion:
         self.assertEqual(values["selling_points"], ["兔耳可拆结构。", "抽屉式收纳。"])
 
     def test_dimension_image_comes_from_local_rules(self) -> None:
+        """本地尺寸词筛选应独占尺寸图分组，并在内部映射为规格 1 图片。"""
+
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "商品尺寸图.png"
             Image.new("RGB", (320, 240), "white").save(path)
             result = analyze_product_images([path], {"AIHUB_API_KEY": "must-not-be-read"})
         self.assertEqual(result["provider"], "local_rules")
+        self.assertIsNone(result["main_image"])
+        self.assertEqual(result["size_chart_images"], [str(path.resolve())])
+        self.assertNotIn(str(path.resolve()), result["detail_images"])
         self.assertEqual(result["images"][0]["role"], "spec_1_image")
         self.assertEqual(result["images"][0]["category"], "spec_1_image")
         self.assertTrue(result["images"][0]["is_dimension_image"])
+
+    def test_local_dimension_rules_reject_marketing_size_and_keep_measurements(self) -> None:
+        """本地文件名规则不把“大尺寸”营销词当尺寸图，并保留明确尺寸证据。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = [
+                root / "大尺寸浮雕细节.jpg",
+                root / "商品尺寸图.png",
+                root / "产品-211.4mm-x-89.1mm.jpg",
+                root / "产品211.4毫米尺寸.jpg",
+            ]
+            for path in paths:
+                Image.new("RGB", (320, 240), "gray").save(path)
+            images = [classify_image(path) for path in paths]
+
+        self.assertEqual(images[0]["role"], "detail")
+        self.assertFalse(images[0]["is_dimension_image"])
+        self.assertEqual(
+            [item["role"] for item in images[1:]],
+            ["spec_1_image", "spec_1_image", "spec_1_image"],
+        )
+        self.assertTrue(all(item["is_dimension_image"] for item in images[1:]))
 
     def test_local_classifier_matches_only_filename_sku_candidates(self) -> None:
         """本地分类只从文件名命中候选 SKU，未知编码保持空标签。"""
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            matched = root / "尺寸_SKU-001-RED.png"
-            unknown = root / "尺寸_UNKNOWN.png"
+            matched = root / "尺寸图_SKU-001-RED.png"
+            unknown = root / "尺寸图_UNKNOWN.png"
             Image.new("RGB", (320, 240), "white").save(matched)
             Image.new("RGB", (320, 240), "white").save(unknown)
             result = analyze_product_images(
@@ -174,7 +203,11 @@ Image order suggestion:
                 "style_reference_images": [4],
                 "images": [
                     {"file": 1, "role": "main_image", "sku_labels": ["SKU-A", "INVALID"], "white_background": True, "front_view": True, "confidence": 0.98},
-                    {"file": 2, "role": "size_chart_images", "sku_labels": ["SKU-A", "SKU-B"], "confidence": 0.92},
+                    {
+                        "file": 2, "role": "size_chart_images", "sku_labels": ["SKU-A", "SKU-B"],
+                        "is_dimension_image": True, "dimension_evidence_type": "measurement",
+                        "dimension_evidence_text": "12 cm x 8 cm", "confidence": 0.92,
+                    },
                     {"file": 3, "role": "detail_images", "confidence": 0.9},
                     {"file": 4, "role": "excluded_style_references", "confidence": 0.88},
                 ],
@@ -213,8 +246,143 @@ Image order suggestion:
         self.assertEqual(payload["model"], "gpt-5.6-sol")
         self.assertEqual(len(payload["input"][0]["content"]), 5)
         prompt = payload["input"][0]["content"][0]["text"]
+        self.assertIn(
+            "图片角色必须从 main_image、size_chart_images、detail_images、excluded_style_references 中选择",
+            prompt,
+        )
+        self.assertIn("具体数值与明确测量单位", prompt)
+        self.assertIn("测量标尺、尺寸标注线和尺码参数表", prompt)
+        self.assertIn("也必须能看见数值与 mm/cm/in/inch/毫米/厘米/英寸等单位", prompt)
+        self.assertIn("单独出现“大尺寸”“大号”“large size”“Size”“浮雕细节”等营销描述", prompt)
+        self.assertIn("禁止归入 size_chart_images", prompt)
+        self.assertIn("dimension_evidence_type", prompt)
+        self.assertIn("dimension_evidence_text", prompt)
+        self.assertIn("逐字抄录图片中可见的尺寸证据", prompt)
         self.assertIn('SKU 候选（只能原样返回）：["SKU-A", "SKU-B"]', prompt)
         self.assertIn("sku_labels", prompt)
+
+    def test_multi_image_analysis_requires_auditable_dimension_evidence(self) -> None:
+        """缺证据或仅有营销描述的尺寸角色应降级，真实 mm 证据应保留。"""
+
+        response = {
+            "output_text": json.dumps({
+                "main_image": 1,
+                "size_chart_images": [2, 3, 4],
+                "images": [
+                    {
+                        "file": 1, "role": "main_image", "white_background": True,
+                        "front_view": True, "confidence": 0.98,
+                    },
+                    {
+                        "file": 2, "role": "size_chart_images", "confidence": 0.9,
+                    },
+                    {
+                        "file": 3, "role": "size_chart_images", "is_dimension_image": True,
+                        "dimension_evidence_type": "measurement",
+                        "dimension_evidence_text": "大尺寸浮雕细节 / large size", "confidence": 0.9,
+                    },
+                    {
+                        "file": 4, "role": "size_chart_images", "is_dimension_image": True,
+                        "dimension_evidence_type": "measurement",
+                        "dimension_evidence_text": "211.4 mm x 89.1 mm x 11.4 mm", "confidence": 0.9,
+                    },
+                ],
+            }, ensure_ascii=False),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = [
+                root / "main.jpg", root / "missing-evidence.jpg",
+                root / "大尺寸浮雕细节.jpg", root / "real-size.jpg",
+            ]
+            for path in paths:
+                Image.new("RGB", (320, 240), "white").save(path)
+            with patch.object(vision_module, "http_json", return_value=response), patch.object(
+                vision_module, "vision_request_slot", return_value=nullcontext()
+            ):
+                result = analyze_product_images(
+                    paths,
+                    {"AIHUB_IMAGE_BASE_URL": "https://images.example/v1", "AIHUB_IMAGE_API_KEY": "image-key"},
+                )
+
+        self.assertEqual([Path(item).name for item in result["size_chart_images"]], ["real-size.jpg"])
+        self.assertEqual(
+            [Path(item).name for item in result["detail_images"]],
+            ["missing-evidence.jpg", "大尺寸浮雕细节.jpg"],
+        )
+        self.assertEqual(
+            [item["role"] for item in result["images"][1:]],
+            ["detail", "detail", "spec_1_image"],
+        )
+        self.assertEqual(result["images"][3]["dimension_evidence_text"], "211.4 mm x 89.1 mm x 11.4 mm")
+        self.assertEqual(sum("可审计原文证据" in warning for warning in result["warnings"]), 2)
+        self.assertTrue(result["requires_review"])
+
+    def test_multi_image_analysis_accepts_main_role_without_white_background_flag(self) -> None:
+        """主图只认 role=main，白底元数据不得否定明确主图角色。"""
+
+        response = {
+            "output_text": json.dumps({
+                "images": [
+                    {
+                        "file": 1, "role": "main_image", "white_background": False,
+                        "front_view": True, "confidence": 0.98,
+                    },
+                    {"file": 2, "role": "detail_images", "confidence": 0.9},
+                ],
+            }),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = [root / "explicit-main.jpg", root / "detail.jpg"]
+            for path in paths:
+                Image.new("RGB", (320, 240), "gray").save(path)
+            with patch.object(vision_module, "http_json", return_value=response), patch.object(
+                vision_module, "vision_request_slot", return_value=nullcontext()
+            ):
+                result = analyze_product_images(
+                    paths,
+                    {"AIHUB_IMAGE_BASE_URL": "https://images.example/v1", "AIHUB_IMAGE_API_KEY": "image-key"},
+                )
+
+        self.assertEqual(Path(result["main_image"]).name, "explicit-main.jpg")
+        self.assertFalse(result["images"][0]["white_background"])
+        self.assertFalse(result["images"][0].get("fallback_main", False))
+        self.assertFalse(any("未检测到明确 role=main" in warning for warning in result["warnings"]))
+
+    def test_multi_image_analysis_does_not_promote_detail_when_main_role_is_missing(self) -> None:
+        """缺少 role=main 时主图保持为空，白底或正视详情图不得顶替。"""
+
+        response = {
+            "output_text": json.dumps({
+                "main_image": None,
+                "detail_images": [1, 2],
+                "images": [
+                    {
+                        "file": 1, "role": "detail_images", "white_background": True,
+                        "front_view": True, "confidence": 0.98,
+                    },
+                    {"file": 2, "role": "detail_images", "confidence": 0.9},
+                ],
+            }),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = [root / "white-detail.jpg", root / "detail.jpg"]
+            for path in paths:
+                Image.new("RGB", (320, 240), "white").save(path)
+            with patch.object(vision_module, "http_json", return_value=response), patch.object(
+                vision_module, "vision_request_slot", return_value=nullcontext()
+            ):
+                result = analyze_product_images(
+                    paths,
+                    {"AIHUB_IMAGE_BASE_URL": "https://images.example/v1", "AIHUB_IMAGE_API_KEY": "image-key"},
+                )
+
+        self.assertIsNone(result["main_image"])
+        self.assertEqual([Path(item).name for item in result["detail_images"]], ["white-detail.jpg", "detail.jpg"])
+        self.assertTrue(any("未检测到明确 role=main" in warning for warning in result["warnings"]))
+        self.assertTrue(result["requires_review"])
 
     def test_multi_image_analysis_falls_back_to_local_roles(self) -> None:
         """主备视觉请求失败时应保留 TXT 字段并排除文件名标记的风格图。"""
@@ -249,7 +417,11 @@ Image order suggestion:
                 "same_subject": True,
                 "images": [
                     {"file": "main.jpg", "role": "main", "white_background": True, "front_view": True, "confidence": 0.96},
-                    {"file": "size.png", "role": "size_chart", "confidence": 0.94},
+                    {
+                        "file": "size.png", "role": "size_chart", "is_dimension_image": True,
+                        "dimension_evidence_type": "measurement",
+                        "dimension_evidence_text": "24 cm x 8 cm", "confidence": 0.94,
+                    },
                     {"file": "detail.jpg", "role": "detail", "confidence": 0.9},
                     {"file": "reference.jpg", "role": "style_reference", "confidence": 0.9},
                 ],

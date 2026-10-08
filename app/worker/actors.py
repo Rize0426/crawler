@@ -150,6 +150,49 @@ def _matched_sku_id(draft: ProductDraft, sku_labels: list[str]) -> UUID | None:
     return None
 
 
+def _apply_visual_asset_classification(
+    draft: ProductDraft,
+    image_results: list[dict],
+    sku_candidates: list[str],
+) -> None:
+    """写回视觉分类；重复规格槽保留角色并解除绑定，等待人工复核。"""
+
+    occupied_spec_slots: set[tuple[UUID, str]] = set()
+    for index, asset in enumerate(draft.assets):
+        if index >= len(image_results):
+            continue
+        result = image_results[index]
+        # 兼容云端白底标记与本地分类器的提示字段，统一传播到资产记录。
+        asset.white_background = bool(
+            result.get("white_background") or result.get("white_background_hint")
+        )
+        sku_labels = list(dict.fromkeys(
+            str(label).strip()
+            for label in (result.get("sku_labels") or [])
+            if str(label).strip() in sku_candidates
+        ))
+        asset.sku_labels = sku_labels
+        matched_sku_id = _matched_sku_id(draft, sku_labels)
+        if matched_sku_id is not None:
+            asset.sku_id = matched_sku_id
+        try:
+            role = str(result.get("role"))
+            if role in {
+                AssetRole.SPEC_1_IMAGE.value,
+                AssetRole.SPEC_2_IMAGE.value,
+                AssetRole.SPEC_3_IMAGE.value,
+            } and asset.sku_id is not None:
+                slot = (asset.sku_id, role)
+                if slot in occupied_spec_slots:
+                    # 不把专用规格图片降级为详情图，避免混入轮播；解除绑定后交由人工选择。
+                    asset.sku_id = None
+                else:
+                    occupied_spec_slots.add(slot)
+            asset.role = AssetRole(role)
+        except ValueError:
+            pass
+
+
 @dramatiq.actor(queue_name="imports", max_retries=2, min_backoff=5000)
 def parse_import(import_id: str) -> None:
     """解析上传文件。校验失败只标记当前导入，不影响同批其他文件。"""
@@ -247,53 +290,7 @@ def parse_import(import_id: str) -> None:
             )
             # TXT 是商品事实字段唯一来源，图片分类不得覆盖标题、关键词或规格字段。
             image_results = vision.get("images") if isinstance(vision.get("images"), list) else []
-            roles = [item.get("role") for item in image_results]
-            occupied_spec_slots: set[tuple[UUID, str]] = set()
-            for index, asset in enumerate(draft.assets):
-                if index < len(roles):
-                    # 兼容云端白底标记与本地分类器的提示字段，统一传播到资产记录。
-                    asset.white_background = bool(
-                        image_results[index].get("white_background")
-                        or image_results[index].get("white_background_hint")
-                    )
-                    sku_labels = list(dict.fromkeys(
-                        str(label).strip()
-                        for label in (image_results[index].get("sku_labels") or [])
-                        if str(label).strip() in sku_candidates
-                    ))
-                    asset.sku_labels = sku_labels
-                    matched_sku_id = _matched_sku_id(draft, sku_labels)
-                    if matched_sku_id is not None:
-                        asset.sku_id = matched_sku_id
-                    try:
-                        role = str(roles[index])
-                        if role in {
-                            AssetRole.SPEC_1_IMAGE.value,
-                            AssetRole.SPEC_2_IMAGE.value,
-                            AssetRole.SPEC_3_IMAGE.value,
-                        } and asset.sku_id is not None:
-                            slot = (asset.sku_id, role)
-                            # 同一 SKU 的同一规格槽位只保留首张，额外图片仍作为普通详情图保留。
-                            if slot in occupied_spec_slots:
-                                role = AssetRole.DETAIL.value
-                            else:
-                                occupied_spec_slots.add(slot)
-                        asset.role = AssetRole(role)
-                    except ValueError:
-                        pass
-            if draft.assets and not any(asset.role == AssetRole.MAIN for asset in draft.assets):
-                fallback_asset = next(
-                    (
-                        asset for asset in draft.assets
-                        if asset.role not in {
-                            AssetRole.STYLE_REFERENCE, AssetRole.SKU,
-                            AssetRole.SPEC_1_IMAGE, AssetRole.SPEC_2_IMAGE, AssetRole.SPEC_3_IMAGE,
-                        }
-                    ),
-                    None,
-                )
-                if fallback_asset is not None:
-                    fallback_asset.role = AssetRole.MAIN
+            _apply_visual_asset_classification(draft, image_results, sku_candidates)
             if vision.get("same_subject") is False:
                 draft.conflicts.append("视觉识别发现多种商品主体，请拆分或人工确认图片归属")
             product = _save_product(db, record.batch_id, draft)
@@ -489,13 +486,9 @@ def _verified_asset_urls(records: list[AssetRecord]) -> VerifiedAssetUrls:
             continue
         seen_urls.add(url)
         unique_verified.append(item)
-    white_main_record = next(
-        (item for item in unique_verified if "white_background" in (item.processing_requirements or [])),
-        None,
-    )
-    main_record = white_main_record or next(
+    main_record = next(
         (item for item in unique_verified if item.role == "main"),
-        (unique_verified[0] if unique_verified else None),
+        None,
     )
     ordered_records = [item for item in unique_verified if item is not main_record]
     if main_record is not None:

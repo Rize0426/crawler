@@ -253,13 +253,17 @@ function addSku() {
 async function removeSku(index: number) {
   if (!localDraft.value || localDraft.value.skus.length === 1) return
   const sku = localDraft.value.skus[index]
-  const linked = localDraft.value.assets.filter((asset) => asset.sku_id === sku.id)
-  if (linked.length) {
-    await ElMessageBox.confirm(`有 ${linked.length} 张图片关联此 SKU，删除后将改为全部 SKU 共用。`, '删除 SKU', {
-      confirmButtonText: '删除并转为公共图片', type: 'warning',
+  const linkedAssets = localDraft.value.assets.filter((asset) => asset.sku_id === sku.id)
+  const dedicatedAssets = linkedAssets.filter((asset) => slottedAssetRoles.has(asset.role))
+  if (dedicatedAssets.length) {
+    await ElMessageBox.confirm(`有 ${dedicatedAssets.length} 张 SKU/规格专用图片关联此 SKU，删除后将移至“其他”并取消 SKU 关联。`, '删除 SKU', {
+      confirmButtonText: '删除并移至其他', type: 'warning',
     })
-    linked.forEach((asset) => { asset.sku_id = null })
   }
+  linkedAssets.forEach((asset) => {
+    if (slottedAssetRoles.has(asset.role)) asset.role = 'other'
+    asset.sku_id = null
+  })
   localDraft.value.skus.splice(index, 1)
 }
 

@@ -16,6 +16,12 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from app.domain.contracts import ImageTextLanguage, ProductDraft
 
 
+def _has_nonblank_value(value: object) -> bool:
+    """把仅含空白字符的规格值视为空。"""
+
+    return value is not None and bool(str(value).strip())
+
+
 class ServiceOptions(BaseModel):
     offline: bool = False
     skip_copy: bool = False
@@ -170,8 +176,8 @@ def context_from_product(
         ],
     }
     facts_path = input_dir / "product_facts.json"
-    if not facts_path.exists():
-        facts_path.write_text(json.dumps(facts, ensure_ascii=False, indent=2), encoding="utf-8")
+    # 业务事实必须跟随当前草稿刷新；只有 seed 文本需要固定首次确认内容。
+    facts_path.write_text(json.dumps(facts, ensure_ascii=False, indent=2), encoding="utf-8")
     main_assets = [asset for asset in draft.assets if asset.valid and asset.role.value == "main"]
     seed_images = [Path(main_assets[0].path)] if main_assets else []
     reference_images = [
@@ -196,7 +202,7 @@ def context_from_product(
         spec_field = spec_fields_by_role.get(asset.role.value)
         if spec_field:
             sku = skus_by_id.get(asset.sku_id)
-            return bool(sku and getattr(sku, spec_field).value not in (None, ""))
+            return bool(sku and _has_nonblank_value(getattr(sku, spec_field).value))
         return True
 
     input_assets = [

@@ -42,11 +42,11 @@ class CoreOptimizationTests(unittest.TestCase):
         self.assertIsNone(draft.skus[0].spec_2.value)
 
     def test_uploaded_images_are_deduplicated_and_main_is_first(self) -> None:
-        """白底主图优先；重复 URL 只保留一份。"""
+        """明确标记的主图优先；重复 URL 只保留一份。"""
 
         inputs = [
             {"ok": True, "role": "detail", "public_url": "https://cdn/detail.jpg"},
-            {"ok": True, "role": "main", "white_background": True, "public_url": "https://cdn/main.jpg"},
+            {"ok": True, "role": "main", "public_url": "https://cdn/main.jpg"},
         ]
         generated = [
             {"ok": True, "role": "detail", "public_url": "https://cdn/detail.jpg"},
@@ -57,21 +57,39 @@ class CoreOptimizationTests(unittest.TestCase):
         self.assertEqual(result["detail_images"][0], "https://cdn/main.jpg")
         self.assertEqual(len(result["detail_images"]), 3)
 
-    def test_any_white_background_product_image_can_become_first(self) -> None:
-        """白底图即使被分类为详情图，也必须排在轮播和详情列表首位。"""
+    def test_white_detail_does_not_override_later_non_white_main(self) -> None:
+        """白底属性不参与排序，较后的非白底主图仍必须排在首位。"""
 
         result = aggregate_uploaded_images(
             [
-                {"ok": True, "role": "main", "public_url": "https://cdn/input.jpg"},
                 {
                     "ok": True, "role": "detail", "white_background": True,
                     "public_url": "https://cdn/white-detail.jpg",
                 },
+                {"ok": True, "role": "main", "public_url": "https://cdn/main.jpg"},
             ],
             [],
         )
-        self.assertEqual(result["main"], "https://cdn/white-detail.jpg")
-        self.assertEqual(result["detail_images"][0], "https://cdn/white-detail.jpg")
+        self.assertEqual(result["main"], "https://cdn/main.jpg")
+        self.assertEqual(result["detail_images"][0], "https://cdn/main.jpg")
+        self.assertEqual(result["banner_images"][0], "https://cdn/main.jpg")
+
+    def test_main_is_empty_when_main_role_is_missing(self) -> None:
+        """没有明确主图时保持主图为空，不用普通详情图静默顶替。"""
+
+        result = aggregate_uploaded_images(
+            [
+                {"ok": False, "role": "detail", "public_url": "https://cdn/failed.jpg"},
+                {"ok": True, "role": "detail", "public_url": "https://cdn/first.jpg"},
+                {
+                    "ok": True, "role": "detail", "white_background": True,
+                    "public_url": "https://cdn/second-white.jpg",
+                },
+            ],
+            [],
+        )
+        self.assertEqual(result["main"], "")
+        self.assertEqual(result["detail_images"][0], "https://cdn/first.jpg")
 
 
 if __name__ == "__main__":
