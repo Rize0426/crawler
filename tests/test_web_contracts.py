@@ -29,10 +29,260 @@ from app.importers.service import import_content_sha256
 from app.pipeline.context import PipelineContext, context_from_product
 from app.pipeline.stages import validate_input
 from app.api import routes as api_routes
-from app.api.schemas import SingleImageRetryRequest
+from app.api.schemas import BatchRunRequest, BulkUpdateRequest, ProductPatch, SingleImageRetryRequest
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
+
+
+class BatchFormRunTests(unittest.TestCase):
+    """运行入口必须锁定最终表单，运行后保存不得改变本次生图事实。"""
+
+    class RouteDb:
+        """隔离路由状态与查询锁，不访问实际批次数据库或消息队列。"""
+
+        def __init__(self, batch, records):
+            self.batch = batch
+            self.records = records
+            self.statements = []
+            self.committed = False
+            self.failed_step = None
+
+        def get(self, _model, identifier):
+            return next((record for record in self.records if record.id == identifier), None)
+
+        def scalar(self, statement):
+            self.statements.append(statement)
+            model = statement.column_descriptions[0]["entity"]
+            if model is api_routes.BatchRecord:
+                return self.batch
+            if model is api_routes.ProductRecord:
+                return self.records[0]
+            return self.failed_step
+
+        def scalars(self, statement):
+            self.statements.append(statement)
+            return SimpleNamespace(all=lambda: self.records)
+
+        def commit(self):
+            self.committed = True
+
+    def make_state(self, *, batch_status="ready", product_status="ready", version=1):
+        """构造有真实草稿模型的记录，便于验证拒绝操作后字段完全不变。"""
+
+        batch = SimpleNamespace(
+            id=uuid4(), owner_id="test-user", status=batch_status,
+            config_version="v1", image_text_language="en",
+        )
+        draft = ProductDraft(batch_id=batch.id, status=product_status, version=version)
+        draft.title.value = "Current Form Product"
+        draft.listing.english_title.value = "Current Form Listing"
+        draft.package_length.value = 125
+        draft.package_width.value = 80
+        draft.package_height.value = 40
+        record = SimpleNamespace(
+            id=draft.id, batch_id=batch.id, version=version, status=product_status,
+            draft=draft.model_dump(mode="json"), assets=[], skus=[], spu=None,
+        )
+        return batch, record, draft, self.RouteDb(batch, [record])
+
+    def assert_batch_then_product_locked(self, db):
+        """加锁查询顺序一致，防止保存与入队之间互相等待。"""
+
+        queries = db.statements[:2]
+        self.assertEqual(
+            [query.column_descriptions[0]["entity"] for query in queries],
+            [api_routes.BatchRecord, api_routes.ProductRecord],
+        )
+        for query in queries:
+            self.assertIsNotNone(query._for_update_arg)
+
+    def test_patch_rejects_active_batches_and_products_without_mutating_form(self) -> None:
+        """队列后与各执行阶段保存都被拒绝，不增加版本、不改变草稿。"""
+
+        cases = [(status, "ready") for status in ("queued", "running")]
+        cases += [("ready", status) for status in (
+            "queued", "collecting", "ranking", "generating_copy",
+            "generating_images", "uploading_assets", "exporting",
+        )]
+        for batch_status, product_status in cases:
+            with self.subTest(batch=batch_status, product=product_status):
+                batch, record, draft, db = self.make_state(
+                    batch_status=batch_status, product_status=product_status,
+                )
+                original = json.dumps(record.draft, sort_keys=True)
+                draft.title.value = "Changed After Run"
+                with patch.object(api_routes, "sync_product_children") as sync, patch.object(
+                    api_routes.run_product, "send",
+                ) as send, self.assertRaises(HTTPException) as raised:
+                    api_routes.patch_product(
+                        record.id, ProductPatch(version=record.version, draft=draft), db, "test-user",
+                    )
+                self.assertEqual(raised.exception.status_code, 409)
+                self.assertEqual(record.version, 1)
+                self.assertEqual(json.dumps(record.draft, sort_keys=True), original)
+                self.assertFalse(db.committed)
+                sync.assert_not_called()
+                send.assert_not_called()
+                if batch_status in ("queued", "running"):
+                    self.assertEqual(len(db.statements), 1)
+                    self.assertIsNotNone(db.statements[0]._for_update_arg)
+                else:
+                    self.assert_batch_then_product_locked(db)
+
+    def test_bulk_update_rejects_all_rows_before_any_mutation(self) -> None:
+        """存在一个运行商品时，批量修改不能先写入其他商品。"""
+
+        for batch_status, product_status in (("queued", "ready"), ("running", "ready"), ("ready", "generating_images")):
+            with self.subTest(batch=batch_status, product=product_status):
+                batch, first, _, db = self.make_state(batch_status=batch_status)
+                second_draft = ProductDraft(batch_id=batch.id, status=product_status)
+                second = SimpleNamespace(
+                    id=second_draft.id, batch_id=batch.id, version=1, status=product_status,
+                    draft=second_draft.model_dump(mode="json"), assets=[], skus=[],
+                )
+                db.records.append(second)
+                originals = [json.dumps(record.draft, sort_keys=True) for record in db.records]
+                with self.assertRaises(HTTPException) as raised:
+                    api_routes.bulk_update(batch.id, BulkUpdateRequest(
+                        product_ids=[first.id, second.id], fields={"brand_id": 42},
+                    ), db, "test-user")
+                self.assertEqual(raised.exception.status_code, 409)
+                self.assertEqual([record.version for record in db.records], [1, 1])
+                self.assertEqual([json.dumps(record.draft, sort_keys=True) for record in db.records], originals)
+                self.assertFalse(db.committed)
+                if batch_status in ("queued", "running"):
+                    self.assertEqual(len(db.statements), 1)
+                    self.assertIsNotNone(db.statements[0]._for_update_arg)
+                else:
+                    self.assert_batch_then_product_locked(db)
+
+    def test_terminal_products_remain_editable(self) -> None:
+        """执行锁仅作用于活动状态，终态仍可保存新版本。"""
+
+        for status in ("completed", "completed_with_blockers", "failed", "cancelled"):
+            with self.subTest(status=status):
+                _, record, draft, db = self.make_state(batch_status=status, product_status=status)
+                draft.title.value = "Saved After Completion"
+                with patch.object(api_routes, "sync_product_children"):
+                    response = api_routes.patch_product(
+                        record.id, ProductPatch(version=1, draft=draft), db, "test-user",
+                    )
+                self.assertEqual(response.title.value, "Saved After Completion")
+                self.assertEqual(record.version, 2)
+                self.assertTrue(db.committed)
+
+    def test_run_freezes_current_version_before_commit_and_dispatch(self) -> None:
+        """入队前更新旧版本输入，明确空值不从导入原文补回；同版本优化保留快照。"""
+
+        batch, record, draft, db = self.make_state(version=2)
+        draft.listing.description.value = ""
+        draft.listing.raw_text = "Description: Stale Imported Description\nLength: 999 mm"
+        record.draft = draft.model_dump(mode="json")
+        with tempfile.TemporaryDirectory() as directory:
+            storage_root = Path(directory)
+            output = storage_root / "batches" / str(batch.id) / "pipeline" / "products" / str(record.id)
+            previous = draft.model_copy(deep=True)
+            previous.version = 1
+            previous.listing.english_title.value = "Stale Listing"
+            previous.package_length.value = 999
+            context_from_product(previous, output, image_text_language="zh-CN")
+            snapshot_calls = []
+
+            def freeze(current, path, **options):
+                self.assertEqual(record.status, "ready")
+                self.assertFalse(db.committed)
+                snapshot_calls.append((current.model_copy(deep=True), path, options))
+                return context_from_product(current, path, **options)
+
+            def dispatch(identifier):
+                self.assertTrue(db.committed)
+                self.assertTrue((output / "inputs" / "product_facts.json").is_file())
+                self.assertEqual(identifier, str(record.id))
+
+            with patch.object(api_routes, "get_settings", return_value=SimpleNamespace(storage_root=storage_root)), patch.object(
+                api_routes, "context_from_product", side_effect=freeze,
+            ), patch.object(api_routes.run_product, "send", side_effect=dispatch) as send:
+                api_routes.run_batch(batch.id, BatchRunRequest(image_text_language="zh-CN"), db, "test-user")
+            frozen = json.loads((output / "inputs" / "product_facts.json").read_text(encoding="utf-8"))
+            optimized = ProductDraft.model_validate(record.draft)
+            optimized.listing.english_title.value = "LLM Optimized Title"
+            context_from_product(optimized, output, image_text_language="zh-CN")
+            after_copy = json.loads((output / "inputs" / "product_facts.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(snapshot_calls[0][1], output)
+        self.assertEqual(snapshot_calls[0][2], {"config_version": "v1", "image_text_language": "zh-CN"})
+        self.assertEqual(frozen["generation_input_version"], 2)
+        self.assertEqual(frozen["image_text_language"], "zh-CN")
+        self.assertIn("Current Form Listing", frozen["generation_product_copy"])
+        self.assertNotIn("Stale", frozen["generation_product_copy"])
+        self.assertEqual(frozen["specification_copy"], "包装长度：125 mm\n包装宽度：80 mm\n包装高度：40 mm")
+        self.assertEqual(after_copy["generation_product_copy"], frozen["generation_product_copy"])
+        self.assertEqual(record.status, "queued")
+        self.assertEqual(record.version, 2)
+        send.assert_called_once_with(str(record.id))
+        self.assert_batch_then_product_locked(db)
+
+    def test_run_snapshot_failure_does_not_queue_or_dispatch(self) -> None:
+        """输入固化失败时保留 ready 状态，不能先提交队列消息。"""
+
+        batch, record, _, db = self.make_state()
+        original = json.dumps(record.draft, sort_keys=True)
+        with patch.object(api_routes, "context_from_product", side_effect=OSError("storage unavailable")), patch.object(
+            api_routes.run_product, "send",
+        ) as send, self.assertRaisesRegex(OSError, "storage unavailable"):
+            api_routes.run_batch(batch.id, BatchRunRequest(image_text_language="en"), db, "test-user")
+        self.assertEqual(batch.status, "ready")
+        self.assertEqual(record.status, "ready")
+        self.assertEqual(json.dumps(record.draft, sort_keys=True), original)
+        self.assertFalse(db.committed)
+        send.assert_not_called()
+
+    def test_retry_freezes_new_saved_version_before_dispatch(self) -> None:
+        """允许重试的商品只锁商品行并刷新保存的新版本，沿用批次语言。"""
+
+        batch, record, draft, db = self.make_state(batch_status="completed_with_blockers", product_status="failed", version=3)
+        with tempfile.TemporaryDirectory() as directory:
+            storage_root = Path(directory)
+            output = storage_root / "batches" / str(batch.id) / "pipeline" / "products" / str(record.id)
+            previous = draft.model_copy(deep=True)
+            previous.version = 2
+            previous.listing.english_title.value = "Stale Listing"
+            context_from_product(previous, output)
+            with patch.object(api_routes, "get_settings", return_value=SimpleNamespace(storage_root=storage_root)), patch.object(
+                api_routes, "context_from_product", wraps=context_from_product,
+            ) as freeze, patch.object(api_routes.run_product, "send") as send:
+                api_routes.retry_product(record.id, db, "test-user")
+            facts = json.loads((output / "inputs" / "product_facts.json").read_text(encoding="utf-8"))
+        self.assertEqual(facts["generation_input_version"], 3)
+        self.assertIn("Current Form Listing", facts["generation_product_copy"])
+        self.assertNotIn("Stale Listing", facts["generation_product_copy"])
+        self.assertEqual(freeze.call_args.kwargs["image_text_language"], "en")
+        self.assertEqual(record.status, "queued")
+        self.assertEqual(record.version, 3)
+        self.assertTrue(db.committed)
+        send.assert_called_once_with(str(record.id))
+        batch_query, product_query = db.statements[:2]
+        self.assertEqual(batch_query.column_descriptions[0]["entity"], api_routes.BatchRecord)
+        self.assertIsNone(batch_query._for_update_arg)
+        self.assertEqual(product_query.column_descriptions[0]["entity"], api_routes.ProductRecord)
+        self.assertIsNotNone(product_query._for_update_arg)
+
+    def test_retry_exhaustion_does_not_freeze_or_dispatch(self) -> None:
+        """原有耗尽重试限制保留，拒绝后不能改变状态或输入。"""
+
+        _, record, _, db = self.make_state(batch_status="completed_with_blockers", product_status="failed")
+        db.failed_step = SimpleNamespace(error_code="IMAGE_GENERATION_FAILED", attempt=1)
+        with patch.object(api_routes, "context_from_product") as freeze, patch.object(
+            api_routes.run_product, "send",
+        ) as send, self.assertRaises(HTTPException) as raised:
+            api_routes.retry_product(record.id, db, "test-user")
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertEqual(record.status, "failed")
+        self.assertEqual(record.version, 1)
+        self.assertFalse(db.committed)
+        freeze.assert_not_called()
+        send.assert_not_called()
 
 
 class ContractTests(unittest.TestCase):

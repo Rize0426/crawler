@@ -363,8 +363,7 @@ git pull --ff-only origin main
 docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml stop -t 60 worker
 
 # 4. 用新代码构建维护镜像并启动 noVNC
-docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \
-  --profile taobao-maintenance up -d --build taobao-login
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \--profile taobao-maintenance up -d --build taobao-login
 ```
 
 保持原来的 VM SSH 窗口不动，在本机另开第二个 PowerShell，建立 SSH 隧道并保持该命令
@@ -387,14 +386,11 @@ Start-Process 'http://127.0.0.1:6080/vnc.html?autoconnect=true'
 cd /opt/crawler
 
 # 5. 让 Chromium 完整退出并写回 taobao_profile
-docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \
-  --profile taobao-maintenance stop -t 60 taobao-login
-docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \
-  --profile taobao-maintenance logs --tail=50 taobao-login
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \--profile taobao-maintenance stop -t 60 taobao-login
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \--profile taobao-maintenance logs --tail=50 taobao-login
 
 # 6. 重新构建并重建完整生产栈；不要使用旧的单文件 Compose 命令
-docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \
-  --profile production up -d --build
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \--profile production up -d --build
 
 # 7. 验收迁移、容器和 HTTP
 docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \

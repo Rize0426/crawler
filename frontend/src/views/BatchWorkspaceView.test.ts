@@ -25,9 +25,7 @@ describe('批次 SKU 与规格图片交互', () => {
     expect(source).not.toContain("if (role === 'spec_2_image')")
   })
 
-  it('展示分类得到的 SKU 标签并要求选择对应 SKU', () => {
-    expect(source).toContain('asset.sku_labels.length')
-    expect(source).toContain('识别 SKU')
+  it('专用图片可选择对应 SKU', () => {
     expect(source).toContain('placeholder="选择对应 SKU"')
     expect(source).toContain("target.sku_id = typeof skuId === 'string' && skuId ? skuId : null")
   })

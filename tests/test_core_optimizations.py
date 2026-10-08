@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 from app.assets.oss import aggregate_uploaded_images
 from app.domain.contracts import ProductDraft
-from app.importers.service import import_loose_files, merge_txt_context
+from app.importers.service import import_archive, import_loose_files, merge_txt_context
 
 
 class CoreOptimizationTests(unittest.TestCase):
@@ -27,6 +28,7 @@ class CoreOptimizationTests(unittest.TestCase):
             draft = import_loose_files([second, first])
         self.assertIn("01-base.txt", context)
         self.assertIn("02-size.txt", context)
+        self.assertEqual(draft.listing.raw_text, context)
         self.assertEqual(draft.spu.value, "SPU-001")
         self.assertEqual(draft.category_id.value, "123")
         self.assertEqual(draft.brand_id.value, "0")
@@ -34,6 +36,22 @@ class CoreOptimizationTests(unittest.TestCase):
         self.assertEqual(draft.package_width.value, 50)
         self.assertEqual(draft.package_height.value, 20)
         self.assertEqual(draft.size_template_id.value, "88")
+
+    def test_archive_preserves_dimensions_from_every_source_txt(self) -> None:
+        """归档中先后两份 TXT 都留完整导入审计，不被最后一份文本覆盖。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / "product.zip"
+            with zipfile.ZipFile(archive, "w") as package:
+                package.writestr("01-dimensions.txt", "Length: approximately 125 mm\nWidth: 80 mm\n")
+                package.writestr("02-listing.txt", "Title: Generic Product\nMax height: 40 mm\n")
+            draft = import_archive(archive, root / "extracted")
+
+        self.assertIn("===== 01-dimensions.txt =====", draft.listing.raw_text)
+        self.assertIn("===== 02-listing.txt =====", draft.listing.raw_text)
+        self.assertIn("Length: approximately 125 mm", draft.listing.raw_text)
+        self.assertIn("Max height: 40 mm", draft.listing.raw_text)
 
     def test_spec_2_is_optional_in_draft_shape(self) -> None:
         """默认 SKU 的规格2为空不会触发领域模型错误。"""

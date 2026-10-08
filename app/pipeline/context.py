@@ -139,21 +139,49 @@ def context_from_product(
     bullets = [str(item.value or "").strip() for item in draft.listing.bullet_points]
     seed_text = "\n".join([
         "【建议标题｜中文】", title_zh,
-        "【Suggested Title | English】", title_en or title_zh,
+        "【Suggested Title | English】", title_en,
         "【五点描述｜中文】", "",
         "【Bullet Points | English】", *[f"{index}. {value}" for index, value in enumerate(bullets, 1) if value],
         "【产品描述｜中文】", "",
         "【Product Description | English】", str(draft.listing.description.value or ""),
         "【搜索词建议｜中文】", "",
-        "【Search Terms | English】", str(draft.listing.search_terms.value or draft.core_keyword.value or ""),
+        "【Search Terms | English】", str(draft.listing.search_terms.value or ""),
         "【属性建议】", "",
     ])
     seed_path = input_dir / "seed_listing.txt"
-    # 首次阶段固化用户确认的原始输入，后续文案回写不能改变生图参考标题。
-    if not seed_path.exists():
-        seed_path.write_text(seed_text, encoding="utf-8")
+    facts_path = input_dir / "product_facts.json"
+    previous_facts = json.loads(facts_path.read_text(encoding="utf-8")) if facts_path.exists() else {}
+    # 同一确认版本固定生图事实，避免后续文案阶段的 LLM 回写污染本次输入。
+    reuse_generation_input = (
+        previous_facts.get("generation_input_version") == draft.version
+        and previous_facts.get("image_text_language") == language.value
+        and isinstance(previous_facts.get("generation_product_copy"), str)
+        and isinstance(previous_facts.get("specification_copy"), str)
+    )
+    if reuse_generation_input:
+        generation_product_copy = previous_facts["generation_product_copy"]
+        specification_copy = previous_facts["specification_copy"]
+    else:
+        generation_product_copy = seed_text
+        # 表单字段单位为毫米且含义为包装尺寸；空值省略，不读取导入原文补回旧值。
+        specification_copy = "\n".join(
+            f"{label}：{format(Decimal(str(value)).normalize(), 'f')} mm"
+            for label, value in (
+                ("包装长度", draft.package_length.value),
+                ("包装宽度", draft.package_width.value),
+                ("包装高度", draft.package_height.value),
+            )
+            if value not in (None, "")
+        )
+    # 用户保存新版本或切换语言时刷新整条流水线输入，同版本保留确认时的 seed。
+    if not seed_path.exists() or not reuse_generation_input:
+        seed_path.write_text(generation_product_copy, encoding="utf-8")
     facts = {
         "spu": draft.spu.value, "category_id": draft.category_id.value,
+        "generation_input_version": draft.version,
+        "image_text_language": language.value,
+        "generation_product_copy": generation_product_copy,
+        "specification_copy": specification_copy,
         "weight_kg": draft.weight.value,
         "package_dimensions_cm": "x".join(
             "" if value in (None, "") else format((Decimal(str(value)) / Decimal("10")).normalize(), "f")
@@ -175,8 +203,7 @@ def context_from_product(
             for item in draft.skus
         ],
     }
-    facts_path = input_dir / "product_facts.json"
-    # 业务事实必须跟随当前草稿刷新；只有 seed 文本需要固定首次确认内容。
+    # 导出业务事实每次刷新，生图输入按确认版本保留独立快照。
     facts_path.write_text(json.dumps(facts, ensure_ascii=False, indent=2), encoding="utf-8")
     main_assets = [asset for asset in draft.assets if asset.valid and asset.role.value == "main"]
     seed_images = [Path(main_assets[0].path)] if main_assets else []

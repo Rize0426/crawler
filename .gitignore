@@ -10,3 +10,4 @@ secrets/
 frontend/node_modules/
 storage/batches/
 storage/runtimes-logs/
+.review-artifacts/

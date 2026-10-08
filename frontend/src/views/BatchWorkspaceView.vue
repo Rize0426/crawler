@@ -24,6 +24,7 @@ const previewLoading = ref(false)
 const previewName = ref('')
 const artifactPreview = ref<ArtifactPreview | null>(null)
 const imageTextLanguage = ref<'zh-CN' | 'en'>('en')
+const runPending = ref(false)
 let eventSource: EventSource | null = null
 
 function cloneDraft(product: ProductDraft): ProductDraft {
@@ -50,6 +51,13 @@ const importJobs = useQuery({
 })
 const products = computed(() => batch.data.value?.products ?? [])
 const selected = computed(() => products.value.find((item) => item.id === store.selectedProductId) ?? products.value[0])
+// 排队与执行期间保持本次确认输入不变，防止后续保存使不同阶段读取不同版本。
+const activeProductStatuses = new Set(['queued', 'collecting', 'ranking', 'generating_copy', 'generating_images', 'uploading_assets', 'exporting'])
+const executionActive = computed(() => (
+  ['queued', 'running'].includes(batch.data.value?.status ?? '')
+  || products.value.some((product) => activeProductStatuses.has(product.status))
+))
+const editingLocked = computed(() => runPending.value || executionActive.value)
 const imageSections = computed(() => {
   const assets = localDraft.value?.assets ?? []
   const definitions = [
@@ -85,7 +93,10 @@ watch(selected, (product) => {
 }, { immediate: true })
 
 const save = useMutation({
-  mutationFn: () => api.saveProduct(localDraft.value!),
+  mutationFn: () => {
+    if (executionActive.value) throw new Error('批次执行期间不能修改输入')
+    return api.saveProduct(localDraft.value!)
+  },
   onSuccess: async (product) => {
     localDraft.value = cloneDraft(product)
     await queryClient.invalidateQueries({ queryKey: ['batch', batchId.value] })
@@ -175,6 +186,7 @@ function enforceUniqueAssetSlot(assetId: string) {
 }
 
 function setAssetRole(assetId: string, role: unknown) {
+  if (editingLocked.value) return
   if (typeof role !== 'string' || !Object.prototype.hasOwnProperty.call(assetRoleLabel, role)) return
   if (!localDraft.value) return
   const target = localDraft.value.assets.find((asset) => asset.id === assetId)
@@ -193,7 +205,7 @@ function setAssetRole(assetId: string, role: unknown) {
 }
 
 function setAssetSku(assetId: string, skuId: unknown) {
-  if (!localDraft.value) return
+  if (!localDraft.value || editingLocked.value) return
   const target = localDraft.value.assets.find((asset) => asset.id === assetId)
   if (!target) return
   target.sku_id = typeof skuId === 'string' && skuId ? skuId : null
@@ -240,7 +252,7 @@ async function openArtifactPreview(artifact: { id: string; filename: string }) {
 }
 
 function addSku() {
-  if (!localDraft.value) return
+  if (!localDraft.value || editingLocked.value) return
   const template = JSON.parse(JSON.stringify(localDraft.value.skus[0])) as ProductDraft['skus'][number]
   template.id = crypto.randomUUID()
   Object.values(template).forEach((field) => {
@@ -251,7 +263,7 @@ function addSku() {
 }
 
 async function removeSku(index: number) {
-  if (!localDraft.value || localDraft.value.skus.length === 1) return
+  if (!localDraft.value || editingLocked.value || localDraft.value.skus.length === 1) return
   const sku = localDraft.value.skus[index]
   const linkedAssets = localDraft.value.assets.filter((asset) => asset.sku_id === sku.id)
   const dedicatedAssets = linkedAssets.filter((asset) => slottedAssetRoles.has(asset.role))
@@ -268,17 +280,26 @@ async function removeSku(index: number) {
 }
 
 async function confirmAndRun() {
-  if (localDraft.value) await save.mutateAsync()
-  const validation = await api.validateBatch(batchId.value)
-  validationIssues.value = validation.issues
-  if (!validation.valid) {
-    ElMessage.error(`存在 ${validation.issues.length} 个阻塞项，请先修正`)
-    return
+  if (editingLocked.value) return
+  runPending.value = true
+  try {
+    if (localDraft.value) await save.mutateAsync()
+    const validation = await api.validateBatch(batchId.value)
+    validationIssues.value = validation.issues
+    if (!validation.valid) {
+      ElMessage.error(`存在 ${validation.issues.length} 个阻塞项，请先修正`)
+      return
+    }
+    for (const product of products.value.filter((item) => item.status === 'draft')) await api.confirmProduct(product.id)
+    await api.runBatch(batchId.value, imageTextLanguage.value)
+    await batch.refetch()
+    store.activeTab = 'progress'
+    connectEvents()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '运行失败')
+  } finally {
+    runPending.value = false
   }
-  for (const product of products.value.filter((item) => item.status === 'draft')) await api.confirmProduct(product.id)
-  await api.runBatch(batchId.value, imageTextLanguage.value)
-  store.activeTab = 'progress'
-  connectEvents()
 }
 
 function connectEvents() {
@@ -335,10 +356,10 @@ onBeforeUnmount(() => eventSource?.close())
         <div><h1>{{ batch.data.value?.name ?? '批次' }}</h1><p>{{ products.length }} 个商品 · {{ batch.data.value?.sku_count ?? 0 }} 个 SKU 行 · Amazon 美国站</p></div>
       </div>
       <div class="header-actions">
-        <el-segmented v-model="imageTextLanguage" :disabled="['queued','running','completed','completed_with_blockers'].includes(batch.data.value?.status ?? '')" :options="[{ label: '淘宝源', value: 'zh-CN' }, { label: '亚马逊源', value: 'en' }]" />
+        <el-segmented v-model="imageTextLanguage" :disabled="editingLocked || ['completed','completed_with_blockers'].includes(batch.data.value?.status ?? '')" :options="[{ label: '淘宝源', value: 'zh-CN' }, { label: '亚马逊源', value: 'en' }]" />
         <el-button :icon="Upload" @click="uploadDialog = true">导入文件</el-button>
-        <el-button :icon="Save" :loading="save.isPending.value" :disabled="!localDraft" @click="save.mutate()">保存草稿</el-button>
-        <el-button type="primary" :icon="Play" :disabled="!products.length" @click="confirmAndRun">确认并运行</el-button>
+        <el-button :icon="Save" :loading="save.isPending.value" :disabled="!localDraft || editingLocked" @click="save.mutate()">保存草稿</el-button>
+        <el-button type="primary" :icon="Play" :loading="runPending" :disabled="!products.length || executionActive" @click="confirmAndRun">确认并运行</el-button>
       </div>
     </header>
 
@@ -379,7 +400,7 @@ onBeforeUnmount(() => eventSource?.close())
             <el-alert v-if="conflictMessage" :title="conflictMessage" type="warning" show-icon :closable="false" />
             <section class="form-section">
               <h2>基础信息</h2>
-              <el-form label-position="top" class="form-grid">
+              <el-form label-position="top" class="form-grid" :disabled="editingLocked">
                 <el-form-item label="商品标题" required><el-input v-model="localDraft.title.value" minlength="30" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.title)" /><small class="field-source">30-150 characters, English only · {{ sourceLabel[localDraft.title.source] }}</small></el-form-item>
                 <el-form-item label="SPU（商品组编码）" required><el-input v-model="localDraft.spu.value" @update:model-value="markManual(localDraft.spu)" /></el-form-item>
                 <el-form-item label="平台类目 ID" required><el-input v-model="localDraft.category_id.value" inputmode="numeric" @update:model-value="markManual(localDraft.category_id)" /><small class="field-source">1-99999 的纯数字</small></el-form-item>
@@ -395,7 +416,7 @@ onBeforeUnmount(() => eventSource?.close())
 
             <section class="form-section">
               <h2>Listing</h2>
-              <el-form label-position="top">
+              <el-form label-position="top" :disabled="editingLocked">
                 <el-form-item label="英文标题" required><el-input v-model="localDraft.listing.english_title.value" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.listing.english_title)" /></el-form-item>
                 <el-form-item v-for="(bullet, index) in localDraft.listing.bullet_points" :key="index" :label="`五点描述 ${index + 1}`">
                   <el-input v-model="bullet.value" type="textarea" :rows="2" maxlength="500" show-word-limit />
@@ -406,17 +427,17 @@ onBeforeUnmount(() => eventSource?.close())
             </section>
 
             <section class="form-section">
-              <div class="section-heading"><h2>SKU</h2><el-button :icon="Plus" @click="addSku">新增变体</el-button></div>
+              <div class="section-heading"><h2>SKU</h2><el-button :icon="Plus" :disabled="editingLocked" @click="addSku">新增变体</el-button></div>
               <div class="sku-editor-list">
                 <article v-for="(sku, index) in localDraft.skus" :key="sku.id" class="sku-editor-row">
                   <div class="sku-row-heading">
                     <strong>变体 {{ index + 1 }}</strong>
                     <div class="sku-row-actions">
-                      <el-checkbox v-model="sku.upload_sku_image">上传 SKU 图片</el-checkbox>
-                      <el-button :icon="X" circle title="删除 SKU" :disabled="localDraft.skus.length === 1" @click="removeSku(index)" />
+                      <el-checkbox v-model="sku.upload_sku_image" :disabled="editingLocked">上传 SKU 图片</el-checkbox>
+                      <el-button :icon="X" circle title="删除 SKU" :disabled="editingLocked || localDraft.skus.length === 1" @click="removeSku(index)" />
                     </div>
                   </div>
-                  <el-form label-position="top" class="form-grid sku-form-grid">
+                  <el-form label-position="top" class="form-grid sku-form-grid" :disabled="editingLocked">
                     <el-form-item label="SKU 编码" required><el-input v-model="sku.sku.value" maxlength="150" show-word-limit @update:model-value="markManual(sku.sku)" /></el-form-item>
                     <el-form-item label="规格 1" required><el-input v-model="sku.spec_1.value" placeholder="color:Black" @update:model-value="markManual(sku.spec_1)" /></el-form-item>
                     <el-form-item label="规格 2"><el-input v-model="sku.spec_2.value" placeholder="size:L（可选）" @update:model-value="markManual(sku.spec_2)" /></el-form-item>
@@ -437,9 +458,8 @@ onBeforeUnmount(() => eventSource?.close())
                     <div v-for="asset in section.assets" :key="asset.id" class="asset-item">
                       <img :src="`/api/v1/assets/${asset.id}/preview`" :alt="asset.filename" />
                       <div class="asset-meta">
-                        <el-select :model-value="asset.role" size="small" @change="setAssetRole(asset.id, $event)"><el-option v-for="option in assetRoleOptions" :key="option.value" :label="option.label" :value="option.value" /></el-select><span>{{ asset.width }} × {{ asset.height }}</span><small>{{ asset.filename }}</small>
-                        <div v-if="asset.sku_labels.length" class="detected-sku-labels"><small>识别 SKU</small><el-tag v-for="(label, labelIndex) in asset.sku_labels" :key="`${asset.id}-${labelIndex}-${label}`" size="small" effect="plain">{{ label }}</el-tag></div>
-                        <div v-if="slottedAssetRoles.has(asset.role)" class="asset-controls"><el-select :model-value="asset.sku_id" size="small" clearable filterable placeholder="选择对应 SKU" @change="setAssetSku(asset.id, $event)"><el-option v-for="(sku, index) in localDraft.skus" :key="sku.id" :label="sku.sku.value || `变体 ${index + 1}`" :value="sku.id" /></el-select></div>
+                        <el-select :model-value="asset.role" size="small" :disabled="editingLocked" @change="setAssetRole(asset.id, $event)"><el-option v-for="option in assetRoleOptions" :key="option.value" :label="option.label" :value="option.value" /></el-select><span>{{ asset.width }} × {{ asset.height }}</span><small>{{ asset.filename }}</small>
+                        <div v-if="slottedAssetRoles.has(asset.role)" class="asset-controls"><el-select :model-value="asset.sku_id" size="small" clearable filterable :disabled="editingLocked" placeholder="选择对应 SKU" @change="setAssetSku(asset.id, $event)"><el-option v-for="(sku, index) in localDraft.skus" :key="sku.id" :label="sku.sku.value || `变体 ${index + 1}`" :value="sku.id" /></el-select></div>
                         <small v-if="assetBindingWarning(asset)" class="asset-binding-warning">{{ assetBindingWarning(asset) }}</small>
                       </div>
                     </div>

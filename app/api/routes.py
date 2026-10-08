@@ -34,6 +34,7 @@ from app.domain.contracts import BatchStatus, FieldSource, ImageTextLanguage, Pr
 from app.domain.state_machine import ensure_product_transition
 from app.export.templates import TEMPLATES, get_platform_template
 from app.importers.service import import_content_sha256
+from app.pipeline.context import context_from_product
 from app.product_sources.contracts import ProductSourceKind
 from app.product_sources.routing import source_route_for_language, source_route_for_source
 from app.settings import get_settings
@@ -45,11 +46,45 @@ Db = Annotated[Session, Depends(get_db)]
 User = Annotated[str, Depends(current_user_id)]
 
 
-def _owned_batch(db: Session, batch_id: UUID, user_id: str) -> BatchRecord:
-    batch = db.scalar(select(BatchRecord).where(BatchRecord.id == batch_id, BatchRecord.owner_id == user_id))
+def _owned_batch(
+    db: Session, batch_id: UUID, user_id: str, *, for_update: bool = False,
+) -> BatchRecord:
+    """修改与入队统一先锁批次，再锁商品，避免并发保存改变运行输入。"""
+
+    statement = select(BatchRecord).where(BatchRecord.id == batch_id, BatchRecord.owner_id == user_id)
+    if for_update:
+        statement = statement.with_for_update().execution_options(populate_existing=True)
+    batch = db.scalar(statement)
     if not batch:
         raise HTTPException(status_code=404, detail="批次不存在")
     return batch
+
+
+_ACTIVE_PRODUCT_STATUSES = {
+    ProductStatus.QUEUED.value, ProductStatus.COLLECTING.value, ProductStatus.RANKING.value,
+    ProductStatus.GENERATING_COPY.value, ProductStatus.GENERATING_IMAGES.value,
+    ProductStatus.UPLOADING_ASSETS.value, ProductStatus.EXPORTING.value,
+}
+
+
+def _require_editable_products(batch: BatchRecord, records: list[ProductRecord]) -> None:
+    """运行中不接受表单改写；终态商品仍可保存后重新确认。"""
+
+    if batch.status in {BatchStatus.QUEUED.value, BatchStatus.RUNNING.value} or any(
+        record.status in _ACTIVE_PRODUCT_STATUSES for record in records
+    ):
+        raise HTTPException(status_code=409, detail="批次正在运行，暂时不能修改商品表单")
+
+
+def _snapshot_generation_inputs(batch: BatchRecord, draft: ProductDraft, language: ImageTextLanguage | str) -> None:
+    """发出队列消息前固化确认表单，worker 同版本文案回写不能替换输入。"""
+
+    context_from_product(
+        draft,
+        get_settings().storage_root / "batches" / str(batch.id) / "pipeline" / "products" / str(draft.id),
+        config_version=batch.config_version,
+        image_text_language=language,
+    )
 
 
 def _owned_single_job(
@@ -271,10 +306,20 @@ def get_product(product_id: UUID, db: Db, user_id: User) -> ProductDraft:
 
 @router.patch("/products/{product_id}", response_model=ProductDraft)
 def patch_product(product_id: UUID, payload: ProductPatch, db: Db, user_id: User) -> ProductDraft:
-    record = db.scalar(select(ProductRecord).where(ProductRecord.id == product_id).options(selectinload(ProductRecord.skus)))
+    """保存前按批次、商品顺序加锁，运行开始后不再接受新表单版本。"""
+
+    reference = db.get(ProductRecord, product_id)
+    if not reference:
+        raise HTTPException(status_code=404, detail="商品不存在")
+    batch = _owned_batch(db, reference.batch_id, user_id, for_update=True)
+    # 活动批次先拒绝，避免等待 worker 已持有的商品写锁。
+    _require_editable_products(batch, [])
+    record = db.scalar(select(ProductRecord).where(
+        ProductRecord.id == product_id,
+    ).options(selectinload(ProductRecord.skus)).with_for_update().execution_options(populate_existing=True))
     if not record:
         raise HTTPException(status_code=404, detail="商品不存在")
-    _owned_batch(db, record.batch_id, user_id)
+    _require_editable_products(batch, [record])
     if record.version != payload.version:
         raise HTTPException(status_code=409, detail={
             "code": "VERSION_CONFLICT", "server_version": record.version, "server_draft": record.draft,
@@ -469,13 +514,17 @@ def delete_import(batch_id: UUID, import_id: UUID, db: Db, user_id: User) -> Mes
 
 @router.post("/batches/{batch_id}/bulk-update", response_model=BatchDetail)
 def bulk_update(batch_id: UUID, payload: BulkUpdateRequest, db: Db, user_id: User) -> BatchDetail:
-    _owned_batch(db, batch_id, user_id)
+    """批量修改先检查全部锁定商品，避免运行中部分行被改写。"""
+
+    batch = _owned_batch(db, batch_id, user_id, for_update=True)
+    _require_editable_products(batch, [])
     allowed = {"brand_id", "category_id", "dangerous_goods_code", "size_template_id"}
     if not set(payload.fields) <= allowed:
         raise HTTPException(status_code=422, detail="包含不允许批量修改的字段")
     records = db.scalars(select(ProductRecord).where(
         ProductRecord.batch_id == batch_id, ProductRecord.id.in_(payload.product_ids)
-    )).all()
+    ).order_by(ProductRecord.id).with_for_update().execution_options(populate_existing=True)).all()
+    _require_editable_products(batch, records)
     for record in records:
         draft = product_from_record(record)
         for name, value in payload.fields.items():
@@ -509,10 +558,17 @@ def validate_batch(batch_id: UUID, db: Db, user_id: User) -> ValidationResponse:
 
 @router.post("/batches/{batch_id}/run", response_model=MessageResponse, status_code=202)
 def run_batch(batch_id: UUID, payload: BatchRunRequest, db: Db, user_id: User) -> MessageResponse:
-    batch = _owned_batch(db, batch_id, user_id)
-    records = db.scalars(select(ProductRecord).where(ProductRecord.batch_id == batch_id)).all()
+    """运行请求持锁固化最后保存的表单，再提交状态并派发队列消息。"""
+
+    batch = _owned_batch(db, batch_id, user_id, for_update=True)
+    _require_editable_products(batch, [])
+    records = db.scalars(select(ProductRecord).where(
+        ProductRecord.batch_id == batch_id,
+    ).order_by(ProductRecord.id).with_for_update().execution_options(populate_existing=True)).all()
     if not records or any(record.status != ProductStatus.READY.value for record in records):
         raise HTTPException(status_code=422, detail="所有商品必须先通过校验并确认")
+    for record in records:
+        _snapshot_generation_inputs(batch, product_from_record(record), payload.image_text_language)
     for record in records:
         record.status = ProductStatus.QUEUED.value
         draft = product_from_record(record)
@@ -529,10 +585,18 @@ def run_batch(batch_id: UUID, payload: BatchRunRequest, db: Db, user_id: User) -
 
 @router.post("/products/{product_id}/retry", response_model=MessageResponse, status_code=202)
 def retry_product(product_id: UUID, db: Db, user_id: User) -> MessageResponse:
-    record = db.get(ProductRecord, product_id)
+    """重试仍使用确认版本；用户保存过新版本时在入队前刷新输入快照。"""
+
+    reference = db.get(ProductRecord, product_id)
+    if not reference:
+        raise HTTPException(status_code=404, detail="商品不存在")
+    # 重试不写批次；只读鉴权后仅锁目标商品，避免与 worker 的商品写锁形成反向等待。
+    batch = _owned_batch(db, reference.batch_id, user_id)
+    record = db.scalar(select(ProductRecord).where(
+        ProductRecord.id == product_id,
+    ).with_for_update().execution_options(populate_existing=True))
     if not record:
         raise HTTPException(status_code=404, detail="商品不存在")
-    _owned_batch(db, record.batch_id, user_id)
     failed_image_step = db.scalar(select(PipelineStepRecord).where(
         PipelineStepRecord.product_id == record.id,
         PipelineStepRecord.name == "generate_images",
@@ -549,8 +613,9 @@ def retry_product(product_id: UUID, db: Db, user_id: User) -> MessageResponse:
     if exhausted:
         raise HTTPException(status_code=409, detail="生图阶段已完成一次重试并终止，不能再次发起")
     ensure_product_transition(ProductStatus(record.status), ProductStatus.QUEUED)
-    record.status = ProductStatus.QUEUED.value
     draft = product_from_record(record)
+    _snapshot_generation_inputs(batch, draft, batch.image_text_language)
+    record.status = ProductStatus.QUEUED.value
     draft.status = ProductStatus.QUEUED
     draft.last_error = None
     record.draft = draft.model_dump(mode="json")

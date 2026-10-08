@@ -780,6 +780,8 @@ def import_archive(archive_path: Path, destination: Path, limits: ImportLimits |
     # 所有 TXT 按稳定路径顺序合并，不能只取第一个文件；每个文件仍保留来源审计。
     for text_path in text_files:
         draft = import_txt(text_path, draft)
+    # 保留所有原始 TXT 的字段和文件边界，避免后一个文件覆盖独立尺寸等事实。
+    draft.listing.raw_text = merge_txt_context(text_files)
     if len(text_files) > 1:
         draft.conflicts.append("multiple_txt_files_merged")
     json_files = sorted(destination.rglob("*.json"))
@@ -810,6 +812,8 @@ def import_loose_files(paths: list[Path]) -> ProductDraft:
     )
     for path in text_files:
         draft = import_txt(path, draft)
+    # 导入审计保留完整原文，不能只留下最后一份 TXT；生图另取确认表单快照。
+    draft.listing.raw_text = merge_txt_context(text_files)
     for path in json_files:
         draft = import_json(path, draft)
     for index, path in enumerate(image_files):

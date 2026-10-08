@@ -76,11 +76,6 @@ button, input, textarea { font: inherit; }
 .asset-meta { display: grid; min-width: 0; gap: 4px; }
 .asset-meta .el-select { width: 100%; }
 .asset-controls { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; }
-.detected-sku-labels { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
-.detected-sku-labels small { flex: 0 0 100%; }
-.detected-sku-labels .el-tag { max-width: 100%; }
-.detected-sku-labels .el-tag__content { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.asset-item .detected-sku-labels span { display: inline-flex; margin-top: 0; color: inherit; font-size: 12px; }
 .asset-binding-warning { color: #b54708 !important; white-space: normal !important; }
 .progress-summary { display: flex; align-items: center; gap: 1px; margin-bottom: 16px; border: 1px solid #dce3e6; background: #dce3e6; }
 .progress-summary > div { flex: 1; padding: 16px 18px; background: white; }

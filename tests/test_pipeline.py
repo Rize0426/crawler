@@ -25,7 +25,7 @@ from app.export.excel import _asset_values, _validate_row, load_product_facts, w
 from app.generation import images as image_generation
 from app.generation import text as text_generation
 from app.http_client import HttpRequestError
-from app.pipeline.context import context_from_product
+from app.pipeline.context import ServiceOptions, context_from_product
 from app.paths import (
     IMAGE_MODULES_CONFIG,
     IMAGE_PROMPT,
@@ -114,7 +114,7 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertIn("画布必须按 3:4 竖版构图", prompt)
         self.assertIn("不得自行改写、拼造或生成近似汉字", prompt)
         self.assertIn("禁止虚线、点线、悬空线段、半截箭头", prompt)
-        self.assertIn("重复图标卡片最多 3 个", prompt)
+        self.assertIn("保持商品图原有外形、比例、颜色、连接与组装状态", prompt)
 
     def test_image_prompt_template_hash_is_fixed(self) -> None:
         self.assertEqual(
@@ -978,6 +978,165 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertEqual(refreshed_seed, original_seed)
         self.assertNotIn("Optimized Title", original_seed)
         self.assertFalse(refreshed.input_assets)
+
+    def test_generation_input_uses_confirmed_form_version_and_preserves_cleared_fields(self) -> None:
+        """表单新版本替换旧快照，同版本文案回写和导入原文不能补回确认字段。"""
+
+        product = ProductDraft()
+        product.title.value = "Confirmed Product"
+        product.listing.english_title.value = "Confirmed Listing Title"
+        product.listing.bullet_points[0].value = "Confirmed benefit"
+        product.listing.description.value = "Confirmed description"
+        product.listing.search_terms.value = "confirmed search"
+        product.core_keyword.value = "Old core keyword"
+        product.package_length.value = 125
+        product.package_width.value = 80
+        product.package_height.value = 40
+        product.listing.raw_text = "Title: Old Source Title\nLength: 999 mm\nLayer height: 0.20 mm"
+        product.form_data["specifications"] = "Old imported dimensions: 999 mm"
+
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory) / "output"
+            first = context_from_product(product, output_dir)
+            initial = json.loads(first.product_facts_path.read_text(encoding="utf-8"))
+            seed = first.seed_listing_path.read_text(encoding="utf-8")
+
+            product.title.value = "Optimized Product"
+            product.listing.english_title.value = "Optimized Listing Title"
+            product.listing.bullet_points[0].value = "Optimized benefit"
+            product.package_length.value = 150
+            same_version = context_from_product(product, output_dir)
+            same_facts = json.loads(same_version.product_facts_path.read_text(encoding="utf-8"))
+            self.assertEqual(same_facts["generation_product_copy"], initial["generation_product_copy"])
+            self.assertEqual(same_facts["specification_copy"], initial["specification_copy"])
+            self.assertEqual(same_version.seed_listing_path.read_text(encoding="utf-8"), seed)
+            self.assertEqual(same_facts["package_dimensions_cm"], "15x8x4")
+
+            product.version = 2
+            product.title.value = "Current Form Product"
+            product.listing.english_title.value = "Current Form Listing"
+            product.listing.bullet_points[0].value = "Current form benefit"
+            product.listing.search_terms.value = ""
+            product.package_length.value = 250
+            product.package_width.value = 90
+            product.package_height.value = 50
+            refreshed = context_from_product(product, output_dir)
+            current = json.loads(refreshed.product_facts_path.read_text(encoding="utf-8"))
+            self.assertEqual(current["generation_input_version"], 2)
+            self.assertEqual(current["image_text_language"], "en")
+            self.assertIn("Current Form Listing", current["generation_product_copy"])
+            self.assertIn("Current form benefit", current["generation_product_copy"])
+            self.assertNotIn("Confirmed Listing Title", current["generation_product_copy"])
+            self.assertNotIn("Old core keyword", current["generation_product_copy"])
+            self.assertEqual(current["specification_copy"], "包装长度：250 mm\n包装宽度：90 mm\n包装高度：50 mm")
+            self.assertEqual(refreshed.seed_listing_path.read_text(encoding="utf-8"), current["generation_product_copy"])
+
+            product.version = 3
+            product.title.value = ""
+            product.listing.english_title.value = ""
+            for bullet in product.listing.bullet_points:
+                bullet.value = ""
+            product.listing.description.value = ""
+            product.package_length.value = None
+            product.package_width.value = None
+            product.package_height.value = None
+            cleared = context_from_product(product, output_dir)
+            empty = json.loads(cleared.product_facts_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(empty["specification_copy"], "")
+        for old_value in ("Old Source Title", "999", "0.20", "Old core keyword", "Current Form Listing"):
+            self.assertNotIn(old_value, empty["generation_product_copy"])
+        self.assertNotIn("999", initial["specification_copy"])
+        self.assertEqual(initial["specification_copy"], "包装长度：125 mm\n包装宽度：80 mm\n包装高度：40 mm")
+
+    def test_generation_input_refreshes_current_form_when_language_changes(self) -> None:
+        """同版本切换图片语言也需按当前表单重建，不复用旧语言的文案或尺寸。"""
+
+        product = ProductDraft()
+        product.title.value = "Initial Form Product"
+        product.listing.english_title.value = "Initial Form Listing"
+        product.package_length.value = 125
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory) / "output"
+            english = context_from_product(product, output_dir, image_text_language="en")
+            english_seed = english.seed_listing_path.read_text(encoding="utf-8")
+
+            product.title.value = "当前表单商品"
+            product.listing.english_title.value = "Current Form Listing"
+            product.package_length.value = 250
+            chinese = context_from_product(product, output_dir, image_text_language="zh-CN")
+            facts = json.loads(chinese.product_facts_path.read_text(encoding="utf-8"))
+
+            self.assertEqual(facts["generation_input_version"], 1)
+            self.assertEqual(facts["image_text_language"], "zh-CN")
+            self.assertIn("当前表单商品", facts["generation_product_copy"])
+            self.assertNotIn("Initial Form Listing", facts["generation_product_copy"])
+            self.assertEqual(facts["specification_copy"], "包装长度：250 mm")
+            self.assertEqual(chinese.seed_listing_path.read_text(encoding="utf-8"), facts["generation_product_copy"])
+            self.assertNotEqual(chinese.seed_listing_path.read_text(encoding="utf-8"), english_seed)
+
+            product.title.value = "同一运行的优化商品名称"
+            product.package_length.value = 500
+            repeated = context_from_product(product, output_dir, image_text_language="zh-CN")
+            frozen = json.loads(repeated.product_facts_path.read_text(encoding="utf-8"))
+            self.assertEqual(frozen["generation_product_copy"], facts["generation_product_copy"])
+            self.assertEqual(frozen["specification_copy"], facts["specification_copy"])
+
+    def test_image_stage_prefers_form_snapshot_and_sends_packaging_only_to_slot_four(self) -> None:
+        """实际保存的四槽提示词服从确认表单；包装标签仅送图四，空快照不回退旧 seed。"""
+
+        product = ProductDraft()
+        product.title.value = "Current Form Product"
+        product.listing.english_title.value = "Current Form Listing"
+        product.package_length.value = 125
+        product.package_width.value = 80
+        product.package_height.value = 40
+        product.listing.raw_text = "Title: Old Source Title\nLength: 999 mm"
+        product.form_data["specifications"] = "Old imported dimensions: 999 mm"
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            context = context_from_product(product, root / "output", options=ServiceOptions(offline=True))
+            template = root / "template.txt"
+            template.write_text("商品事实：{{product_copy}}", encoding="utf-8")
+            context.image_prompt_path = template
+            context.seed_listing_path.write_text("Title: Stale Seed Title", encoding="utf-8")
+            modules = image_generation.load_image_modules(context.image_modules_path)
+            with patch("app.config.load_dotenv", return_value={}), patch.object(
+                image_generation, "image_prompt", wraps=image_generation.image_prompt,
+            ) as prompt_calls:
+                pipeline_stages.generate_images(context)
+
+            for module, call in zip(modules, prompt_calls.call_args_list, strict=True):
+                prompt = (context.output_dir / "prompts" / f"{module['slot']}.txt").read_text(encoding="utf-8")
+                self.assertIn("Current Form Listing", prompt)
+                self.assertNotIn("Stale Seed Title", prompt)
+                self.assertNotIn("999", prompt)
+                if module["slot"] == "04_dimensions_specs":
+                    self.assertIn("包装长度：125 mm", prompt)
+                    self.assertIn("包装宽度：80 mm", prompt)
+                    self.assertIn("包装高度：40 mm", prompt)
+                    self.assertIn("specification_copy", call.kwargs)
+                else:
+                    self.assertNotIn("包装长度：125 mm", prompt)
+                    self.assertNotIn("specification_copy", call.kwargs)
+
+            facts = json.loads(context.product_facts_path.read_text(encoding="utf-8"))
+            facts["generation_product_copy"] = ""
+            facts["specification_copy"] = ""
+            context.product_facts_path.write_text(json.dumps(facts), encoding="utf-8")
+            with patch("app.config.load_dotenv", return_value={}):
+                pipeline_stages.generate_images(context)
+            for module in modules:
+                prompt = (context.output_dir / "prompts" / f"{module['slot']}.txt").read_text(encoding="utf-8")
+                self.assertNotIn("Stale Seed Title", prompt)
+                self.assertNotIn("Current Form Listing", prompt)
+
+            context.product_facts_path.write_text("{}", encoding="utf-8")
+            with patch("app.config.load_dotenv", return_value={}):
+                pipeline_stages.generate_images(context)
+            legacy = (context.output_dir / "prompts" / "04_dimensions_specs.txt").read_text(encoding="utf-8")
+            self.assertIn("Stale Seed Title", legacy)
 
     def test_oss_upload_uses_sha256_key_and_is_idempotent(self) -> None:
         """A repeated local image must resolve to one stable OSS object key."""

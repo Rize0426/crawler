@@ -416,6 +416,11 @@ def generate_images(context: PipelineContext) -> StageResult:
         from app.vision.reference_service import ensure_generation_references
 
         product_copy = current.seed_listing_path.read_text(encoding="utf-8-sig").strip()
+        facts = json.loads(current.product_facts_path.read_text(encoding="utf-8-sig"))
+        # Web 批次使用当前确认表单快照；旧 CLI 无此键时才回退到 seed。
+        if "generation_product_copy" in facts:
+            product_copy = str(facts["generation_product_copy"] or "").strip()
+        specification_copy = str(facts.get("specification_copy") or "").strip()
         route = source_route_for_language(current.image_text_language)
         template = current.image_prompt_path.read_text(encoding="utf-8-sig")
         modules = load_image_modules(current.image_modules_path)
@@ -458,9 +463,15 @@ def generate_images(context: PipelineContext) -> StageResult:
         results: list[dict[str, Any]] = []
         issues: list[ValidationIssue] = []
         for module in modules:
+            # 当前确认表单的包装尺寸仅补充图四，不用它推断商品本体尺寸线。
+            specification_options = (
+                {"specification_copy": specification_copy}
+                if module["slot"] == "04_dimensions_specs" else {}
+            )
             prompt = image_prompt(
                 module, product_copy, template, current.image_text_language,
                 external_reference_count=len(reference_paths),
+                **specification_options,
             )
             (prompt_dir / f"{module['slot']}.txt").write_text(prompt, encoding="utf-8")
             if current.service_options.skip_images or current.service_options.offline:

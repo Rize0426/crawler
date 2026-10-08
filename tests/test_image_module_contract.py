@@ -24,7 +24,9 @@ class ImageModuleContractTests(unittest.TestCase):
             self.assertTrue(module["facts_required"])
             self.assertTrue(module["forbidden_elements"])
 
-    def test_slot_contract_is_high_priority_and_repeated_after_platform_template(self) -> None:
+    def test_slot_contract_is_compact_and_appears_once_after_platform_template(self) -> None:
+        """单次末尾合同覆盖平台建议，避免重复展开稀释模块重点。"""
+
         module = load_image_modules(IMAGE_MODULES_CONFIG)[1]
         prompt = image_prompt(
             module,
@@ -32,8 +34,10 @@ class ImageModuleContractTests(unittest.TestCase):
             "平台模板开始\n{{product_copy}}\n平台模板结束",
             "zh-CN",
         )
-        self.assertLess(prompt.index("【最高优先级：本槽位任务合同】"), prompt.index("平台模板开始"))
-        self.assertGreater(prompt.index("【最终执行覆盖：只执行当前槽位】"), prompt.index("平台模板结束"))
+        self.assertGreater(prompt.index("【最高优先级：本槽位任务合同】"), prompt.index("平台模板结束"))
+        self.assertEqual(prompt.count("【最高优先级：本槽位任务合同】"), 1)
+        self.assertEqual(prompt.count(module["objective"]), 1)
+        self.assertLess(len(prompt), 1800)
         self.assertIn("本槽位唯一任务", prompt)
         self.assertIn("不得猜测或编造数字、单位、功效、性能", prompt)
 
@@ -41,26 +45,36 @@ class ImageModuleContractTests(unittest.TestCase):
         module = load_image_modules(IMAGE_MODULES_CONFIG)[3]
         prompt = image_prompt(module, "商品标题：无规格商品", "{{product_copy}}", "zh-CN")
         self.assertIn("未知规格不估算", prompt)
-        self.assertIn("不生成占位数字或事实标签", prompt)
+        self.assertIn("字段缺失直接省略，不生成占位数字", prompt)
         self.assertIn("不得猜测或编造数字、单位", prompt)
 
-    def test_dimensions_slot_does_not_invent_unseen_product_views_or_parts(self) -> None:
-        module = load_image_modules(IMAGE_MODULES_CONFIG)[3]
-        prompt = image_prompt(module, "商品标题：三脚商品", "{{product_copy}}", "zh-CN")
-        self.assertIn("锁定输入商品图的原有视角", prompt)
-        self.assertIn("不生成正视、侧视、顶视、背视或其他输入图中未显示的视角", prompt)
-        self.assertIn("不得增减、遮挡或重排支脚", prompt)
-        self.assertIn("不得生成或使用商品的其他视角图", prompt)
+    def test_all_slots_keep_visible_geometry_and_assembly_state(self) -> None:
+        """有文字卖点也不能推演用户商品图未展示的结构。"""
+
+        for module in load_image_modules(IMAGE_MODULES_CONFIG):
+            with self.subTest(slot=module["slot"]):
+                prompt = image_prompt(module, "商品信息：可拆装商品", "{{product_copy}}", "zh-CN")
+                self.assertIn("保持商品图原有外形、比例、颜色、连接与组装状态", prompt)
+                self.assertIn("文字描述不能作为补画不可见孔洞、内部结构、拆解状态或新视角的依据", prompt)
+
+    def test_features_slot_never_uses_a_structure_diagram_as_missing_fact_fallback(self) -> None:
+        """缺少卖点时退回完整展示，不生成拆解或内部示意图。"""
+
+        module = load_image_modules(IMAGE_MODULES_CONFIG)[2]
+        prompt = image_prompt(module, "商品信息：", "{{product_copy}}", "en")
+        self.assertIn("没有卖点事实时只展示完整商品，省略功能标签", prompt)
+        self.assertIn("文字提到可拆装也不能据此补画拆解状态", prompt)
+        self.assertNotIn("使用分层、分部标注或正交结构关系图", prompt)
+        self.assertNotIn("结构替代版", prompt)
 
     def test_dimensions_slot_does_not_turn_product_colors_into_options(self) -> None:
         """四色构成和颜色名称只描述当前商品，不得渲染为颜色选择。"""
 
         module = load_image_modules(IMAGE_MODULES_CONFIG)[3]
         product_copy = (
-            "Product title: Stardust Star Wand\n"
-            "Product information: Four-Color Style: Midnight blue, lavender purple, sky blue and "
-            "sunflower yellow create a bright color-blocked finish, with four color regions designed "
-            "for multi-color 3D printing."
+            "Product title: Multi-Color Product\n"
+            "Product information: Blue, purple and yellow regions form the current product's "
+            "color-blocked finish."
         )
         prompt = image_prompt(
             module,
@@ -69,14 +83,9 @@ class ImageModuleContractTests(unittest.TestCase):
             "en",
         )
         self.assertIn(product_copy, prompt)
-        self.assertIn("判断依据是完整选择语义，不以是否出现某个固定关键词为充分条件", prompt)
-        self.assertIn("four-color、multicolor、color regions、color-blocked", prompt)
-        self.assertIn("不得拆成色卡、颜色图例、颜色名称列表或可选颜色", prompt)
-        self.assertIn("不代表存在其他可选颜色", prompt)
-        self.assertGreater(
-            prompt.rindex("以下元素绝对禁止出现："),
-            prompt.index("Four-Color Style"),
-        )
+        self.assertIn("当前商品配色不代表其他可选颜色", prompt)
+        self.assertIn("把商品本体多色或部件颜色转换成可选颜色", prompt)
+        self.assertGreater(prompt.index("【最高优先级：本槽位任务合同】"), prompt.index(product_copy))
 
     def test_dimensions_slot_allows_explicit_available_color_choices(self) -> None:
         """商品信息明确表达下单选择时，可按原文展示真实颜色变体。"""
@@ -89,13 +98,32 @@ class ImageModuleContractTests(unittest.TestCase):
         prompt = image_prompt(module, product_copy, "{{product_copy}}", "en")
 
         self.assertIn(product_copy, prompt)
-        self.assertIn("可供消费者选择、下单或对应真实 SKU 的多个颜色款式", prompt)
-        self.assertIn("才可按原文展示相应颜色选项", prompt)
-        self.assertIn("只有商品信息完整语义明确说明消费者可选择、下单或存在真实颜色 SKU 时才允许按原文展示", prompt)
-        self.assertGreater(
-            prompt.rindex("以下元素绝对禁止出现："),
-            prompt.index("Available colors"),
-        )
+        self.assertIn("只有明确说明消费者可选择或对应真实 SKU 的颜色变体才可列为颜色选项", prompt)
+        self.assertGreater(prompt.index("【最高优先级：本槽位任务合同】"), prompt.index("Available colors"))
+
+    def test_dimensions_records_keep_axes_values_units_and_qualifiers(self) -> None:
+        """完整量测记录不受卖点标签字数限制，方向不明时不能猜轴向。"""
+
+        modules = load_image_modules(IMAGE_MODULES_CONFIG)
+        specification_copy = "Length: approximately 92 mm\nWidth: 61 mm\nMaximum height including base: 145 mm"
+        for language in ("zh-CN", "en"):
+            with self.subTest(language=language):
+                prompt = image_prompt(
+                    modules[3], "商品标题：测试商品", "{{product_copy}}", language,
+                    specification_copy=specification_copy,
+                )
+                self.assertIn(specification_copy, prompt)
+                self.assertIn("先完整展示所有明确尺寸及单位", prompt)
+                self.assertIn("不得只写长宽高名称或画无数字箭头", prompt)
+                self.assertIn("方向不明时保留原文尺寸组合，不猜轴向", prompt)
+                self.assertIn("包装、部件和商品本体尺寸分开", prompt)
+                if language == "en":
+                    self.assertIn("records are exempt from label length and count limits", prompt)
+                else:
+                    self.assertIn("尺寸与规格记录不受短标签字数和数量上限", prompt)
+        for module in modules[:3]:
+            prompt = image_prompt(module, "测试商品", "{{product_copy}}", specification_copy=specification_copy)
+            self.assertNotIn(specification_copy, prompt)
 
 
 if __name__ == "__main__":
