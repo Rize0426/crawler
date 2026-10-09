@@ -21,13 +21,18 @@ button, input, textarea { font: inherit; }
 .nav-link.router-link-active { color: white; background: #2d3c43; }
 .sidebar-foot { margin-top: auto; padding: 16px 18px; color: #758790; font-size: 12px; }
 .main-content { width: calc(100% - 220px); min-width: 0; margin-left: 220px; padding: 0; overflow-x: hidden; }
-.page { width: 100%; min-width: 0; min-height: 100vh; padding: 28px 36px 48px; }
-.page-header { display: flex; align-items: center; justify-content: space-between; gap: 24px; margin-bottom: 24px; }
+.page { width: 100%; max-width: 1600px; min-width: 0; min-height: 100vh; margin: 0 auto; padding: 28px clamp(16px, 2vw, 36px) 48px; }
+.page-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px 24px; margin-bottom: 24px; }
+.page-header > div, .title-row > div { min-width: 0; }
+.page-header h1, .page-header p { overflow-wrap: anywhere; }
 .page-header h1 { margin: 0; font-size: 24px; line-height: 1.3; }
 .page-header p { margin: 5px 0 0; color: #6e7c84; font-size: 13px; }
 .page-header.compact { margin-bottom: 8px; }
 .title-row, .header-actions, .section-heading { display: flex; align-items: center; gap: 10px; }
-.header-actions { justify-content: flex-end; }
+.title-row { min-width: 0; }
+.title-row > .el-button { flex-shrink: 0; }
+.header-actions { flex-wrap: wrap; justify-content: flex-end; }
+.header-actions .el-button, .table-actions .el-button { margin-left: 0; }
 .metric-strip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-bottom: 22px; border: 1px solid #dce3e6; background: white; }
 .metric-strip > div { padding: 18px 20px; border-right: 1px solid #e4e9eb; }
 .metric-strip > div:last-child { border-right: 0; }
@@ -38,6 +43,12 @@ button, input, textarea { font: inherit; }
 .data-table .el-table__inner-wrapper { min-width: 0; }
 .data-table .cell { overflow-wrap: anywhere; }
 .data-table .el-table__row { cursor: pointer; }
+.batch-table { max-width: 100%; margin-right: auto; }
+.batch-table .cell { padding-right: 10px; padding-left: 10px; white-space: nowrap; overflow-wrap: normal; text-overflow: ellipsis; }
+.el-dialog { max-width: calc(100vw - 32px); }
+.batch-create-dialog { margin-top: 8vh; }
+.batch-create-dialog .el-form-item__content { min-width: 0; }
+.batch-create-dialog .el-segmented { width: 100%; }
 .workspace-page, .workspace-tabs, .workspace-tabs > .el-tabs__content, .workspace-tabs .el-tab-pane { min-width: 0; max-width: 100%; }
 .workspace-tabs > .el-tabs__header { margin-bottom: 18px; }
 .review-layout { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 18px; align-items: start; }
@@ -50,7 +61,7 @@ button, input, textarea { font: inherit; }
 .product-item strong { font-size: 13px; }
 .product-item small { margin-top: 4px; color: #77858d; font-size: 11px; }
 .product-index { flex: 0 0 26px; display: grid; place-items: center; height: 26px; border: 1px solid #d6dee1; border-radius: 50%; font-size: 12px; }
-.editor { display: flex; flex-direction: column; gap: 14px; }
+.editor { display: flex; min-width: 0; flex-direction: column; gap: 14px; }
 .form-section { padding: 20px; border: 1px solid #dce3e6; background: white; }
 .form-section h2 { margin: 0 0 18px; font-size: 16px; }
 .section-heading { justify-content: space-between; }
@@ -171,11 +182,16 @@ button, input, textarea { font: inherit; }
   .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
-@media (max-width: 900px) {
-  .sidebar { position: static; width: 100% !important; min-height: auto; }
+@media (max-width: 1100px) {
+  .sidebar { position: static; width: 100% !important; min-height: auto; flex-direction: row; flex-wrap: wrap; align-items: center; }
+  .brand { min-height: 60px; border-bottom: 0; }
+  .main-nav { display: flex; flex-wrap: wrap; gap: 4px; padding: 8px 10px; }
   .sidebar-foot { display: none; }
   .main-content { width: 100%; margin-left: 0; }
   .app-shell { display: block; }
+}
+
+@media (max-width: 900px) {
   .page { padding: 20px 16px 36px; }
   .page-header { align-items: flex-start; flex-direction: column; }
   .header-actions { width: 100%; flex-wrap: wrap; justify-content: flex-start; }

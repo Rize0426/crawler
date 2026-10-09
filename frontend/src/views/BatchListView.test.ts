@@ -2,7 +2,9 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
+const listSource = readFileSync(new URL('./BatchListView.vue', import.meta.url), 'utf8')
 const workspaceSource = readFileSync(new URL('./BatchWorkspaceView.vue', import.meta.url), 'utf8')
+const styles = readFileSync(new URL('../styles.css', import.meta.url), 'utf8')
 
 describe('批次口径', () => {
   it('分别统计商品数与 SKU 行数', () => {
@@ -19,5 +21,19 @@ describe('批次口径', () => {
     expect(workspaceSource).toContain('templateRules')
     expect(workspaceSource).not.toContain('· Amazon 美国站模板')
     expect(workspaceSource).not.toContain('v-model="imageTextLanguage"')
+  })
+
+  it('批次列表按内容收紧列宽并在窄屏保留横向滚动', () => {
+    expect(listSource).toContain('const batchNameWidth = computed')
+    expect(listSource).toContain('const templateWidth = computed')
+    expect(listSource).toContain(':width="batchNameWidth"')
+    expect(listSource).toContain(':width="templateWidth"')
+    expect(listSource).toContain(':fit="false"')
+    expect(listSource).toContain('scrollbar-always-on')
+    expect(styles).toContain('.batch-table { max-width: 100%; margin-right: auto; }')
+  })
+
+  it('新建批次不显示冗长规则提示', () => {
+    expect(listSource).not.toContain('数据源、图片文案语言与发布模板互相独立')
   })
 })

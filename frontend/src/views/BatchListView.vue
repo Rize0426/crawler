@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -50,6 +50,28 @@ const statusLabel: Record<string, string> = {
 const templateLabel: Record<string, string> = { 'amazon-us-v1': 'Amazon 美国站 · 当前模板' }
 const productSourceLabel: Record<string, string> = { amazon: '亚马逊源', taobao: '淘宝源' }
 const imageLanguageLabel: Record<string, string> = { en: 'English', 'zh-CN': '中文' }
+
+function textColumnWidth(values: string[], min: number, max: number) {
+  const widest = values.reduce((current, value) => Math.max(current, Array.from(value).reduce(
+    (width, character) => width + ((character.codePointAt(0) ?? 0) > 0xff ? 14 : 8),
+    0,
+  )), 0)
+  return Math.min(max, Math.max(min, Math.ceil(widest + 36)))
+}
+
+const batchNameWidth = computed(() => textColumnWidth(
+  ['批次', ...(batches.data.value ?? []).map((batch) => batch.name)],
+  112,
+  280,
+))
+const templateWidth = computed(() => textColumnWidth(
+  ['目标模板', ...(batches.data.value ?? []).map((batch) => templateLabel[batch.template_key] ?? batch.template_key)],
+  156,
+  236,
+))
+const batchTableWidth = computed(() => (
+  batchNameWidth.value + templateWidth.value + 104 + 88 + 82 + 92 + 96 + 92
+))
 </script>
 
 <template>
@@ -69,23 +91,23 @@ const imageLanguageLabel: Record<string, string> = { en: 'English', 'zh-CN': '�
     </div>
 
     <el-alert v-if="batches.isError.value" title="批次加载失败，请检查 API 服务后重试" type="error" show-icon :closable="false" />
-    <el-table v-loading="batches.isLoading.value" :data="batches.data.value ?? []" class="data-table" empty-text="尚无批次" @row-click="(row: BatchSummary) => router.push(`/batches/${row.id}`)">
-      <el-table-column prop="name" label="批次" min-width="240" />
-      <el-table-column label="状态" width="130">
+    <el-table v-loading="batches.isLoading.value" :data="batches.data.value ?? []" class="data-table batch-table" :style="{ width: `${batchTableWidth}px` }" :fit="false" scrollbar-always-on empty-text="尚无批次" @row-click="(row: BatchSummary) => router.push(`/batches/${row.id}`)">
+      <el-table-column prop="name" label="批次" :width="batchNameWidth" show-overflow-tooltip />
+      <el-table-column label="状态" width="104">
         <template #default="scope"><el-tag effect="plain">{{ statusLabel[scope.row.status] ?? scope.row.status }}</el-tag></template>
       </el-table-column>
-      <el-table-column prop="product_count" label="商品/SPU" width="120" />
-      <el-table-column prop="sku_count" label="SKU 行" width="120" />
-      <el-table-column label="数据源" width="120"><template #default="scope">{{ productSourceLabel[scope.row.product_source] ?? scope.row.product_source }}</template></el-table-column>
-      <el-table-column label="图片文案" width="120"><template #default="scope">{{ imageLanguageLabel[scope.row.image_text_language] ?? scope.row.image_text_language }}</template></el-table-column>
-      <el-table-column label="目标模板" min-width="190"><template #default="scope">{{ templateLabel[scope.row.template_key] ?? scope.row.template_key }}</template></el-table-column>
-      <el-table-column width="132" align="right">
+      <el-table-column prop="product_count" label="商品/SPU" width="88" />
+      <el-table-column prop="sku_count" label="SKU 行" width="82" />
+      <el-table-column label="数据源" width="92"><template #default="scope">{{ productSourceLabel[scope.row.product_source] ?? scope.row.product_source }}</template></el-table-column>
+      <el-table-column label="图片文案" width="96"><template #default="scope">{{ imageLanguageLabel[scope.row.image_text_language] ?? scope.row.image_text_language }}</template></el-table-column>
+      <el-table-column label="目标模板" :width="templateWidth" show-overflow-tooltip><template #default="scope">{{ templateLabel[scope.row.template_key] ?? scope.row.template_key }}</template></el-table-column>
+      <el-table-column width="92" align="right" fixed="right">
         <template #default="scope"><div class="table-actions"><el-button :icon="Trash2" circle title="删除批次" @click.stop="removeBatch(scope.row)" /><el-button :icon="ArrowRight" circle title="打开批次" @click.stop="router.push(`/batches/${scope.row.id}`)" /></div></template>
       </el-table-column>
     </el-table>
 
-    <el-dialog v-model="dialogVisible" title="新建批次" width="420px">
-      <el-form @submit.prevent="createBatch.mutate()">
+    <el-dialog v-model="dialogVisible" title="新建批次" width="420px" class="batch-create-dialog">
+      <el-form label-position="top" @submit.prevent="createBatch.mutate()">
         <el-form-item label="批次名称" required><el-input v-model="batchName" autofocus maxlength="120" /></el-form-item>
         <el-form-item label="商品数据源" required>
           <el-segmented v-model="productSource" :options="[{ label: '淘宝源', value: 'taobao' }, { label: '亚马逊源', value: 'amazon' }]" />
@@ -98,7 +120,6 @@ const imageLanguageLabel: Record<string, string> = { en: 'English', 'zh-CN': '�
             <el-option v-for="item in templates.data.value ?? []" :key="item.key" :label="item.label" :value="item.key" />
           </el-select>
         </el-form-item>
-        <el-alert title="数据源、图片文案语言与发布模板互相独立。Amazon 美国站模板仍会执行英文 Listing、标题长度和必填字段限制；中文商品信息会由模板适配器转换后填入。" type="info" show-icon :closable="false" />
       </el-form>
       <template #footer>
         <el-button @click="dialogVisible = false">取消</el-button>
