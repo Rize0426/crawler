@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import re
 from decimal import Decimal
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -14,6 +15,7 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.domain.contracts import ImageTextLanguage, ProductDraft
+from app.product_sources.contracts import ProductSourceKind
 
 
 def _has_nonblank_value(value: object) -> bool:
@@ -58,7 +60,9 @@ class PipelineContext(BaseModel):
     output_dir: Path
     service_options: ServiceOptions = Field(default_factory=ServiceOptions)
     config_version: str = "v1"
+    product_source: ProductSourceKind = ProductSourceKind.AMAZON
     image_text_language: ImageTextLanguage = ImageTextLanguage.EN
+    template_key: str = "amazon-us-v1"
 
     @field_validator("output_dir")
     @classmethod
@@ -74,15 +78,15 @@ def default_context(
     output_dir: Path | None = None,
     *,
     options: ServiceOptions | None = None,
+    product_source: ProductSourceKind | str | None = None,
     image_text_language: ImageTextLanguage | str = ImageTextLanguage.EN,
+    template_key: str = "amazon-us-v1",
 ) -> PipelineContext:
     """为原 CLI 构建兼容上下文；业务阶段自身不读取 ``app.paths``。"""
 
     from app.paths import (
         ASSET_GUIDE,
         IMAGE_MODULES_CONFIG,
-        IMPORT_MAPPING,
-        IMPORT_TEMPLATE,
         INITIAL_SAMPLE_DIR,
         PRODUCT_FACTS,
         REFERENCE_IMAGES,
@@ -91,7 +95,16 @@ def default_context(
         SEED_TXT,
         image_prompt_path,
     )
+    from app.export.templates import get_platform_template
+
     language = ImageTextLanguage(image_text_language)
+    if product_source is None:
+        from app.product_sources import source_route_for_language
+
+        source = source_route_for_language(language).source
+    else:
+        source = ProductSourceKind(product_source)
+    platform_template = get_platform_template(template_key)
 
     seed_images = sorted(
         path for path in INITIAL_SAMPLE_DIR.iterdir()
@@ -107,13 +120,15 @@ def default_context(
         ],
         reference_images=REFERENCE_IMAGES,
         product_facts_path=PRODUCT_FACTS,
-        import_template_path=IMPORT_TEMPLATE,
-        import_mapping_path=IMPORT_MAPPING,
-        image_prompt_path=image_prompt_path(language),
+        import_template_path=platform_template.template_path,
+        import_mapping_path=platform_template.mapping_path,
+        image_prompt_path=image_prompt_path(language, source),
         image_modules_path=IMAGE_MODULES_CONFIG,
         output_dir=output_dir or ROOT / "output" / "cli",
         service_options=options or ServiceOptions(),
+        product_source=source,
         image_text_language=language,
+        template_key=template_key,
     )
 
 
@@ -122,29 +137,55 @@ def context_from_product(
     output_dir: Path,
     *,
     config_version: str = "v1",
+    product_source: ProductSourceKind | str | None = None,
     image_text_language: ImageTextLanguage | str = ImageTextLanguage.EN,
+    template_key: str = "amazon-us-v1",
     options: ServiceOptions | None = None,
 ) -> PipelineContext:
     """把数据库商品快照转换为旧 CLI 能力所需的显式商品级输入文件。"""
 
-    from app.paths import ASSET_GUIDE, IMAGE_MODULES_CONFIG, IMPORT_MAPPING, IMPORT_TEMPLATE, image_prompt_path
+    from app.export.templates import get_platform_template
+    from app.paths import ASSET_GUIDE, IMAGE_MODULES_CONFIG, image_prompt_path
 
     language = ImageTextLanguage(image_text_language)
+    if product_source is None:
+        from app.product_sources import source_route_for_language
+
+        source = source_route_for_language(language).source
+    else:
+        source = ProductSourceKind(product_source)
+    platform_template = get_platform_template(template_key)
 
     input_dir = output_dir / "inputs"
     input_dir.mkdir(parents=True, exist_ok=True)
+    form_data = draft.form_data if isinstance(draft.form_data, dict) else {}
+
+    def source_text(*keys: str) -> str:
+        return next((str(form_data.get(key)).strip() for key in keys if form_data.get(key) not in (None, "", [])), "")
+
+    def source_lines(*keys: str) -> list[str]:
+        value = next((form_data.get(key) for key in keys if form_data.get(key) not in (None, "", [])), [])
+        if isinstance(value, list):
+            return [str(item).strip() for item in value if str(item).strip()]
+        return [line.strip() for line in str(value or "").splitlines() if line.strip()]
+
     title_en = str(draft.listing.english_title.value or "").strip()
-    title_zh = str(draft.title.value or "").strip()
-    title = title_zh if language == ImageTextLanguage.ZH_CN and title_zh else (title_en or title_zh)
+    draft_title = str(draft.title.value or "").strip()
+    title_zh = source_text("title_zh", "listing_title_zh")
+    if not title_zh and re.search(r"[\u3400-\u9fff]", draft_title):
+        title_zh = draft_title
     bullets = [str(item.value or "").strip() for item in draft.listing.bullet_points]
+    bullets_zh = source_lines("bullets_zh", "listing_bullets_zh")
+    description_zh = source_text("description_zh", "listing_description_zh")
+    search_terms_zh = source_text("search_terms_zh", "listing_search_terms_zh")
     seed_text = "\n".join([
         "【建议标题｜中文】", title_zh,
         "【Suggested Title | English】", title_en,
-        "【五点描述｜中文】", "",
+        "【五点描述｜中文】", *[f"{index}. {value}" for index, value in enumerate(bullets_zh, 1) if value],
         "【Bullet Points | English】", *[f"{index}. {value}" for index, value in enumerate(bullets, 1) if value],
-        "【产品描述｜中文】", "",
+        "【产品描述｜中文】", description_zh,
         "【Product Description | English】", str(draft.listing.description.value or ""),
-        "【搜索词建议｜中文】", "",
+        "【搜索词建议｜中文】", search_terms_zh,
         "【Search Terms | English】", str(draft.listing.search_terms.value or ""),
         "【属性建议】", "",
     ])
@@ -155,6 +196,8 @@ def context_from_product(
     reuse_generation_input = (
         previous_facts.get("generation_input_version") == draft.version
         and previous_facts.get("image_text_language") == language.value
+        and previous_facts.get("product_source") == source.value
+        and previous_facts.get("template_key") == template_key
         and isinstance(previous_facts.get("generation_product_copy"), str)
         and isinstance(previous_facts.get("specification_copy"), str)
     )
@@ -179,7 +222,9 @@ def context_from_product(
     facts = {
         "spu": draft.spu.value, "category_id": draft.category_id.value,
         "generation_input_version": draft.version,
+        "product_source": source.value,
         "image_text_language": language.value,
+        "template_key": template_key,
         "generation_product_copy": generation_product_copy,
         "specification_copy": specification_copy,
         "weight_kg": draft.weight.value,
@@ -244,9 +289,9 @@ def context_from_product(
     return PipelineContext(
         product_id=draft.id, seed_listing_path=seed_path, asset_guide_path=ASSET_GUIDE,
         seed_images=seed_images, input_assets=input_assets, reference_images=reference_images,
-        product_facts_path=facts_path, import_template_path=IMPORT_TEMPLATE,
-        import_mapping_path=IMPORT_MAPPING, image_prompt_path=image_prompt_path(language),
+        product_facts_path=facts_path, import_template_path=platform_template.template_path,
+        import_mapping_path=platform_template.mapping_path, image_prompt_path=image_prompt_path(language, source),
         image_modules_path=IMAGE_MODULES_CONFIG, output_dir=output_dir,
         service_options=options or ServiceOptions(), config_version=config_version,
-        image_text_language=language,
+        product_source=source, image_text_language=language, template_key=template_key,
     )

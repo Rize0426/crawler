@@ -547,8 +547,6 @@ def run_single_image_generation(
 
     language = ImageTextLanguage(image_text_language)
     source_kind = ProductSourceKind(product_source)
-    if source_kind == ProductSourceKind.TAOBAO and language != ImageTextLanguage.ZH_CN:
-        raise ValueError("淘宝来源只支持简体中文图片文案")
     route = source_route_for_source(source_kind)
     product_title = str(product_title or "").strip()
     product_name = str(product_name or "").strip()

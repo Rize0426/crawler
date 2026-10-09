@@ -93,6 +93,7 @@ def batch_detail(db: Session, batch_id: UUID) -> BatchDetail:
         sku_count=sum(len(product.skus) for product in products),
         platform=record.platform, marketplace=record.marketplace,
         language=record.language, template_key=record.template_key,
+        product_source=getattr(record, "product_source", "amazon"),
         image_text_language=record.image_text_language,
         products=products,
     )
@@ -111,6 +112,7 @@ def batch_summaries(db: Session) -> list[BatchSummary]:
             product_count=product_count, sku_count=sku_count,
             platform=record.platform, marketplace=record.marketplace,
             language=record.language, template_key=record.template_key,
+            product_source=getattr(record, "product_source", "amazon"),
             image_text_language=record.image_text_language,
         ))
     return results

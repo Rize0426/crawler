@@ -1,6 +1,6 @@
 """平台导入模板注册表。
 
-当前只开放 Amazon 美国站，新增地区时在此注册独立模板和映射，不修改 worker。
+当前只开放 Amazon 美国站发布表单。模板只决定导出字段和发布平台，不决定采集来源或生成语言。
 """
 
 from __future__ import annotations
@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.domain.contracts import ImageTextLanguage
 from app.paths import IMPORT_MAPPING, IMPORT_TEMPLATE
 
 
@@ -18,14 +19,22 @@ class PlatformTemplate:
     platform: str
     marketplace: str
     language: str
+    copy_language: ImageTextLanguage
+    copy_adapter: str
+    validation_profile: str
+    rules_summary: str
     template_path: Path
     mapping_path: Path
 
 
 TEMPLATES = {
     "amazon-us-v1": PlatformTemplate(
-        key="amazon-us-v1", label="Amazon 美国站 · 当前模板",
+        key="amazon-us-v1", label="Amazon 美国站表单",
         platform="amazon", marketplace="us", language="en-US",
+        copy_language=ImageTextLanguage.EN,
+        copy_adapter="amazon-us",
+        validation_profile="amazon-us",
+        rules_summary="英文 Listing；标题 30-150 字符；Amazon 美国站字段与导出限制",
         template_path=IMPORT_TEMPLATE, mapping_path=IMPORT_MAPPING,
     ),
 }

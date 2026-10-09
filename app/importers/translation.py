@@ -1,7 +1,7 @@
-"""导入层中文 Listing 翻译。
+"""Amazon 美国站发布文案转换器。
 
-翻译只在上传解析阶段按缺失字段调用已配置的文本服务；没有服务配置或
-服务返回不可用内容时，保留中文审计字段，不把未经翻译的中文写入英文栏位。
+视觉与导入层保留原文；本模块由发布模板适配器调用。没有服务配置或服务返回
+不可用内容时，保留中文审计字段，不把未经转换的中文写入英文栏位。
 """
 
 from __future__ import annotations
@@ -61,21 +61,33 @@ def _json_object(content: Any) -> dict[str, Any]:
 
 
 def _translation_sources(draft: ProductDraft) -> dict[str, Any]:
-    """从导入审计字段和视觉回填中收集中文源文本。"""
+    """从导入审计字段和视觉原文中收集中文源文本。"""
 
     form_data = draft.form_data if isinstance(draft.form_data, dict) else {}
-    title = form_data.get("title_zh") or form_data.get("listing_title_zh")
+    title = (
+        form_data.get("title_zh") or form_data.get("listing_title_zh")
+        or form_data.get("vision_source_title")
+    )
     if not title and _contains_cjk(draft.title.value):
         title = draft.title.value
 
-    bullets = _source_list(form_data.get("bullets_zh") or form_data.get("listing_bullets_zh"))
+    bullets = _source_list(
+        form_data.get("bullets_zh") or form_data.get("listing_bullets_zh")
+        or form_data.get("vision_source_bullets")
+    )
     if not bullets:
         bullets = [str(item.value).strip() for item in draft.listing.bullet_points if _contains_cjk(item.value)]
 
-    description = form_data.get("description_zh") or form_data.get("listing_description_zh")
+    description = (
+        form_data.get("description_zh") or form_data.get("listing_description_zh")
+        or form_data.get("vision_source_description")
+    )
     if not description and _contains_cjk(draft.listing.description.value):
         description = draft.listing.description.value
-    search_terms = form_data.get("search_terms_zh") or form_data.get("listing_search_terms_zh")
+    search_terms = (
+        form_data.get("search_terms_zh") or form_data.get("listing_search_terms_zh")
+        or form_data.get("vision_source_search_terms")
+    )
     if not search_terms and _contains_cjk(draft.listing.search_terms.value):
         search_terms = draft.listing.search_terms.value
     return {
@@ -98,7 +110,7 @@ def translate_missing_listing_fields(
     *,
     source_file: str = "listing_translation",
 ) -> tuple[ProductDraft, dict[str, Any]]:
-    """翻译缺失的英文 Listing 字段，并返回可审计的调用结果。"""
+    """把中文原文转换为缺失的 Amazon US Listing 字段。"""
 
     sources = _translation_sources(draft)
     existing_bullets = [item.value for item in draft.listing.bullet_points]
@@ -106,6 +118,7 @@ def translate_missing_listing_fields(
         sources["bullet_points"][index] if index < len(sources["bullet_points"]) and _needs_translation(existing_bullets[index]) else ""
         for index in range(5)
     ]
+    pending_bullet_indexes = [index for index, value in enumerate(pending_bullets) if value]
     pending: dict[str, Any] = {}
     if sources["title"] and _needs_translation(draft.listing.english_title.value):
         pending["title"] = sources["title"]
@@ -134,8 +147,9 @@ def translate_missing_listing_fields(
         return draft, audit
 
     prompt = (
-        "将以下中文 Amazon Listing 源文本忠实翻译成自然、简洁的美国英语。"
-        "只翻译，不新增事实、品牌、功能、尺寸或合规承诺；只返回 JSON 对象，"
+        "将以下中文商品原文转换为自然、简洁、符合 Amazon 美国站表单的英语 Listing。"
+        "不得新增事实、品牌、功能、尺寸或合规承诺；title 使用英文可打印字符并控制在 30-150 字符，"
+        "bullet_points 每条保持简洁清晰。只返回 JSON 对象，"
         "键名必须与输入一致。bullet_points 必须保持 5 个位置，空字符串位置保持空。\n"
         f"输入：{json.dumps(pending, ensure_ascii=False)}"
     )
@@ -197,17 +211,22 @@ def translate_missing_listing_fields(
                 target.confirmed = True
                 translated_fields.append(field_name)
 
+        remaining_fields: list[str] = []
+        if "title" in requested and _needs_translation(draft.listing.english_title.value):
+            remaining_fields.append("title")
+        if "bullet_points" in requested and any(
+            _needs_translation(draft.listing.bullet_points[index].value)
+            for index in pending_bullet_indexes
+        ):
+            remaining_fields.append("bullet_points")
+        if "description" in requested and _needs_translation(draft.listing.description.value):
+            remaining_fields.append("description")
+        if "search_terms" in requested and _needs_translation(draft.listing.search_terms.value):
+            remaining_fields.append("search_terms")
         audit["translated_fields"] = translated_fields
-        audit["ok"] = bool(translated_fields)
+        audit["remaining_fields"] = remaining_fields
+        audit["ok"] = not remaining_fields
         audit["response_id"] = response.get("id")
-        audit["remaining_fields"] = [
-            field for field in requested
-            if field == "title" and _needs_translation(draft.listing.english_title.value)
-            or field == "bullet_points" and any(_needs_translation(item.value) for item in draft.listing.bullet_points)
-            or field == "description" and _needs_translation(draft.listing.description.value)
-            or field == "search_terms" and _needs_translation(draft.listing.search_terms.value)
-        ]
     except Exception as error:
         audit.update({"ok": False, "error": str(error)[:300], "remaining_fields": requested})
     return draft, audit
-

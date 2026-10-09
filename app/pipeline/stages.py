@@ -44,7 +44,9 @@ def idempotency_key(context: PipelineContext, step: StepName) -> str:
         "product_id": str(context.product_id),
         "step": step.value,
         "config_version": context.config_version,
+        "product_source": context.product_source.value,
         "image_text_language": context.image_text_language.value,
+        "template_key": context.template_key,
         "inputs": [_file_fingerprint(path) for path in paths],
         "input_assets": context.model_dump(mode="json", include={"input_assets"})["input_assets"],
         "service_options": context.service_options.model_dump(mode="json"),
@@ -126,6 +128,7 @@ def collect_candidates(context: PipelineContext) -> StageResult:
             default_adapters,
             ensure_taobao_search_succeeded,
             source_route_for_language,
+            source_route_for_source,
         )
         from app.product_utils import normalize_product
         from app.seed import extract_seed_content
@@ -137,14 +140,19 @@ def collect_candidates(context: PipelineContext) -> StageResult:
         from app.vision.candidate_retrieval import RetrievalIntent, candidate_is_eligible
 
         issues: list[ValidationIssue] = []
-        route = source_route_for_language(current.image_text_language)
-        seed = extract_seed_content(
-            current.seed_listing_path.read_text(encoding="utf-8-sig"), current.image_text_language,
+        product_source = getattr(current, "product_source", None)
+        route = (
+            source_route_for_source(product_source)
+            if product_source is not None
+            else source_route_for_language(current.image_text_language)
         )
-        core_phrase = extract_core_phrase(seed["title"], current.image_text_language)
-        queries = build_search_queries(core_phrase, seed["title"], current.image_text_language)
+        seed = extract_seed_content(
+            current.seed_listing_path.read_text(encoding="utf-8-sig"), route.language,
+        )
+        core_phrase = extract_core_phrase(seed["title"], route.language)
+        queries = build_search_queries(core_phrase, seed["title"], route.language)
         intent = RetrievalIntent.from_listing(
-            core_phrase, seed["title"], seed.get("search_terms", ""), current.image_text_language,
+            core_phrase, seed["title"], seed.get("search_terms", ""), route.language,
         )
         queries = list(dict.fromkeys([*queries, *intent.queries()]))[:12]
         browser_queries = queries[:BROWSER_SEARCH_QUERY_LIMIT]
@@ -177,7 +185,7 @@ def collect_candidates(context: PipelineContext) -> StageResult:
         eligible = lambda item: candidate_is_eligible(
             item, intent,
             strict_match=lambda candidate, query: strict_relevance(
-                candidate, query, seed_is_digital=seed_is_digital, language=current.image_text_language,
+                candidate, query, seed_is_digital=seed_is_digital, language=route.language,
             ),
         )
         es_relevant = [item for item in es_raw if eligible(item)]
@@ -203,7 +211,7 @@ def collect_candidates(context: PipelineContext) -> StageResult:
                     level=IssueLevel.WARNING, code="BROWSER_COLLECTION_FAILED",
                     message=f"浏览器候选采集失败：{str(error)[:500]}", product_id=current.product_id,
                 ))
-        # 中文路由不访问 Amazon ES，直接使用淘宝 Playwright 搜索/详情适配器。
+        # 淘宝来源不访问 Amazon ES，直接使用淘宝 Playwright 搜索/详情适配器。
         if route.source == ProductSourceKind.TAOBAO and not current.service_options.offline:
             adapter = default_adapters()[route.source]
             search_result = adapter.collect_candidates(ProductSearchRequest(
@@ -265,7 +273,7 @@ def rank_candidates(context: PipelineContext) -> StageResult:
     def handler(current: PipelineContext) -> tuple[dict[str, Any], list[ValidationIssue]]:
         from dataclasses import asdict
         from app.export.excel import write_top_csv
-        from app.product_sources import TOP_PRODUCT_COUNT, source_route_for_language
+        from app.product_sources import TOP_PRODUCT_COUNT, source_route_for_language, source_route_for_source
         from app.product_utils import normalize_product
         from app.seed import extract_seed_content
         from run_pipeline import (
@@ -274,12 +282,18 @@ def rank_candidates(context: PipelineContext) -> StageResult:
         )
 
         issues: list[ValidationIssue] = []
+        product_source = getattr(current, "product_source", None)
+        route = (
+            source_route_for_source(product_source)
+            if product_source is not None
+            else source_route_for_language(current.image_text_language)
+        )
         source = current.output_dir / "relevant_candidates.json"
         raw = json.loads(source.read_text(encoding="utf-8"))
         seed = extract_seed_content(
-            current.seed_listing_path.read_text(encoding="utf-8-sig"), current.image_text_language,
+            current.seed_listing_path.read_text(encoding="utf-8-sig"), route.language,
         )
-        core_phrase = extract_core_phrase(seed["title"], current.image_text_language)
+        core_phrase = extract_core_phrase(seed["title"], route.language)
         raw_by_key = {
             str(item.get("id") or item.get("asin") or ""): item for item in raw
         }
@@ -287,7 +301,7 @@ def rank_candidates(context: PipelineContext) -> StageResult:
             [normalize_product(item) for item in raw], seed["title"], core_phrase,
             current.seed_images,
             use_visuals=not current.service_options.skip_visuals and not current.service_options.offline,
-            language=current.image_text_language,
+            language=route.language,
         )
         reference_candidates: list[dict[str, Any]] = []
         for item in ranked:
@@ -310,7 +324,7 @@ def rank_candidates(context: PipelineContext) -> StageResult:
             selected = reference_candidates[0]
             enriched, detail_audit, detail_budget_audit, detail_error = enrich_top1_details(
                 selected,
-                source=source_route_for_language(current.image_text_language).source,
+                source=route.source,
                 output_dir=current.output_dir,
                 headed=False,
             )
@@ -361,12 +375,14 @@ def generate_copy(context: PipelineContext) -> StageResult:
 
     def handler(current: PipelineContext) -> tuple[dict[str, Any], list[ValidationIssue]]:
         from app.config import load_dotenv
+        from app.export.templates import get_platform_template
         from app.generation.text import listing_fallback, optimize_listing
         from app.models import Product
         from app.seed import extract_seed_content
 
+        platform_template = get_platform_template(current.template_key)
         seed = extract_seed_content(
-            current.seed_listing_path.read_text(encoding="utf-8-sig"), current.image_text_language,
+            current.seed_listing_path.read_text(encoding="utf-8-sig"), platform_template.copy_language,
         )
         top = [Product(**item) for item in json.loads((current.output_dir / "top10.json").read_text(encoding="utf-8"))]
         # TXT 已包含完整英文标题和五点时直接复用，避免再次调用全量文案模型。
@@ -388,6 +404,7 @@ def generate_copy(context: PipelineContext) -> StageResult:
                 load_dotenv(Path(__file__).resolve().parents[2] / ".env"), seed,
                 current.asset_guide_path.read_text(encoding="utf-8-sig"), top,
             )
+        meta = {**meta, "template_key": platform_template.key, "target_language": platform_template.language}
         save_json(current.output_dir / "optimized_listing.json", listing)
         save_json(current.output_dir / "optimized_listing.meta.json", meta)
         issues = []
@@ -412,7 +429,7 @@ def generate_images(context: PipelineContext) -> StageResult:
             image_prompt,
             load_image_modules,
         )
-        from app.product_sources import source_route_for_language
+        from app.product_sources import source_route_for_language, source_route_for_source
         from app.vision.reference_service import ensure_generation_references
 
         product_copy = current.seed_listing_path.read_text(encoding="utf-8-sig").strip()
@@ -421,7 +438,12 @@ def generate_images(context: PipelineContext) -> StageResult:
         if "generation_product_copy" in facts:
             product_copy = str(facts["generation_product_copy"] or "").strip()
         specification_copy = str(facts.get("specification_copy") or "").strip()
-        route = source_route_for_language(current.image_text_language)
+        product_source = getattr(current, "product_source", None)
+        route = (
+            source_route_for_source(product_source)
+            if product_source is not None
+            else source_route_for_language(current.image_text_language)
+        )
         template = current.image_prompt_path.read_text(encoding="utf-8-sig")
         modules = load_image_modules(current.image_modules_path)
         config = load_dotenv(Path(__file__).resolve().parents[2] / ".env")
@@ -456,6 +478,7 @@ def generate_images(context: PipelineContext) -> StageResult:
         save_json(current.output_dir / "image_input_audit.json", {
             "main": str(current.seed_images[0].resolve()) if current.seed_images else None,
             "references": [str(path.resolve()) for path in reference_paths],
+            "product_source": route.source.value,
             "image_text_language": current.image_text_language.value,
         })
         prompt_dir = current.output_dir / "prompts"

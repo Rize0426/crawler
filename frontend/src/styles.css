@@ -62,14 +62,17 @@ button, input, textarea { font: inherit; }
 .sku-editor-row { padding: 14px 16px 0; border: 1px solid #e0e6e8; background: #fafbfb; }
 .sku-row-heading { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
 .sku-row-actions { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px; }
-.asset-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px; }
+.asset-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr)); gap: 12px; }
 .asset-sections { display: grid; gap: 16px; }
 .asset-section { padding-top: 12px; border-top: 1px solid #e4e9eb; }
 .asset-section:first-child { padding-top: 0; border-top: 0; }
-.asset-section-heading { display: flex; align-items: center; gap: 8px; margin-bottom: 9px; }
+.asset-section-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 9px; }
 .asset-section-heading strong { font-size: 13px; }
+.asset-section-heading .asset-add-button { margin-left: auto; }
+.asset-file-input { display: none; }
 .asset-empty { margin: 0; color: #89969d; font-size: 12px; }
-.asset-item { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 10px; align-items: center; padding: 9px; border: 1px solid #e0e6e8; }
+.asset-item { display: grid; grid-template-columns: 72px minmax(0, 1fr) 24px; gap: 10px; align-items: center; padding: 9px; border: 1px solid #e0e6e8; }
+.asset-delete-button { align-self: start; }
 .asset-item img { width: 64px; height: 64px; object-fit: cover; background: #eef1f2; }
 .asset-item strong, .asset-item span, .asset-item small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .asset-item span, .asset-item small { margin-top: 3px; color: #75838b; font-size: 11px; }

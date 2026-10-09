@@ -223,6 +223,8 @@ def _analysis_prompt(image_names: list[str], txt_text: str, sku_candidates: list
         "尺码表单位在表头时连同表头一起抄录），禁止概括、翻译或补写；没有这类原文证据时必须返回空字符串并将类型设为 none。"
         "商品表单字段必须放在 form_data 中，键名使用 product_name、category、specifications、"
         "material、selling_points、description、core_keyword；缺失字段返回空字符串或空数组。"
+        "form_data 中所有文本必须逐字保留图片或 TXT 的原始语言，中文保持中文、英文保持英文；"
+        "禁止翻译、润色、扩写或为了匹配发布平台而改写，发布模板会在后续独立转换。"
         "如果 TXT 同时包含 Amazon listing asset guide、Image order suggestion 或交付文件说明，"
         "这些内容只用于图片参考，绝不能作为 selling_points、description 或 product_name；"
         "五点只能来自明确的五点描述、Key bullets 或卖点字段。"

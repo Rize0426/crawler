@@ -13,6 +13,7 @@ export type BatchSummary = components['schemas']['BatchSummary'] & {
   marketplace: string
   language: string
   template_key: string
+  product_source: 'amazon' | 'taobao'
   image_text_language: 'zh-CN' | 'en'
 }
 type GeneratedProductDraft = DeepRequired<components['schemas']['ProductDraft-Output']>
@@ -25,7 +26,7 @@ export type ProductDraft = Omit<GeneratedProductDraft, 'assets'> & {
     processing_requirements: string[]
   }>
 }
-export type BatchDetail = Omit<components['schemas']['BatchDetail'], 'products'> & { products: ProductDraft[] }
+export type BatchDetail = Omit<components['schemas']['BatchDetail'], 'products'> & BatchSummary & { products: ProductDraft[] }
 export type ValidationResponse = components['schemas']['ValidationResponse']
 export interface ImportRecord {
   id: string
@@ -51,7 +52,7 @@ export type ArtifactPreview =
   | { type: 'table'; sheet: string; rows: unknown[][]; truncated: boolean }
   | { type: 'json'; value: unknown }
   | { type: 'text'; value: string }
-export interface PlatformTemplate { key: string; label: string; platform: string; marketplace: string; language: string }
+export interface PlatformTemplate { key: string; label: string; platform: string; marketplace: string; language: string; rules_summary: string }
 export interface BatchBlocker {
   id: string
   code: string
@@ -126,7 +127,7 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
 export const api = {
   listBatches: () => request<BatchSummary[]>('/api/v1/batches'),
   listPlatformTemplates: () => request<PlatformTemplate[]>('/api/v1/platform-templates'),
-  createBatch: (payload: { name: string; platform: string; marketplace: string; language: string; template_key: string }) => request<BatchSummary>('/api/v1/batches', {
+  createBatch: (payload: { name: string; product_source: 'amazon' | 'taobao'; image_text_language: 'zh-CN' | 'en'; template_key: string }) => request<BatchSummary>('/api/v1/batches', {
     method: 'POST', headers, body: JSON.stringify(payload),
   }),
   getBatch: (id: string) => request<BatchDetail>(`/api/v1/batches/${id}`),
@@ -137,10 +138,20 @@ export const api = {
   saveProduct: (draft: ProductDraft) => request<ProductDraft>(`/api/v1/products/${draft.id}`, {
     method: 'PATCH', headers, body: JSON.stringify({ version: draft.version, draft }),
   }),
+  uploadProductAssets: (productId: string, version: number, files: File[], role: string) => {
+    const body = new FormData()
+    files.forEach((file) => body.append('files', file))
+    body.append('version', String(version))
+    body.append('role', role)
+    return request<ProductDraft>(`/api/v1/products/${productId}/assets`, { method: 'POST', body })
+  },
+  deleteProductAsset: (productId: string, assetId: string, version: number) => request<ProductDraft>(
+    `/api/v1/products/${productId}/assets/${assetId}?version=${version}`, { method: 'DELETE' },
+  ),
   confirmProduct: (id: string) => request<ProductDraft>(`/api/v1/products/${id}/confirm`, { method: 'POST' }),
   validateBatch: (id: string) => request<ValidationResponse>(`/api/v1/batches/${id}/validate`, { method: 'POST' }),
-  runBatch: (id: string, imageTextLanguage: 'zh-CN' | 'en') => request<{ message: string }>(`/api/v1/batches/${id}/run`, {
-    method: 'POST', headers, body: JSON.stringify({ image_text_language: imageTextLanguage }),
+  runBatch: (id: string) => request<{ message: string }>(`/api/v1/batches/${id}/run`, {
+    method: 'POST', headers, body: JSON.stringify({}),
   }),
   cancelBatch: (id: string) => request<{ message: string }>(`/api/v1/batches/${id}/cancel`, { method: 'POST' }),
   retryProduct: (id: string) => request<{ message: string }>(`/api/v1/products/${id}/retry`, { method: 'POST' }),

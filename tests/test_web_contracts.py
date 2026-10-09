@@ -20,12 +20,14 @@ from app.api.main import app
 from app.api.validation import validate_product
 from app.domain.contracts import AssetRole, Batch, InputAsset, ProductDraft, ProductStatus, SkuDraft, ValidationIssue
 from app.domain.state_machine import ensure_product_transition
+from app.export.copy_adapter import adapt_listing_for_template
 from app.export.templates import get_platform_template
 from app.importers import (
     apply_vision_form_data, import_loose_files, import_txt, import_zip, import_zips,
     translate_missing_listing_fields,
 )
 from app.importers.service import import_content_sha256
+from app.importers.vision import _analysis_prompt
 from app.pipeline.context import PipelineContext, context_from_product
 from app.pipeline.stages import validate_input
 from app.api import routes as api_routes
@@ -73,6 +75,7 @@ class BatchFormRunTests(unittest.TestCase):
         batch = SimpleNamespace(
             id=uuid4(), owner_id="test-user", status=batch_status,
             config_version="v1", image_text_language="en",
+            product_source="amazon", template_key="amazon-us-v1",
         )
         draft = ProductDraft(batch_id=batch.id, status=product_status, version=version)
         draft.title.value = "Current Form Product"
@@ -203,17 +206,23 @@ class BatchFormRunTests(unittest.TestCase):
             with patch.object(api_routes, "get_settings", return_value=SimpleNamespace(storage_root=storage_root)), patch.object(
                 api_routes, "context_from_product", side_effect=freeze,
             ), patch.object(api_routes.run_product, "send", side_effect=dispatch) as send:
-                api_routes.run_batch(batch.id, BatchRunRequest(image_text_language="zh-CN"), db, "test-user")
+                api_routes.run_batch(batch.id, BatchRunRequest(), db, "test-user")
             frozen = json.loads((output / "inputs" / "product_facts.json").read_text(encoding="utf-8"))
             optimized = ProductDraft.model_validate(record.draft)
             optimized.listing.english_title.value = "LLM Optimized Title"
-            context_from_product(optimized, output, image_text_language="zh-CN")
+            context_from_product(
+                optimized, output, product_source="amazon",
+                image_text_language="en", template_key="amazon-us-v1",
+            )
             after_copy = json.loads((output / "inputs" / "product_facts.json").read_text(encoding="utf-8"))
 
         self.assertEqual(snapshot_calls[0][1], output)
-        self.assertEqual(snapshot_calls[0][2], {"config_version": "v1", "image_text_language": "zh-CN"})
+        self.assertEqual(snapshot_calls[0][2], {
+            "config_version": "v1", "product_source": "amazon",
+            "image_text_language": "en", "template_key": "amazon-us-v1",
+        })
         self.assertEqual(frozen["generation_input_version"], 2)
-        self.assertEqual(frozen["image_text_language"], "zh-CN")
+        self.assertEqual(frozen["image_text_language"], "en")
         self.assertIn("Current Form Listing", frozen["generation_product_copy"])
         self.assertNotIn("Stale", frozen["generation_product_copy"])
         self.assertEqual(frozen["specification_copy"], "包装长度：125 mm\n包装宽度：80 mm\n包装高度：40 mm")
@@ -231,7 +240,7 @@ class BatchFormRunTests(unittest.TestCase):
         with patch.object(api_routes, "context_from_product", side_effect=OSError("storage unavailable")), patch.object(
             api_routes.run_product, "send",
         ) as send, self.assertRaisesRegex(OSError, "storage unavailable"):
-            api_routes.run_batch(batch.id, BatchRunRequest(image_text_language="en"), db, "test-user")
+            api_routes.run_batch(batch.id, BatchRunRequest(), db, "test-user")
         self.assertEqual(batch.status, "ready")
         self.assertEqual(record.status, "ready")
         self.assertEqual(json.dumps(record.draft, sort_keys=True), original)
@@ -286,6 +295,12 @@ class BatchFormRunTests(unittest.TestCase):
 
 
 class ContractTests(unittest.TestCase):
+    def test_vision_prompt_preserves_source_language_for_template_adapter(self) -> None:
+        prompt = _analysis_prompt(["product.jpg"], "五点描述：保温防漏", [])
+        self.assertIn("中文保持中文、英文保持英文", prompt)
+        self.assertIn("禁止翻译、润色、扩写", prompt)
+        self.assertIn("发布模板会在后续独立转换", prompt)
+
     def test_vision_form_data_fills_empty_listing_and_first_sku(self) -> None:
         """视觉表单只填空字段，保留现有 TXT/人工值并支持模板 SKU 数值列。"""
         product = ProductDraft()
@@ -370,6 +385,15 @@ class ContractTests(unittest.TestCase):
         product.skus[0].spec_2.value = "size:"
         codes = {issue.code for issue in validate_product(product)}
         self.assertTrue({"TITLE_FORMAT", "ID_FORMAT", "SKU_TOO_LONG", "STOCK_FORMAT", "SPEC_FORMAT"} <= codes)
+
+    def test_amazon_validation_rejects_unconverted_chinese_listing_fields(self) -> None:
+        product = ProductDraft()
+        product.listing.bullet_points[0].value = "中文五点不能直接发布"
+        issues = validate_product(product, "amazon-us-v1")
+        self.assertTrue(any(
+            issue.code == "LISTING_LANGUAGE" and issue.field == "listing.bullet_points.0"
+            for issue in issues
+        ))
 
     def test_openapi_contains_single_image_and_result_routes(self) -> None:
         paths = app.openapi()["paths"]
@@ -637,6 +661,43 @@ class ContractTests(unittest.TestCase):
 
 
 class ImporterTests(unittest.TestCase):
+    def test_amazon_template_translates_chinese_vision_sources_before_form_fill(self) -> None:
+        """视觉保留中文原文，Amazon 模板适配器再翻译并写入受限英文栏位。"""
+
+        product = ProductDraft(form_data={
+            "vision_source_title": "便携保温杯",
+            "vision_source_bullets": ["长效保温", "防漏杯盖"],
+            "vision_source_description": "适合通勤使用。",
+            "vision_source_search_terms": "保温杯 通勤水杯",
+        })
+        response = {
+            "id": "vision-publication-adapter",
+            "choices": [{"message": {"content": json.dumps({
+                "title": "Portable Insulated Travel Tumbler",
+                "bullet_points": ["Long-lasting insulation", "Leak-resistant lid", "", "", ""],
+                "description": "Designed for everyday commuting.",
+                "search_terms": "insulated travel tumbler commuter cup",
+            })}}],
+        }
+        with patch("app.importers.translation.http_json", return_value=response) as request:
+            product, audit = adapt_listing_for_template(product, "amazon-us-v1", {
+                "AIHUB_BASE_URL": "https://text.example/v1",
+                "AIHUB_API_KEY": "test-key",
+                "AIHUB_TEXT_MODEL": "text-model",
+            }, source_file="vision_api")
+
+        self.assertEqual(product.form_data["vision_source_title"], "便携保温杯")
+        self.assertEqual(product.listing.english_title.value, "Portable Insulated Travel Tumbler")
+        self.assertEqual(product.listing.bullet_points[0].value, "Long-lasting insulation")
+        self.assertEqual(product.listing.bullet_points[1].value, "Leak-resistant lid")
+        self.assertEqual(product.listing.description.value, "Designed for everyday commuting.")
+        self.assertEqual(product.listing.search_terms.value, "insulated travel tumbler commuter cup")
+        self.assertEqual(audit["adapter"], "amazon-us")
+        self.assertEqual(audit["target_language"], "en-US")
+        self.assertTrue(audit["ok"])
+        self.assertEqual(audit["remaining_fields"], [])
+        request.assert_called_once()
+
     def test_import_hash_ignores_loose_file_order(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -830,6 +891,7 @@ Cute Bunny-Ear Desktop Organizer Box
         self.assertEqual(product.listing.description.value, "A compact desktop organizer for small items.")
         self.assertEqual(product.listing.search_terms.value, "bunny ear organizer, desk storage box")
         self.assertTrue(audit["ok"])
+        self.assertEqual(audit["remaining_fields"], [])
         self.assertEqual(request.call_args.args[0], "https://text.example/v1/chat/completions")
 
     def test_exact_chinese_bullet_section_reaches_translation_and_form_snapshot(self) -> None:

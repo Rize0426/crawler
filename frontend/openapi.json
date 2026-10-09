@@ -503,6 +503,7 @@
       },
       "patch": {
         "summary": "Patch Product",
+        "description": "保存前按批次、商品顺序加锁，运行开始后不再接受新表单版本。",
         "operationId": "patch_product_api_v1_products__product_id__patch",
         "parameters": [
           {
@@ -542,6 +543,150 @@
             }
           }
         },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductDraft-Output"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/products/{product_id}/assets": {
+      "post": {
+        "summary": "Upload Product Assets",
+        "description": "将图片直接加入已有商品，整组校验成功后才写入草稿。",
+        "operationId": "upload_product_assets_api_v1_products__product_id__assets_post",
+        "parameters": [
+          {
+            "name": "product_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Product Id"
+            }
+          },
+          {
+            "name": "x-user-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_upload_product_assets_api_v1_products__product_id__assets_post"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductDraft-Output"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/products/{product_id}/assets/{asset_id}": {
+      "delete": {
+        "summary": "Delete Product Asset",
+        "description": "移除当前商品的图片关联，保留导入源文件与历史执行输入。",
+        "operationId": "delete_product_asset_api_v1_products__product_id__assets__asset_id__delete",
+        "parameters": [
+          {
+            "name": "product_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Product Id"
+            }
+          },
+          {
+            "name": "asset_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Asset Id"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "title": "Version"
+            }
+          },
+          {
+            "name": "x-user-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -886,6 +1031,7 @@
     "/api/v1/batches/{batch_id}/bulk-update": {
       "post": {
         "summary": "Bulk Update",
+        "description": "批量修改先检查全部锁定商品，避免运行中部分行被改写。",
         "operationId": "bulk_update_api_v1_batches__batch_id__bulk_update_post",
         "parameters": [
           {
@@ -1008,6 +1154,7 @@
     "/api/v1/batches/{batch_id}/run": {
       "post": {
         "summary": "Run Batch",
+        "description": "运行请求持锁固化最后保存的表单，再提交状态并派发队列消息。",
         "operationId": "run_batch_api_v1_batches__batch_id__run_post",
         "parameters": [
           {
@@ -1074,6 +1221,7 @@
     "/api/v1/products/{product_id}/retry": {
       "post": {
         "summary": "Retry Product",
+        "description": "重试仍使用确认版本；用户保存过新版本时在入队前刷新输入快照。",
         "operationId": "retry_product_api_v1_products__product_id__retry_post",
         "parameters": [
           {
@@ -2214,24 +2362,13 @@
             "minLength": 1,
             "title": "Name"
           },
-          "platform": {
-            "type": "string",
-            "pattern": "^[a-z0-9_-]+$",
-            "title": "Platform",
+          "product_source": {
+            "$ref": "#/components/schemas/ProductSourceKind",
             "default": "amazon"
           },
-          "marketplace": {
-            "type": "string",
-            "pattern": "^[a-z0-9_-]+$",
-            "title": "Marketplace",
-            "default": "us"
-          },
-          "language": {
-            "type": "string",
-            "maxLength": 20,
-            "minLength": 2,
-            "title": "Language",
-            "default": "en-US"
+          "image_text_language": {
+            "$ref": "#/components/schemas/ImageTextLanguage",
+            "default": "en"
           },
           "template_key": {
             "type": "string",
@@ -2290,6 +2427,10 @@
             "title": "Template Key",
             "default": "amazon-us-v1"
           },
+          "product_source": {
+            "$ref": "#/components/schemas/ProductSourceKind",
+            "default": "amazon"
+          },
           "image_text_language": {
             "$ref": "#/components/schemas/ImageTextLanguage",
             "default": "en"
@@ -2311,16 +2452,10 @@
         "title": "BatchDetail"
       },
       "BatchRunRequest": {
-        "properties": {
-          "image_text_language": {
-            "$ref": "#/components/schemas/ImageTextLanguage"
-          }
-        },
+        "properties": {},
         "type": "object",
-        "required": [
-          "image_text_language"
-        ],
-        "title": "BatchRunRequest"
+        "title": "BatchRunRequest",
+        "description": "保留空请求体，批次配置在创建时确定并在运行期间保持不变。"
       },
       "BatchStatus": {
         "type": "string",
@@ -2380,6 +2515,10 @@
             "type": "string",
             "title": "Template Key",
             "default": "amazon-us-v1"
+          },
+          "product_source": {
+            "$ref": "#/components/schemas/ProductSourceKind",
+            "default": "amazon"
           },
           "image_text_language": {
             "$ref": "#/components/schemas/ImageTextLanguage",
@@ -2457,6 +2596,33 @@
           "files"
         ],
         "title": "Body_upload_import_api_v1_batches__batch_id__imports_post"
+      },
+      "Body_upload_product_assets_api_v1_products__product_id__assets_post": {
+        "properties": {
+          "files": {
+            "items": {
+              "type": "string",
+              "format": "binary"
+            },
+            "type": "array",
+            "title": "Files"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Version"
+          },
+          "role": {
+            "$ref": "#/components/schemas/AssetRole",
+            "default": "other"
+          }
+        },
+        "type": "object",
+        "required": [
+          "files",
+          "version"
+        ],
+        "title": "Body_upload_product_assets_api_v1_products__product_id__assets_post"
       },
       "BulkUpdateRequest": {
         "properties": {

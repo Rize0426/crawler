@@ -118,8 +118,51 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        /** Patch Product */
+        /**
+         * Patch Product
+         * @description 保存前按批次、商品顺序加锁，运行开始后不再接受新表单版本。
+         */
         patch: operations["patch_product_api_v1_products__product_id__patch"];
+        trace?: never;
+    };
+    "/api/v1/products/{product_id}/assets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upload Product Assets
+         * @description 将图片直接加入已有商品，整组校验成功后才写入草稿。
+         */
+        post: operations["upload_product_assets_api_v1_products__product_id__assets_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/products/{product_id}/assets/{asset_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete Product Asset
+         * @description 移除当前商品的图片关联，保留导入源文件与历史执行输入。
+         */
+        delete: operations["delete_product_asset_api_v1_products__product_id__assets__asset_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/products/{product_id}/confirm": {
@@ -190,7 +233,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Bulk Update */
+        /**
+         * Bulk Update
+         * @description 批量修改先检查全部锁定商品，避免运行中部分行被改写。
+         */
         post: operations["bulk_update_api_v1_batches__batch_id__bulk_update_post"];
         delete?: never;
         options?: never;
@@ -224,7 +270,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Run Batch */
+        /**
+         * Run Batch
+         * @description 运行请求持锁固化最后保存的表单，再提交状态并派发队列消息。
+         */
         post: operations["run_batch_api_v1_batches__batch_id__run_post"];
         delete?: never;
         options?: never;
@@ -241,7 +290,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Retry Product */
+        /**
+         * Retry Product
+         * @description 重试仍使用确认版本；用户保存过新版本时在入队前刷新输入快照。
+         */
         post: operations["retry_product_api_v1_products__product_id__retry_post"];
         delete?: never;
         options?: never;
@@ -584,21 +636,10 @@ export interface components {
         BatchCreate: {
             /** Name */
             name: string;
-            /**
-             * Platform
-             * @default amazon
-             */
-            platform: string;
-            /**
-             * Marketplace
-             * @default us
-             */
-            marketplace: string;
-            /**
-             * Language
-             * @default en-US
-             */
-            language: string;
+            /** @default amazon */
+            product_source: components["schemas"]["ProductSourceKind"];
+            /** @default en */
+            image_text_language: components["schemas"]["ImageTextLanguage"];
             /**
              * Template Key
              * @default amazon-us-v1
@@ -645,15 +686,18 @@ export interface components {
              * @default amazon-us-v1
              */
             template_key: string;
+            /** @default amazon */
+            product_source: components["schemas"]["ProductSourceKind"];
             /** @default en */
             image_text_language: components["schemas"]["ImageTextLanguage"];
             /** Products */
             products?: components["schemas"]["ProductDraft-Output"][];
         };
-        /** BatchRunRequest */
-        BatchRunRequest: {
-            image_text_language: components["schemas"]["ImageTextLanguage"];
-        };
+        /**
+         * BatchRunRequest
+         * @description 保留空请求体，批次配置在创建时确定并在运行期间保持不变。
+         */
+        BatchRunRequest: Record<string, never>;
         /**
          * BatchStatus
          * @enum {string}
@@ -699,6 +743,8 @@ export interface components {
              * @default amazon-us-v1
              */
             template_key: string;
+            /** @default amazon */
+            product_source: components["schemas"]["ProductSourceKind"];
             /** @default en */
             image_text_language: components["schemas"]["ImageTextLanguage"];
         };
@@ -743,6 +789,15 @@ export interface components {
              * @default auto
              */
             kind: string;
+        };
+        /** Body_upload_product_assets_api_v1_products__product_id__assets_post */
+        Body_upload_product_assets_api_v1_products__product_id__assets_post: {
+            /** Files */
+            files: string[];
+            /** Version */
+            version: number;
+            /** @default other */
+            role: components["schemas"]["AssetRole"];
         };
         /** BulkUpdateRequest */
         BulkUpdateRequest: {
@@ -1552,6 +1607,79 @@ export interface operations {
                 "application/json": components["schemas"]["ProductPatch"];
             };
         };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProductDraft-Output"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upload_product_assets_api_v1_products__product_id__assets_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-user-id"?: string | null;
+            };
+            path: {
+                product_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_upload_product_assets_api_v1_products__product_id__assets_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProductDraft-Output"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_product_asset_api_v1_products__product_id__assets__asset_id__delete: {
+        parameters: {
+            query: {
+                version: number;
+            };
+            header?: {
+                "x-user-id"?: string | null;
+            };
+            path: {
+                product_id: string;
+                asset_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
             200: {

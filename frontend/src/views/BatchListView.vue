@@ -10,13 +10,15 @@ const router = useRouter()
 const queryClient = useQueryClient()
 const dialogVisible = ref(false)
 const batchName = ref('')
+const productSource = ref<'amazon' | 'taobao'>('amazon')
+const imageTextLanguage = ref<'zh-CN' | 'en'>('en')
 const templateKey = ref('amazon-us-v1')
 const batches = useQuery({ queryKey: ['batches'], queryFn: api.listBatches })
 const templates = useQuery({ queryKey: ['platform-templates'], queryFn: api.listPlatformTemplates })
 const createBatch = useMutation({
   mutationFn: () => api.createBatch({
-    name: batchName.value.trim(), platform: 'amazon', marketplace: 'us',
-    language: 'en-US', template_key: templateKey.value,
+    name: batchName.value.trim(), product_source: productSource.value,
+    image_text_language: imageTextLanguage.value, template_key: templateKey.value,
   }),
   onSuccess: async (batch) => {
     dialogVisible.value = false
@@ -46,6 +48,8 @@ const statusLabel: Record<string, string> = {
   completed: '已完成', completed_with_blockers: '部分完成', failed: '失败', cancelled: '已取消',
 }
 const templateLabel: Record<string, string> = { 'amazon-us-v1': 'Amazon 美国站 · 当前模板' }
+const productSourceLabel: Record<string, string> = { amazon: '亚马逊源', taobao: '淘宝源' }
+const imageLanguageLabel: Record<string, string> = { en: 'English', 'zh-CN': '中文' }
 </script>
 
 <template>
@@ -72,6 +76,8 @@ const templateLabel: Record<string, string> = { 'amazon-us-v1': 'Amazon 美国�
       </el-table-column>
       <el-table-column prop="product_count" label="商品/SPU" width="120" />
       <el-table-column prop="sku_count" label="SKU 行" width="120" />
+      <el-table-column label="数据源" width="120"><template #default="scope">{{ productSourceLabel[scope.row.product_source] ?? scope.row.product_source }}</template></el-table-column>
+      <el-table-column label="图片文案" width="120"><template #default="scope">{{ imageLanguageLabel[scope.row.image_text_language] ?? scope.row.image_text_language }}</template></el-table-column>
       <el-table-column label="目标模板" min-width="190"><template #default="scope">{{ templateLabel[scope.row.template_key] ?? scope.row.template_key }}</template></el-table-column>
       <el-table-column width="132" align="right">
         <template #default="scope"><div class="table-actions"><el-button :icon="Trash2" circle title="删除批次" @click.stop="removeBatch(scope.row)" /><el-button :icon="ArrowRight" circle title="打开批次" @click.stop="router.push(`/batches/${scope.row.id}`)" /></div></template>
@@ -81,12 +87,18 @@ const templateLabel: Record<string, string> = { 'amazon-us-v1': 'Amazon 美国�
     <el-dialog v-model="dialogVisible" title="新建批次" width="420px">
       <el-form @submit.prevent="createBatch.mutate()">
         <el-form-item label="批次名称" required><el-input v-model="batchName" autofocus maxlength="120" /></el-form-item>
+        <el-form-item label="商品数据源" required>
+          <el-segmented v-model="productSource" :options="[{ label: '淘宝源', value: 'taobao' }, { label: '亚马逊源', value: 'amazon' }]" />
+        </el-form-item>
+        <el-form-item label="生成图片文案" required>
+          <el-segmented v-model="imageTextLanguage" :options="[{ label: '中文', value: 'zh-CN' }, { label: 'English', value: 'en' }]" />
+        </el-form-item>
         <el-form-item label="目标平台模板" required>
           <el-select v-model="templateKey" style="width: 100%">
             <el-option v-for="item in templates.data.value ?? []" :key="item.key" :label="item.label" :value="item.key" />
           </el-select>
         </el-form-item>
-        <el-alert title="当前仅支持 Amazon 美国站模板；以后新增地区时可在这里切换。" type="info" show-icon :closable="false" />
+        <el-alert title="数据源、图片文案语言与发布模板互相独立。Amazon 美国站模板仍会执行英文 Listing、标题长度和必填字段限制；中文商品信息会由模板适配器转换后填入。" type="info" show-icon :closable="false" />
       </el-form>
       <template #footer>
         <el-button @click="dialogVisible = false">取消</el-button>

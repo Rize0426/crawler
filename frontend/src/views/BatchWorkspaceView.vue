@@ -23,8 +23,11 @@ const previewVisible = ref(false)
 const previewLoading = ref(false)
 const previewName = ref('')
 const artifactPreview = ref<ArtifactPreview | null>(null)
-const imageTextLanguage = ref<'zh-CN' | 'en'>('en')
 const runPending = ref(false)
+const assetPending = ref(false)
+const deletingAssetId = ref('')
+const assetInput = ref<HTMLInputElement | null>(null)
+const assetUploadTarget = ref<{ productId: string; role: string } | null>(null)
 let eventSource: EventSource | null = null
 
 function cloneDraft(product: ProductDraft): ProductDraft {
@@ -41,6 +44,7 @@ function cloneDraft(product: ProductDraft): ProductDraft {
 }
 
 const batch = useQuery({ queryKey: computed(() => ['batch', batchId.value]), queryFn: () => api.getBatch(batchId.value), refetchInterval: 10000 })
+const templates = useQuery({ queryKey: ['platform-templates'], queryFn: api.listPlatformTemplates })
 const artifacts = useQuery({ queryKey: computed(() => ['artifacts', batchId.value]), queryFn: () => api.listArtifacts(batchId.value), enabled: computed(() => store.activeTab === 'results') })
 const blockers = useQuery({ queryKey: computed(() => ['blockers', batchId.value]), queryFn: () => api.listBlockers(batchId.value), enabled: computed(() => store.activeTab === 'results') })
 const generatedImages = useQuery({ queryKey: computed(() => ['generated-images', batchId.value]), queryFn: () => api.listGeneratedImages(batchId.value), enabled: computed(() => store.activeTab === 'results') })
@@ -50,6 +54,11 @@ const importJobs = useQuery({
   refetchInterval: (query) => (query.state.data as ImportRecord[] | undefined)?.some((item) => ['pending', 'parsing'].includes(item.status)) ? 2500 : false,
 })
 const products = computed(() => batch.data.value?.products ?? [])
+const selectedTemplate = computed(() => (templates.data.value ?? []).find(
+  (item) => item.key === batch.data.value?.template_key,
+))
+const templateLabel = computed(() => selectedTemplate.value?.label ?? batch.data.value?.template_key ?? '平台模板')
+const templateRules = computed(() => selectedTemplate.value?.rules_summary ?? '按所选平台模板执行字段与发布限制')
 const selected = computed(() => products.value.find((item) => item.id === store.selectedProductId) ?? products.value[0])
 // 排队与执行期间保持本次确认输入不变，防止后续保存使不同阶段读取不同版本。
 const activeProductStatuses = new Set(['queued', 'collecting', 'ranking', 'generating_copy', 'generating_images', 'uploading_assets', 'exporting'])
@@ -57,7 +66,7 @@ const executionActive = computed(() => (
   ['queued', 'running'].includes(batch.data.value?.status ?? '')
   || products.value.some((product) => activeProductStatuses.has(product.status))
 ))
-const editingLocked = computed(() => runPending.value || executionActive.value)
+const editingLocked = computed(() => runPending.value || executionActive.value || assetPending.value)
 const imageSections = computed(() => {
   const assets = localDraft.value?.assets ?? []
   const definitions = [
@@ -83,11 +92,10 @@ watch(products, (items) => {
   if (!items.some((item) => item.id === store.selectedProductId)) store.selectedProductId = items[0].id
 }, { immediate: true })
 
-watch(() => batch.data.value?.image_text_language, (value) => {
-  if (value === 'zh-CN' || value === 'en') imageTextLanguage.value = value
-}, { immediate: true })
-
 watch(selected, (product) => {
+  // 同版本轮询以及图片操作后的刷新不能覆盖尚未保存的表单修改。
+  if (product && localDraft.value?.id === product.id
+    && (assetPending.value || (product.version <= localDraft.value.version && product.status === localDraft.value.status))) return
   localDraft.value = product ? cloneDraft(product) : null
   conflictMessage.value = ''
 }, { immediate: true })
@@ -212,6 +220,91 @@ function setAssetSku(assetId: string, skuId: unknown) {
   enforceUniqueAssetSlot(assetId)
 }
 
+function chooseAssetFiles(role: string) {
+  if (!localDraft.value || editingLocked.value || save.isPending.value) return
+  assetUploadTarget.value = { productId: localDraft.value.id, role }
+  assetInput.value?.click()
+}
+
+function showAssetError(error: unknown) {
+  const failure = error as Error & { status?: number; body?: { detail?: { code?: string } } }
+  const message = failure.body?.detail?.code === 'VERSION_CONFLICT'
+    ? '服务器版本已更新，请刷新后对照差异再保存。'
+    : failure.message || '图片操作失败'
+  if (failure.status === 409) conflictMessage.value = message
+  ElMessage.error(message)
+}
+
+async function onAssetFilesSelected(event: Event) {
+  const input = event.target as HTMLInputElement
+  const files = Array.from(input.files ?? [])
+  input.value = ''
+  const target = assetUploadTarget.value
+  const draft = localDraft.value
+  if (!files.length || !target || !draft || draft.id !== target.productId
+    || editingLocked.value || save.isPending.value) return
+  if (files.some((file) => !/\.(jpe?g|png|webp)$/i.test(file.name))) {
+    ElMessage.error('仅支持 JPG、JPEG、PNG 或 WebP 图片')
+    return
+  }
+  assetPending.value = true
+  try {
+    const product = await api.uploadProductAssets(draft.id, draft.version, files, target.role)
+    if (localDraft.value?.id === draft.id) {
+      const existingIds = new Set(draft.assets.map((asset) => asset.id))
+      const added = cloneDraft(product).assets.filter((asset) => !existingIds.has(asset.id))
+      if (added.some((asset) => asset.role === 'main')) {
+        draft.assets.forEach((asset) => {
+          if (asset.role === 'main') {
+            asset.role = 'other'
+            asset.sku_id = null
+          }
+        })
+      }
+      draft.assets.push(...added)
+      draft.version = product.version
+    }
+    ElMessage.success('图片已新增')
+    assetPending.value = false
+    await queryClient.invalidateQueries({ queryKey: ['batch', batchId.value] })
+  } catch (error) {
+    showAssetError(error)
+  } finally {
+    assetPending.value = false
+  }
+}
+
+async function removeAsset(asset: ProductDraft['assets'][number]) {
+  if (!localDraft.value || editingLocked.value || save.isPending.value) return
+  const productId = localDraft.value.id
+  try {
+    await ElMessageBox.confirm(`确认删除“${asset.filename}”？`, '删除商品图片', {
+      confirmButtonText: '删除', confirmButtonClass: 'el-button--danger', type: 'warning',
+    })
+  } catch {
+    return
+  }
+  const draft = localDraft.value
+  if (!draft || draft.id !== productId || editingLocked.value || save.isPending.value) return
+  assetPending.value = true
+  deletingAssetId.value = asset.id
+  try {
+    const product = await api.deleteProductAsset(draft.id, asset.id, draft.version)
+    if (localDraft.value?.id === draft.id) {
+      draft.assets = draft.assets.filter((item) => item.id !== asset.id)
+      draft.version = product.version
+    }
+    ElMessage.success('图片已删除')
+    assetPending.value = false
+    await queryClient.invalidateQueries({ queryKey: ['batch', batchId.value] })
+  } catch (error) {
+    showAssetError(error)
+  } finally {
+    assetPending.value = false
+    deletingAssetId.value = ''
+  }
+}
+
 function assetBindingWarning(asset: ProductDraft['assets'][number]): string {
   if (!slottedAssetRoles.has(asset.role)) return ''
   if (!asset.sku_id) return '请选择对应 SKU'
@@ -291,7 +384,7 @@ async function confirmAndRun() {
       return
     }
     for (const product of products.value.filter((item) => item.status === 'draft')) await api.confirmProduct(product.id)
-    await api.runBatch(batchId.value, imageTextLanguage.value)
+    await api.runBatch(batchId.value)
     await batch.refetch()
     store.activeTab = 'progress'
     connectEvents()
@@ -353,18 +446,18 @@ onBeforeUnmount(() => eventSource?.close())
     <header class="page-header compact">
       <div class="title-row">
         <el-button :icon="ArrowLeft" circle title="返回批次列表" @click="router.push('/')" />
-        <div><h1>{{ batch.data.value?.name ?? '批次' }}</h1><p>{{ products.length }} 个商品 · {{ batch.data.value?.sku_count ?? 0 }} 个 SKU 行 · Amazon 美国站</p></div>
+        <div><h1>{{ batch.data.value?.name ?? '批次' }}</h1><p>{{ products.length }} 个商品 · {{ batch.data.value?.sku_count ?? 0 }} 个 SKU 行 · {{ batch.data.value?.product_source === 'taobao' ? '淘宝源' : '亚马逊源' }} · 图片文案 {{ batch.data.value?.image_text_language === 'zh-CN' ? '中文' : 'English' }} · {{ templateLabel }}</p></div>
       </div>
       <div class="header-actions">
-        <el-segmented v-model="imageTextLanguage" :disabled="editingLocked || ['completed','completed_with_blockers'].includes(batch.data.value?.status ?? '')" :options="[{ label: '淘宝源', value: 'zh-CN' }, { label: '亚马逊源', value: 'en' }]" />
         <el-button :icon="Upload" @click="uploadDialog = true">导入文件</el-button>
         <el-button :icon="Save" :loading="save.isPending.value" :disabled="!localDraft || editingLocked" @click="save.mutate()">保存草稿</el-button>
-        <el-button type="primary" :icon="Play" :loading="runPending" :disabled="!products.length || executionActive" @click="confirmAndRun">确认并运行</el-button>
+        <el-button type="primary" :icon="Play" :loading="runPending" :disabled="!products.length || executionActive || assetPending || save.isPending.value" @click="confirmAndRun">确认并运行</el-button>
       </div>
     </header>
 
     <el-tabs v-model="store.activeTab" class="workspace-tabs" @tab-change="(name: string | number) => name === 'progress' && connectEvents()">
       <el-tab-pane label="批次审核" name="review">
+        <el-alert :title="`${templateLabel}：${templateRules}。视觉服务仅提取原文；与模板目标语言不一致的商品信息由模板适配器转换后填表，并保留原文供审核。`" type="info" show-icon :closable="false" />
         <el-alert v-if="validationIssues.length" :title="`还有 ${validationIssues.length} 个运行阻塞项`" type="warning" show-icon @close="validationIssues = []">
           <template #default><div class="validation-list"><span v-for="issue in validationIssues" :key="`${issue.field}-${issue.message}`">{{ issue.message }}</span></div></template>
         </el-alert>
@@ -390,7 +483,7 @@ onBeforeUnmount(() => eventSource?.close())
         <div v-if="products.length" class="review-layout">
           <aside class="product-list">
             <div class="list-title"><span>商品</span><el-tag size="small" effect="plain">{{ products.length }}</el-tag></div>
-            <button v-for="(product, index) in products" :key="product.id" class="product-item" :class="{ active: product.id === store.selectedProductId }" @click="store.selectedProductId = product.id">
+            <button v-for="(product, index) in products" :key="product.id" class="product-item" :class="{ active: product.id === store.selectedProductId }" :disabled="assetPending" @click="store.selectedProductId = product.id">
               <span class="product-index">{{ index + 1 }}</span>
               <span><strong>{{ product.spu.value || product.title.value || `未命名商品 ${index + 1}` }}</strong><small>{{ product.skus.length }} 个 SKU · {{ statusLabel[product.status] ?? product.status }}</small></span>
             </button>
@@ -451,9 +544,13 @@ onBeforeUnmount(() => eventSource?.close())
 
             <section class="form-section">
               <h2>图片资产</h2>
-              <div v-if="localDraft.assets.length" class="asset-sections">
+              <input ref="assetInput" class="asset-file-input" type="file" multiple accept=".jpg,.jpeg,.png,.webp" aria-label="选择商品图片" @change="onAssetFilesSelected" />
+              <div class="asset-sections">
                 <section v-for="section in imageSections" :key="section.key" class="asset-section">
-                  <div class="asset-section-heading"><strong>{{ section.label }}</strong><el-tag size="small" effect="plain">{{ section.assets.length }} 张</el-tag></div>
+                  <div class="asset-section-heading">
+                    <strong>{{ section.label }}</strong><el-tag size="small" effect="plain">{{ section.assets.length }} 张</el-tag>
+                    <el-button class="asset-add-button" size="small" :icon="Plus" :disabled="editingLocked || save.isPending.value" @click="chooseAssetFiles(section.roles[0])">新增图片</el-button>
+                  </div>
                   <div v-if="section.assets.length" class="asset-grid">
                     <div v-for="asset in section.assets" :key="asset.id" class="asset-item">
                       <img :src="`/api/v1/assets/${asset.id}/preview`" :alt="asset.filename" />
@@ -462,12 +559,12 @@ onBeforeUnmount(() => eventSource?.close())
                         <div v-if="slottedAssetRoles.has(asset.role)" class="asset-controls"><el-select :model-value="asset.sku_id" size="small" clearable filterable :disabled="editingLocked" placeholder="选择对应 SKU" @change="setAssetSku(asset.id, $event)"><el-option v-for="(sku, index) in localDraft.skus" :key="sku.id" :label="sku.sku.value || `变体 ${index + 1}`" :value="sku.id" /></el-select></div>
                         <small v-if="assetBindingWarning(asset)" class="asset-binding-warning">{{ assetBindingWarning(asset) }}</small>
                       </div>
+                      <el-tooltip content="删除图片" placement="top"><el-button class="asset-delete-button" :icon="Trash2" circle size="small" type="danger" plain :loading="deletingAssetId === asset.id" :disabled="editingLocked || save.isPending.value" :aria-label="`删除图片 ${asset.filename}`" @click="removeAsset(asset)" /></el-tooltip>
                     </div>
                   </div>
                   <p v-else class="asset-empty">暂无图片</p>
                 </section>
               </div>
-              <el-empty v-else description="尚未导入图片" :image-size="72" />
             </section>
           </main>
         </div>

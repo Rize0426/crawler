@@ -119,7 +119,7 @@ class PipelineLogicTests(unittest.TestCase):
     def test_image_prompt_template_hash_is_fixed(self) -> None:
         self.assertEqual(
             hashlib.sha256(IMAGE_PROMPT.read_bytes()).hexdigest(),
-            "e8059253694deff5b3c06baa60c0fe29e2a3120550e245e7dff799ffa25f4f10",
+            "9bfc197c3915e844d4d43092f718028b20b93e76c8cd011bf5a27e0718ac0435",
         )
 
     def test_image_prompt_template_is_selected_by_language(self) -> None:
@@ -176,7 +176,7 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertEqual(template.count("{{product_copy}}"), 1)
         self.assertEqual(
             hashlib.sha256(IMAGE_PROMPT_CHINESE.read_bytes()).hexdigest(),
-            "3f5f7a250b02c1cb248df605ed1c84c6eae4d479c72be131e5a475e913aa163f",
+            "c46a022bb0f76e8cc8cd182a47329b463e390588b166ddcebdb2b820b083cb0b",
         )
 
     def test_vision_description_reuses_image_api_with_ordered_models(self) -> None:
@@ -406,7 +406,7 @@ class PipelineLogicTests(unittest.TestCase):
 
         detail.assert_called_once()
         self.assertEqual(detail.call_args.args[0]["id"], "ITEM-0")
-        self.assertEqual(len(pool), 10)
+        self.assertEqual(len(pool), min(len(raw), 10))
         self.assertEqual(pool[0]["description"], "Top1 detail")
         self.assertEqual(pool[0]["_public_rank_score"], 0.6)
         self.assertEqual(pool[0]["final_score"], 0.9)

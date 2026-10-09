@@ -38,6 +38,7 @@ class BatchRecord(TimestampMixin, Base):
     platform: Mapped[str] = mapped_column(String(40), default="amazon")
     marketplace: Mapped[str] = mapped_column(String(40), default="us")
     language: Mapped[str] = mapped_column(String(40), default="en-US")
+    product_source: Mapped[str] = mapped_column(String(20), default="amazon")
     image_text_language: Mapped[str] = mapped_column(String(10), default="en")
     template_key: Mapped[str] = mapped_column(String(80), default="amazon-us-v1")
     products: Mapped[list["ProductRecord"]] = relationship(back_populates="batch", cascade="all, delete-orphan")

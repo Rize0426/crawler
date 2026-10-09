@@ -30,17 +30,19 @@ from app.domain.contracts import (
     AssetRole, FieldSource, ImageTextLanguage, InputAsset, ProductDraft,
     ProductStatus, SourceField, StepStatus,
 )
+from app.product_sources.contracts import ProductSourceKind
 from app.domain.state_machine import aggregate_batch_status
 from app.export.batch_excel import VerifiedAssetUrls, export_batch
 from app.config import load_dotenv
 from app.importers import (
     apply_vision_form_data, complete_missing_fields, import_archive, import_json, import_loose_files,
-    import_txt, merge_txt_context, translate_missing_listing_fields,
+    import_txt, merge_txt_context,
 )
 from app.importers.service import import_content_sha256
 from app.importers.listing import parse_listing_text
 from app.importers.vision import analyze_product_images
 from app.paths import ROOT
+from app.export.copy_adapter import adapt_listing_for_template
 from app.export.templates import get_platform_template
 from app.pipeline.context import context_from_product
 from app.pipeline.stages import collect_candidates, export_product, generate_copy, generate_images, rank_candidates, upload_assets
@@ -58,31 +60,35 @@ def _contains_cjk(value: object) -> bool:
     return bool(re.search(r"[\u3400-\u9fff]", str(value or "")))
 
 
-def _filter_untranslated_vision_listing(form_data: object, draft: ProductDraft) -> dict:
-    """保留事实类视觉字段；英文栏位候选若为中文则交给翻译链路处理。"""
+def _preserve_vision_listing_sources(form_data: object, draft: ProductDraft) -> dict:
+    """视觉 Listing 文本只保存为原文，禁止直接写入发布模板字段。"""
 
     if not isinstance(form_data, dict):
         return {}
     filtered = dict(form_data)
-    has_listing_source = any(
-        draft.form_data.get(key) not in (None, "", [])
-        for key in ("title_zh", "bullets_zh", "description_zh", "search_terms_zh")
-    ) if isinstance(draft.form_data, dict) else False
     for key in ("product_name", "title", "description", "core_keyword"):
-        if _contains_cjk(filtered.get(key)) or (has_listing_source and key in {"product_name", "title", "description"}):
-            # 保留中文源的审计副本，翻译阶段会读取这些标准化键名。
-            target_key = {
+        value = filtered.pop(key, None)
+        if value in (None, ""):
+            continue
+        target_key = {
+            "product_name": "vision_source_title", "title": "vision_source_title",
+            "description": "vision_source_description", "core_keyword": "vision_source_search_terms",
+        }[key]
+        filtered.setdefault(target_key, value)
+        if _contains_cjk(value):
+            zh_key = {
                 "product_name": "title_zh", "title": "title_zh",
                 "description": "description_zh", "core_keyword": "search_terms_zh",
             }[key]
-            filtered.setdefault(target_key, filtered.get(key))
-            filtered.pop(key, None)
+            filtered.setdefault(zh_key, value)
     selling_points = filtered.get("selling_points")
-    if isinstance(selling_points, list) and (any(_contains_cjk(item) for item in selling_points) or has_listing_source):
-        filtered.setdefault("bullets_zh", selling_points)
-        filtered.pop("selling_points", None)
-    elif isinstance(selling_points, str) and (_contains_cjk(selling_points) or has_listing_source):
-        filtered.setdefault("bullets_zh", selling_points)
+    if isinstance(selling_points, (list, str)) and selling_points not in ("", []):
+        filtered.setdefault("vision_source_bullets", selling_points)
+        if (
+            isinstance(selling_points, list) and any(_contains_cjk(item) for item in selling_points)
+            or isinstance(selling_points, str) and _contains_cjk(selling_points)
+        ):
+            filtered.setdefault("bullets_zh", selling_points)
         filtered.pop("selling_points", None)
     return filtered
 
@@ -230,6 +236,8 @@ def parse_import(import_id: str) -> None:
         try:
             suffix = source.suffix.lower()
             vision_config = load_dotenv(ROOT / ".env")
+            batch = db.get(BatchRecord, record.batch_id)
+            template_key = batch.template_key if batch else "amazon-us-v1"
             txt_path_for_vision: Path | None = None
             txt_content_for_vision: str | None = None
             if source.is_dir():
@@ -262,11 +270,6 @@ def parse_import(import_id: str) -> None:
                 )
             else:
                 light_model_audit = {"called": False, "requested_fields": []}
-            # 中文 Listing 源字段先翻译，后续视觉回填不得覆盖已确认的英文文案。
-            draft, listing_translation_before_vision = translate_missing_listing_fields(
-                draft, vision_config,
-                source_file=txt_path_for_vision.name if txt_path_for_vision else "listing_translation",
-            )
             image_paths = [Path(asset.path) for asset in draft.assets]
             sku_candidates = _draft_sku_candidates(draft)
             vision = analyze_product_images(
@@ -277,16 +280,15 @@ def parse_import(import_id: str) -> None:
                 "requires_review": True, "form_data": {}, "main_image": None,
                 "size_chart_images": [], "detail_images": [], "excluded_style_references": [],
             }
-            # 视觉模型可能按中文 TXT 回填中文标题/卖点；这些值不能伪装成英文栏位。
+            # 视觉服务只保留原文；发布模板适配器在下一步负责目标语言与平台字段。
             apply_vision_form_data(
                 draft,
-                _filter_untranslated_vision_listing(vision.get("form_data"), draft),
+                _preserve_vision_listing_sources(vision.get("form_data"), draft),
                 source_file=txt_path_for_vision.name if txt_path_for_vision else "vision_api",
             )
-            # 视觉服务返回的中文字段也纳入同一翻译入口，配置缺失时保持英文栏位为空。
-            draft, listing_translation_after_vision = translate_missing_listing_fields(
-                draft, vision_config,
-                source_file=txt_path_for_vision.name if txt_path_for_vision else "listing_translation",
+            draft, publication_copy_adapter = adapt_listing_for_template(
+                draft, template_key, vision_config,
+                source_file=txt_path_for_vision.name if txt_path_for_vision else "publication_copy_adapter",
             )
             # TXT 是商品事实字段唯一来源，图片分类不得覆盖标题、关键词或规格字段。
             image_results = vision.get("images") if isinstance(vision.get("images"), list) else []
@@ -307,10 +309,7 @@ def parse_import(import_id: str) -> None:
                 **(record.summary or {}), "product_ids": [str(product.id)],
                 "image_count": len(draft.assets), "vision": vision,
                 "light_model": light_model_audit,
-                "listing_translation": {
-                    "before_vision": listing_translation_before_vision,
-                    "after_vision": listing_translation_after_vision,
-                },
+                "publication_copy_adapter": publication_copy_adapter,
                 "detected_fields": [name for name, value in required_fields.items() if value not in (None, "")],
                 "missing_fields": [name for name, value in required_fields.items() if value in (None, "")],
                 "requires_review": bool(vision.get("requires_review") or draft.conflicts or any(value in (None, "") for value in required_fields.values())),
@@ -329,14 +328,6 @@ def parse_import(import_id: str) -> None:
                 record.error_code = None
                 record.error_message = None
             db.commit()
-        except VisionRateLimited as error:
-            record.status = "waiting_rate_limit"
-            record.retry_count += 1
-            record.next_retry_at = _utc_now() + timedelta(seconds=error.retry_after)
-            record.error_code = error.code
-            record.error_message = str(error)[:1000]
-            db.commit()
-            raise
         except VisionRateLimited as error:
             # 首次视觉识别限流是可恢复状态，保留文件和记录，等待维护扫描重新入队。
             record.status = "waiting_rate_limit"
@@ -383,15 +374,19 @@ def _stage_idempotency_key(
     stage_name: str,
     config_version: str,
     image_text_language: ImageTextLanguage | str,
+    product_source: ProductSourceKind | str = ProductSourceKind.AMAZON,
+    template_key: str = "amazon-us-v1",
 ) -> str:
-    """运行语言会改变数据源与提示词，因此必须参与 worker 阶段复用判断。"""
+    """来源、生成语言和发布模板各自参与 worker 阶段复用判断。"""
 
     payload = json.dumps({
         "product_id": product_id,
         "version": version,
         "stage": stage_name,
         "config": config_version,
+        "product_source": ProductSourceKind(product_source).value,
         "image_text_language": ImageTextLanguage(image_text_language).value,
+        "template_key": template_key,
     }, sort_keys=True).encode()
     return hashlib.sha256(payload).hexdigest()
 
@@ -663,9 +658,13 @@ def run_product(product_id: str) -> None:
                     ImageTextLanguage(batch.image_text_language)
                     if batch else ImageTextLanguage.EN
                 )
+                product_source = ProductSourceKind(
+                    getattr(batch, "product_source", ProductSourceKind.AMAZON.value)
+                ) if batch else ProductSourceKind.AMAZON
+                template_key = batch.template_key if batch else "amazon-us-v1"
                 key = _stage_idempotency_key(
                     product_id, product.version, stage_name,
-                    config_version, image_text_language,
+                    config_version, image_text_language, product_source, template_key,
                 )
                 existing = db.scalar(select(PipelineStepRecord).where(
                     PipelineStepRecord.product_id == product.id,
@@ -717,7 +716,9 @@ def run_product(product_id: str) -> None:
                     current_draft,
                     get_settings().storage_root / "batches" / str(product.batch_id) / "pipeline" / "products" / str(product.id),
                     config_version=config_version,
+                    product_source=product_source,
                     image_text_language=image_text_language,
+                    template_key=template_key,
                 )
                 result = _STAGE_HANDLERS[stage_name](context)
                 if result.status == StepStatus.FAILED:

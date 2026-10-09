@@ -45,9 +45,6 @@ const slots = Object.keys(slotLabels)
 const productMainSlots = new Set(['00_product_main_plain', '00_product_main_text'])
 const inputFile = computed(() => job.value?.files.find((item) => item.kind === 'input'))
 const referenceFiles = computed(() => job.value?.files.filter((item) => item.kind === 'reference') ?? [])
-// 淘宝固定走中文模板；亚马逊保留用户最后选择的中文或英文。
-const requestImageTextLanguage = computed(() => productSource.value === 'taobao' ? 'zh-CN' : imageTextLanguage.value)
-
 function onFileChange(file: UploadFile) {
   if (!file.raw) return
   if (localPreview.value) URL.revokeObjectURL(localPreview.value)
@@ -98,7 +95,7 @@ async function start() {
   try {
     job.value = await api.createSingleImageJob(selectedFile.value, {
       productSource: productSource.value,
-      imageTextLanguage: requestImageTextLanguage.value,
+      imageTextLanguage: imageTextLanguage.value,
       productTitle: productTitle.value.trim(),
       productName: productName.value.trim(),
       productInfo: productInfo.value.trim(),
@@ -186,7 +183,7 @@ onBeforeUnmount(() => {
       </section>
       <aside class="generation-controls">
         <div class="control-group"><label>商品来源</label><el-segmented v-model="productSource" :options="[{ label: '淘宝源', value: 'taobao' }, { label: '亚马逊源', value: 'amazon' }]" /></div>
-        <div v-if="productSource === 'amazon'" class="control-group"><label>图片文案语言</label><el-segmented v-model="imageTextLanguage" :options="[{ label: '中文', value: 'zh-CN' }, { label: 'English', value: 'en' }]" /></div>
+        <div class="control-group"><label>图片文案语言</label><el-segmented v-model="imageTextLanguage" :options="[{ label: '中文', value: 'zh-CN' }, { label: 'English', value: 'en' }]" /></div>
         <div class="control-group"><label for="single-product-title">商品标题</label><el-input id="single-product-title" v-model="productTitle" maxlength="200" /></div>
         <div class="control-group"><label for="single-product-name">商品名称</label><el-input id="single-product-name" v-model="productName" maxlength="200" /></div>
         <div class="control-group"><label for="single-product-info">商品信息</label><el-input id="single-product-info" v-model="productInfo" type="textarea" :rows="4" maxlength="2000" resize="vertical" /></div>

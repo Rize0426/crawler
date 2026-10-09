@@ -11,10 +11,13 @@ describe('批次口径', () => {
     expect(batches.reduce((sum, item) => sum + item.sku_count, 0)).toBe(6)
   })
 
-  it('批次源控件显示平台名称并保留语言路由值', () => {
-    expect(workspaceSource).toContain("{ label: '淘宝源', value: 'zh-CN' }")
-    expect(workspaceSource).toContain("{ label: '亚马逊源', value: 'en' }")
-    expect(workspaceSource).not.toContain("{ label: '中文图', value: 'zh-CN' }")
-    expect(workspaceSource).not.toContain("{ label: 'English', value: 'en' }")
+  it('运行页面只展示创建时确定的数据源、图片语言和动态平台模板', () => {
+    expect(workspaceSource).toContain("batch.data.value?.product_source === 'taobao'")
+    expect(workspaceSource).toContain("batch.data.value?.image_text_language === 'zh-CN'")
+    expect(workspaceSource).toContain('item.key === batch.data.value?.template_key')
+    expect(workspaceSource).toContain('{{ templateLabel }}')
+    expect(workspaceSource).toContain('templateRules')
+    expect(workspaceSource).not.toContain('· Amazon 美国站模板')
+    expect(workspaceSource).not.toContain('v-model="imageTextLanguage"')
   })
 })

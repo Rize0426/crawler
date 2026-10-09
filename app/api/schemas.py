@@ -11,9 +11,8 @@ from app.product_sources.contracts import ProductSourceKind
 
 class BatchCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
-    platform: str = Field(default="amazon", pattern=r"^[a-z0-9_-]+$")
-    marketplace: str = Field(default="us", pattern=r"^[a-z0-9_-]+$")
-    language: str = Field(default="en-US", min_length=2, max_length=20)
+    product_source: ProductSourceKind = ProductSourceKind.AMAZON
+    image_text_language: ImageTextLanguage = ImageTextLanguage.EN
     template_key: str = Field(default="amazon-us-v1", pattern=r"^[a-z0-9_-]+$")
 
 
@@ -27,6 +26,7 @@ class BatchSummary(BaseModel):
     marketplace: str = "us"
     language: str = "en-US"
     template_key: str = "amazon-us-v1"
+    product_source: ProductSourceKind = ProductSourceKind.AMAZON
     image_text_language: ImageTextLanguage = ImageTextLanguage.EN
 
 
@@ -57,7 +57,7 @@ class MessageResponse(BaseModel):
 
 
 class BatchRunRequest(BaseModel):
-    image_text_language: ImageTextLanguage
+    """保留空请求体，批次配置在创建时确定并在运行期间保持不变。"""
 
 
 class SingleImageRetryRequest(BaseModel):

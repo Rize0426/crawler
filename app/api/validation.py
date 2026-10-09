@@ -3,13 +3,18 @@
 import re
 
 from app.domain.contracts import AssetRole, FieldSource, IssueLevel, ProductDraft, ValidationIssue
+from app.export.templates import get_platform_template
 
 
-def validate_product(product: ProductDraft) -> list[ValidationIssue]:
+def validate_product(product: ProductDraft, template_key: str = "amazon-us-v1") -> list[ValidationIssue]:
+    template = get_platform_template(template_key)
+    if template.validation_profile != "amazon-us":
+        raise ValueError(f"UNSUPPORTED_VALIDATION_PROFILE: {template.validation_profile}")
     issues: list[ValidationIssue] = []
+    listing_title = product.listing.english_title.value or product.title.value
     required_product_fields = {
         "spu": (product.spu.value, "SPU（商品组编码）"),
-        "title": (product.listing.english_title.value or product.title.value, "商品标题或英文标题"),
+        "listing.english_title": (listing_title, "Amazon 英文标题"),
         "category_id": (product.category_id.value, "平台类目 ID"),
         "brand_id": (product.brand_id.value, "品牌 ID"),
         "weight": (product.weight.value, "重量"),
@@ -25,7 +30,7 @@ def validate_product(product: ProductDraft) -> list[ValidationIssue]:
             product_id=product.id, field=field_name,
         ))
 
-    title = str(product.title.value or "")
+    title = str(listing_title or "")
     if title and (
         not 30 <= len(title) <= 150
         or not re.fullmatch(r"[\x20-\x7E]+", title)
@@ -34,8 +39,19 @@ def validate_product(product: ProductDraft) -> list[ValidationIssue]:
         issues.append(ValidationIssue(
             level=IssueLevel.ERROR, code="TITLE_FORMAT",
             message="商品标题须为 30-150 个英文可打印字符，并至少包含一个英文字母",
-            product_id=product.id, field="title",
+            product_id=product.id, field="listing.english_title",
         ))
+    for field_name, value in (
+        *[(f"listing.bullet_points.{index}", item.value) for index, item in enumerate(product.listing.bullet_points)],
+        ("listing.description", product.listing.description.value),
+        ("listing.search_terms", product.listing.search_terms.value),
+    ):
+        if value not in (None, "") and re.search(r"[\u3400-\u9fff]", str(value)):
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR, code="LISTING_LANGUAGE",
+                message="Amazon 美国站 Listing 字段必须转换为英文后才能发布",
+                product_id=product.id, field=field_name,
+            ))
 
     def validate_id(field_name: str, value: object, label: str, minimum: int, maximum: int) -> None:
         """验证以字符串保存的平台 ID，避免浏览器改写前导零。"""

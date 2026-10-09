@@ -30,7 +30,7 @@ from app.db.models import (
     PipelineStepRecord, ProductRecord, SingleImageJobRecord, ValidationIssueRecord,
 )
 from app.db.session import get_db
-from app.domain.contracts import BatchStatus, FieldSource, ImageTextLanguage, ProductDraft, ProductStatus, SourceField
+from app.domain.contracts import AssetRole, BatchStatus, FieldSource, ImageTextLanguage, InputAsset, ProductDraft, ProductStatus, SourceField
 from app.domain.state_machine import ensure_product_transition
 from app.export.templates import TEMPLATES, get_platform_template
 from app.importers.service import import_content_sha256
@@ -76,14 +76,16 @@ def _require_editable_products(batch: BatchRecord, records: list[ProductRecord])
         raise HTTPException(status_code=409, detail="批次正在运行，暂时不能修改商品表单")
 
 
-def _snapshot_generation_inputs(batch: BatchRecord, draft: ProductDraft, language: ImageTextLanguage | str) -> None:
+def _snapshot_generation_inputs(batch: BatchRecord, draft: ProductDraft) -> None:
     """发出队列消息前固化确认表单，worker 同版本文案回写不能替换输入。"""
 
     context_from_product(
         draft,
         get_settings().storage_root / "batches" / str(batch.id) / "pipeline" / "products" / str(draft.id),
         config_version=batch.config_version,
-        image_text_language=language,
+        product_source=getattr(batch, "product_source", ProductSourceKind.AMAZON.value),
+        image_text_language=batch.image_text_language,
+        template_key=batch.template_key,
     )
 
 
@@ -191,14 +193,12 @@ def list_single_image_jobs(db: Db, user_id: User) -> list[SingleImageJobResponse
 @router.post("/batches", response_model=BatchSummary, status_code=201)
 def create_batch(payload: BatchCreate, db: Db, user_id: User) -> BatchSummary:
     template = get_platform_template(payload.template_key)
-    if (payload.platform, payload.marketplace, payload.language) != (
-        template.platform, template.marketplace, template.language,
-    ):
-        raise HTTPException(status_code=422, detail="平台、地区、语言与所选模板不一致")
     record = BatchRecord(
-        name=payload.name, owner_id=user_id, platform=payload.platform,
-        marketplace=payload.marketplace, language=payload.language,
-        template_key=payload.template_key,
+        name=payload.name, owner_id=user_id, platform=template.platform,
+        marketplace=template.marketplace, language=template.language,
+        product_source=payload.product_source.value,
+        image_text_language=payload.image_text_language.value,
+        template_key=template.key,
     )
     db.add(record)
     db.commit()
@@ -207,6 +207,7 @@ def create_batch(payload: BatchCreate, db: Db, user_id: User) -> BatchSummary:
         id=record.id, name=record.name, status=BatchStatus.DRAFT,
         platform=record.platform, marketplace=record.marketplace,
         language=record.language, template_key=record.template_key,
+        product_source=record.product_source,
         image_text_language=record.image_text_language,
     )
 
@@ -219,6 +220,7 @@ def list_platform_templates(user_id: User) -> list[dict[str, str]]:
         {
             "key": item.key, "label": item.label, "platform": item.platform,
             "marketplace": item.marketplace, "language": item.language,
+            "rules_summary": item.rules_summary,
         }
         for item in TEMPLATES.values()
     ]
@@ -308,22 +310,7 @@ def get_product(product_id: UUID, db: Db, user_id: User) -> ProductDraft:
 def patch_product(product_id: UUID, payload: ProductPatch, db: Db, user_id: User) -> ProductDraft:
     """保存前按批次、商品顺序加锁，运行开始后不再接受新表单版本。"""
 
-    reference = db.get(ProductRecord, product_id)
-    if not reference:
-        raise HTTPException(status_code=404, detail="商品不存在")
-    batch = _owned_batch(db, reference.batch_id, user_id, for_update=True)
-    # 活动批次先拒绝，避免等待 worker 已持有的商品写锁。
-    _require_editable_products(batch, [])
-    record = db.scalar(select(ProductRecord).where(
-        ProductRecord.id == product_id,
-    ).options(selectinload(ProductRecord.skus)).with_for_update().execution_options(populate_existing=True))
-    if not record:
-        raise HTTPException(status_code=404, detail="商品不存在")
-    _require_editable_products(batch, [record])
-    if record.version != payload.version:
-        raise HTTPException(status_code=409, detail={
-            "code": "VERSION_CONFLICT", "server_version": record.version, "server_draft": record.draft,
-        })
+    record = _editable_product(db, product_id, user_id, payload.version)
     draft = payload.draft.model_copy(deep=True)
     draft.id = record.id
     draft.batch_id = record.batch_id
@@ -337,14 +324,126 @@ def patch_product(product_id: UUID, payload: ProductPatch, db: Db, user_id: User
     return draft
 
 
+def _editable_product(db: Session, product_id: UUID, user_id: str, version: int) -> ProductRecord:
+    """图片编辑与草稿保存共用所有权、执行锁和乐观版本检查。"""
+
+    reference = db.get(ProductRecord, product_id)
+    if not reference:
+        raise HTTPException(status_code=404, detail="商品不存在")
+    batch = _owned_batch(db, reference.batch_id, user_id, for_update=True)
+    # 活动批次先拒绝，避免等待 worker 已持有的商品写锁。
+    _require_editable_products(batch, [])
+    record = db.scalar(select(ProductRecord).where(
+        ProductRecord.id == product_id,
+    ).options(selectinload(ProductRecord.skus)).with_for_update().execution_options(populate_existing=True))
+    if not record:
+        raise HTTPException(status_code=404, detail="商品不存在")
+    _require_editable_products(batch, [record])
+    if record.version != version:
+        raise HTTPException(status_code=409, detail={
+            "code": "VERSION_CONFLICT", "server_version": record.version, "server_draft": record.draft,
+        })
+    return record
+
+
+@router.post("/products/{product_id}/assets", response_model=ProductDraft, status_code=201)
+def upload_product_assets(
+    product_id: UUID, db: Db, user_id: User,
+    files: list[UploadFile] = File(...),
+    version: int = Form(..., ge=1),
+    role: AssetRole = Form(AssetRole.OTHER),
+) -> ProductDraft:
+    """将图片直接加入已有商品，整组校验成功后才写入草稿。"""
+
+    record = _editable_product(db, product_id, user_id, version)
+    draft = product_from_record(record)
+    settings = get_settings()
+    if not files:
+        raise HTTPException(status_code=422, detail="请选择图片")
+    if len(draft.assets) + len(files) > settings.max_product_images:
+        raise HTTPException(status_code=422, detail=f"单商品最多 {settings.max_product_images} 张图片")
+    suffixes = [Path(upload.filename or "").suffix.lower() for upload in files]
+    if any(suffix not in {".jpg", ".jpeg", ".png", ".webp"} for suffix in suffixes):
+        raise HTTPException(status_code=422, detail="仅支持 JPG、JPEG、PNG 或 WebP 图片")
+    folder = settings.storage_root / "batches" / str(record.batch_id) / "product-assets" / str(product_id) / str(uuid4())
+    folder.mkdir(parents=True, exist_ok=False)
+    position = max((asset.position for asset in draft.assets), default=-1) + 1
+    new_assets: list[InputAsset] = []
+    total_bytes = 0
+    try:
+        for index, (upload, suffix) in enumerate(zip(files, suffixes)):
+            path = folder / f"{uuid4()}{suffix}"
+            with path.open("wb") as target:
+                while chunk := upload.file.read(1024 * 1024):
+                    total_bytes += len(chunk)
+                    if total_bytes > settings.max_upload_bytes:
+                        raise HTTPException(status_code=422, detail="图片总大小超过上传限制")
+                    target.write(chunk)
+            try:
+                with Image.open(path) as decoded:
+                    width, height = decoded.size
+                    mime = Image.MIME.get(decoded.format or "")
+                    if width * height > settings.max_image_pixels:
+                        raise ValueError("图片像素尺寸过大")
+                    if mime not in {"image/jpeg", "image/png", "image/webp"}:
+                        raise ValueError("图片内容类型不受支持")
+                    decoded.verify()
+                with Image.open(path) as decoded:
+                    decoded.load()
+            except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as error:
+                raise HTTPException(status_code=422, detail=f"图片无法解码：{upload.filename}") from error
+            new_assets.append(InputAsset(
+                role=AssetRole.OTHER if role == AssetRole.MAIN and index else role,
+                path=str(path.resolve()), filename=Path(upload.filename or path.name).name[:255],
+                mime_type=mime, width=width, height=height,
+                sha256=hashlib.sha256(path.read_bytes()).hexdigest(), position=position + index,
+            ))
+        if role == AssetRole.MAIN:
+            for asset in draft.assets:
+                if asset.role == AssetRole.MAIN:
+                    asset.role = AssetRole.OTHER
+                    asset.sku_id = None
+        draft.assets.extend(new_assets)
+        draft.version = record.version + 1
+        record.version = draft.version
+        record.draft = draft.model_dump(mode="json")
+        sync_product_children(db, record, draft)
+        db.commit()
+    except Exception:
+        db.rollback()
+        _remove_storage_path(folder)
+        raise
+    return draft
+
+
+@router.delete("/products/{product_id}/assets/{asset_id}", response_model=ProductDraft)
+def delete_product_asset(
+    product_id: UUID, asset_id: UUID, db: Db, user_id: User,
+    version: int = Query(..., ge=1),
+) -> ProductDraft:
+    """移除当前商品的图片关联，保留导入源文件与历史执行输入。"""
+
+    record = _editable_product(db, product_id, user_id, version)
+    draft = product_from_record(record)
+    if not any(asset.id == asset_id for asset in draft.assets):
+        raise HTTPException(status_code=404, detail="商品图片不存在")
+    draft.assets = [asset for asset in draft.assets if asset.id != asset_id]
+    draft.version = record.version + 1
+    record.version = draft.version
+    record.draft = draft.model_dump(mode="json")
+    sync_product_children(db, record, draft)
+    db.commit()
+    return draft
+
+
 @router.post("/products/{product_id}/confirm", response_model=ProductDraft)
 def confirm_product(product_id: UUID, db: Db, user_id: User) -> ProductDraft:
     record = db.get(ProductRecord, product_id)
     if not record:
         raise HTTPException(status_code=404, detail="商品不存在")
-    _owned_batch(db, record.batch_id, user_id)
+    batch = _owned_batch(db, record.batch_id, user_id)
     draft = product_from_record(record)
-    issues = validate_product(draft)
+    issues = validate_product(draft, batch.template_key)
     if issues:
         raise HTTPException(status_code=422, detail=[issue.model_dump(mode="json") for issue in issues])
     ensure_product_transition(draft.status, ProductStatus.READY)
@@ -366,7 +465,7 @@ def upload_import(
     files: list[UploadFile] = File(...),
     kind: str = Form(default="auto"),
 ) -> dict[str, object]:
-    _owned_batch(db, batch_id, user_id)
+    batch = _owned_batch(db, batch_id, user_id)
     settings = get_settings()
     if len(files) > settings.max_batch_products:
         raise HTTPException(status_code=422, detail="一次最多上传 20 个文件")
@@ -538,10 +637,13 @@ def bulk_update(batch_id: UUID, payload: BulkUpdateRequest, db: Db, user_id: Use
 
 @router.post("/batches/{batch_id}/validate", response_model=ValidationResponse)
 def validate_batch(batch_id: UUID, db: Db, user_id: User) -> ValidationResponse:
-    _owned_batch(db, batch_id, user_id)
+    batch = _owned_batch(db, batch_id, user_id)
     db.execute(delete(ValidationIssueRecord).where(ValidationIssueRecord.batch_id == batch_id))
     records = db.scalars(select(ProductRecord).where(ProductRecord.batch_id == batch_id)).all()
-    issues = [issue for record in records for issue in validate_product(product_from_record(record))]
+    issues = [
+        issue for record in records
+        for issue in validate_product(product_from_record(record), batch.template_key)
+    ]
     for issue in issues:
         db.add(ValidationIssueRecord(
             batch_id=batch_id,
@@ -568,7 +670,7 @@ def run_batch(batch_id: UUID, payload: BatchRunRequest, db: Db, user_id: User) -
     if not records or any(record.status != ProductStatus.READY.value for record in records):
         raise HTTPException(status_code=422, detail="所有商品必须先通过校验并确认")
     for record in records:
-        _snapshot_generation_inputs(batch, product_from_record(record), payload.image_text_language)
+        _snapshot_generation_inputs(batch, product_from_record(record))
     for record in records:
         record.status = ProductStatus.QUEUED.value
         draft = product_from_record(record)
@@ -576,7 +678,6 @@ def run_batch(batch_id: UUID, payload: BatchRunRequest, db: Db, user_id: User) -
         draft.last_error = None
         record.draft = draft.model_dump(mode="json")
     batch.status = BatchStatus.QUEUED.value
-    batch.image_text_language = payload.image_text_language.value
     db.commit()
     for record in records:
         run_product.send(str(record.id))
@@ -614,7 +715,7 @@ def retry_product(product_id: UUID, db: Db, user_id: User) -> MessageResponse:
         raise HTTPException(status_code=409, detail="生图阶段已完成一次重试并终止，不能再次发起")
     ensure_product_transition(ProductStatus(record.status), ProductStatus.QUEUED)
     draft = product_from_record(record)
-    _snapshot_generation_inputs(batch, draft, batch.image_text_language)
+    _snapshot_generation_inputs(batch, draft)
     record.status = ProductStatus.QUEUED.value
     draft.status = ProductStatus.QUEUED
     draft.last_error = None
@@ -835,8 +936,6 @@ def create_single_image_job(
     """校验并保存一张商品图，随后把耗时流程投入 worker。"""
 
     settings = get_settings()
-    if product_source == ProductSourceKind.TAOBAO and image_text_language != ImageTextLanguage.ZH_CN:
-        raise HTTPException(status_code=422, detail="淘宝来源只支持简体中文图片文案")
     product_title = product_title.strip()
     product_name = product_name.strip()
     product_info = product_info.strip()
