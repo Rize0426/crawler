@@ -393,12 +393,10 @@ docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.tao
 docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \--profile production up -d --build
 
 # 7. 验收迁移、容器和 HTTP
-docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \
-  --profile production ps
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \--profile production ps
 curl -fsS http://127.0.0.1:8000/health
 curl -fsS http://127.0.0.1/
-docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \
-  --profile production logs --tail=150 api worker
+docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml \--profile production logs --tail=150 api worker
 ```
 
 维护容器停止后 noVNC 页面会断开，这是正常现象。验收完成后回到运行 SSH 隧道的第二个

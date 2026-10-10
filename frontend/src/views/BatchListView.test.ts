@@ -23,13 +23,14 @@ describe('批次口径', () => {
     expect(workspaceSource).not.toContain('v-model="imageTextLanguage"')
   })
 
-  it('批次列表按内容收紧列宽并在窄屏保留横向滚动', () => {
+  it('批次列表按内容设置最小列宽并自适应填满可用空间', () => {
     expect(listSource).toContain('const batchNameWidth = computed')
     expect(listSource).toContain('const templateWidth = computed')
-    expect(listSource).toContain(':width="batchNameWidth"')
-    expect(listSource).toContain(':width="templateWidth"')
-    expect(listSource).toContain(':fit="false"')
-    expect(listSource).toContain('scrollbar-always-on')
+    expect(listSource).toContain(':min-width="batchNameWidth"')
+    expect(listSource).toContain(':min-width="templateWidth"')
+    expect(listSource).toContain(':fit="true"')
+    expect(listSource).not.toContain('batchTableWidth')
+    expect(listSource).not.toContain('scrollbar-always-on')
     expect(styles).toContain('.batch-table { max-width: 100%; margin-right: auto; }')
   })
 

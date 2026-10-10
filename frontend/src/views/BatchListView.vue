@@ -69,9 +69,6 @@ const templateWidth = computed(() => textColumnWidth(
   156,
   236,
 ))
-const batchTableWidth = computed(() => (
-  batchNameWidth.value + templateWidth.value + 104 + 88 + 82 + 92 + 96 + 92
-))
 </script>
 
 <template>
@@ -91,16 +88,16 @@ const batchTableWidth = computed(() => (
     </div>
 
     <el-alert v-if="batches.isError.value" title="批次加载失败，请检查 API 服务后重试" type="error" show-icon :closable="false" />
-    <el-table v-loading="batches.isLoading.value" :data="batches.data.value ?? []" class="data-table batch-table" :style="{ width: `${batchTableWidth}px` }" :fit="false" scrollbar-always-on empty-text="尚无批次" @row-click="(row: BatchSummary) => router.push(`/batches/${row.id}`)">
-      <el-table-column prop="name" label="批次" :width="batchNameWidth" show-overflow-tooltip />
-      <el-table-column label="状态" width="104">
+    <el-table v-loading="batches.isLoading.value" :data="batches.data.value ?? []" class="data-table batch-table" :fit="true" empty-text="尚无批次" @row-click="(row: BatchSummary) => router.push(`/batches/${row.id}`)">
+      <el-table-column prop="name" label="批次" :min-width="batchNameWidth" show-overflow-tooltip />
+      <el-table-column label="状态" min-width="104">
         <template #default="scope"><el-tag effect="plain">{{ statusLabel[scope.row.status] ?? scope.row.status }}</el-tag></template>
       </el-table-column>
-      <el-table-column prop="product_count" label="商品/SPU" width="88" />
-      <el-table-column prop="sku_count" label="SKU 行" width="82" />
-      <el-table-column label="数据源" width="92"><template #default="scope">{{ productSourceLabel[scope.row.product_source] ?? scope.row.product_source }}</template></el-table-column>
-      <el-table-column label="图片文案" width="96"><template #default="scope">{{ imageLanguageLabel[scope.row.image_text_language] ?? scope.row.image_text_language }}</template></el-table-column>
-      <el-table-column label="目标模板" :width="templateWidth" show-overflow-tooltip><template #default="scope">{{ templateLabel[scope.row.template_key] ?? scope.row.template_key }}</template></el-table-column>
+      <el-table-column prop="product_count" label="商品/SPU" min-width="88" />
+      <el-table-column prop="sku_count" label="SKU 行" min-width="82" />
+      <el-table-column label="数据源" min-width="92"><template #default="scope">{{ productSourceLabel[scope.row.product_source] ?? scope.row.product_source }}</template></el-table-column>
+      <el-table-column label="图片文案" min-width="96"><template #default="scope">{{ imageLanguageLabel[scope.row.image_text_language] ?? scope.row.image_text_language }}</template></el-table-column>
+      <el-table-column label="目标模板" :min-width="templateWidth" show-overflow-tooltip><template #default="scope">{{ templateLabel[scope.row.template_key] ?? scope.row.template_key }}</template></el-table-column>
       <el-table-column width="92" align="right" fixed="right">
         <template #default="scope"><div class="table-actions"><el-button :icon="Trash2" circle title="删除批次" @click.stop="removeBatch(scope.row)" /><el-button :icon="ArrowRight" circle title="打开批次" @click.stop="router.push(`/batches/${scope.row.id}`)" /></div></template>
       </el-table-column>
