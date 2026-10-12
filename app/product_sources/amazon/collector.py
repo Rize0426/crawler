@@ -22,7 +22,7 @@ from app.product_sources.contracts import (
 )
 
 
-ROOT = Path(__file__).resolve().parent
+from app.paths import ROOT
 SEARCH_RESULTS_PER_PAGE = 5
 
 

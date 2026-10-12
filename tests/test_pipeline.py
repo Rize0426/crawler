@@ -16,7 +16,7 @@ from unittest.mock import patch
 from openpyxl import load_workbook
 from PIL import Image
 
-import run_pipeline
+from app.pipeline import runner as pipeline_runner
 from app.pipeline import stages as pipeline_stages
 from app.assets.oss import OssAssetStore, sha256_file, upload_pipeline_assets
 from app.config import image_api_connection, validate_service_config, vision_description_models
@@ -40,18 +40,18 @@ from app.validation import validate_startup
 
 class PipelineLogicTests(unittest.TestCase):
     def test_seed_files_are_resolved_from_initial_sample(self) -> None:
-        self.assertEqual(run_pipeline.SEED_TXT.parent.name, "initial-samples")
-        self.assertEqual(run_pipeline.ASSET_GUIDE.parent.name, "initial-samples")
-        self.assertEqual(run_pipeline.SEED_TXT.parent.parent.name, "resources")
-        self.assertTrue(run_pipeline.SEED_IMAGE.is_file())
-        self.assertTrue(all(path.is_file() for path in run_pipeline.REFERENCE_IMAGES))
+        self.assertEqual(pipeline_runner.SEED_TXT.parent.name, "initial-samples")
+        self.assertEqual(pipeline_runner.ASSET_GUIDE.parent.name, "initial-samples")
+        self.assertEqual(pipeline_runner.SEED_TXT.parent.parent.name, "resources")
+        self.assertTrue(pipeline_runner.SEED_IMAGE.is_file())
+        self.assertTrue(all(path.is_file() for path in pipeline_runner.REFERENCE_IMAGES))
 
     def test_import_template_is_resolved_from_resources(self) -> None:
         self.assertEqual(IMPORT_TEMPLATE.parent.name, "resources")
         self.assertTrue(IMPORT_TEMPLATE.is_file())
 
     def test_extracts_suggested_english_title(self) -> None:
-        text = run_pipeline.SEED_TXT.read_text(encoding="utf-8-sig")
+        text = pipeline_runner.SEED_TXT.read_text(encoding="utf-8-sig")
         seed = extract_seed_content(text)
         self.assertTrue(seed["title"])
         self.assertRegex(seed["title"], r"[A-Za-z]")
@@ -59,7 +59,7 @@ class PipelineLogicTests(unittest.TestCase):
     def test_image_prompt_and_modules_are_product_independent_resources(self) -> None:
         self.assertEqual(IMAGE_PROMPT.parent.name, "resources")
         self.assertEqual(IMAGE_MODULES_CONFIG.parent.name, "resources")
-        seed = extract_seed_content(run_pipeline.SEED_TXT.read_text(encoding="utf-8-sig"))
+        seed = extract_seed_content(pipeline_runner.SEED_TXT.read_text(encoding="utf-8-sig"))
         template = IMAGE_PROMPT.read_text(encoding="utf-8-sig")
         self.assertNotIn(seed["title"], template)
         self.assertIn("@图片1", template)
@@ -133,7 +133,7 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertEqual(IMAGE_PROMPT_CHINESE.name, "image_prompt_template_淘宝.txt")
 
     def test_default_cli_context_selects_chinese_prompt_template(self) -> None:
-        """旧 CLI 入口也必须按语言选择中文模板，避免绕过批次路由。"""
+        """正式 CLI 上下文必须按语言选择中文模板，避免绕过批次路由。"""
 
         from app.pipeline.context import default_context
 
@@ -141,10 +141,10 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertEqual(context.image_text_language, ImageTextLanguage.ZH_CN)
         self.assertEqual(context.image_prompt_path, IMAGE_PROMPT_CHINESE)
 
-    def test_legacy_batch_entry_uses_shared_reference_service(self) -> None:
-        """旧批次入口不能绕过统一的参考图下载与去重服务。"""
+    def test_pipeline_runner_uses_shared_reference_service(self) -> None:
+        """批次 runner 不能绕过统一的参考图下载与去重服务。"""
 
-        source = inspect.getsource(run_pipeline.run)
+        source = inspect.getsource(pipeline_runner.run)
         self.assertIn("ensure_generation_references", source)
         self.assertIn("source=route.source", source)
         self.assertIn("pipeline_context.seed_images[:1]", source)
@@ -208,13 +208,13 @@ class PipelineLogicTests(unittest.TestCase):
             "AIHUB_IMAGE_MODEL": "gpt-image-2",
         }
         self.assertEqual(vision_description_models(config), ("gpt-5.6-sol", "gpt-5.5"))
-        self.assertEqual(run_pipeline.build_image_payload(config, "prompt", [])[
+        self.assertEqual(pipeline_runner.build_image_payload(config, "prompt", [])[
             "tools"
         ][0]["model"], "gpt-image-2")
 
     def test_image_prompt_uses_seed_title_not_optimized_listing(self) -> None:
         template = IMAGE_PROMPT.read_text(encoding="utf-8-sig")
-        seed = extract_seed_content(run_pipeline.SEED_TXT.read_text(encoding="utf-8-sig"))
+        seed = extract_seed_content(pipeline_runner.SEED_TXT.read_text(encoding="utf-8-sig"))
         prompt = image_generation.image_prompt("卖点 / 功能图", seed["title"], template)
         self.assertIn(seed["title"], prompt)
         self.assertNotIn("Optimized replacement title", prompt)
@@ -236,40 +236,40 @@ class PipelineLogicTests(unittest.TestCase):
 
     def test_core_phrase_is_derived_for_an_arbitrary_product(self) -> None:
         title = "Northwind Insulated Travel Bottle, Stainless Steel Drinkware"
-        self.assertEqual(run_pipeline.extract_core_phrase(title), "travel bottle")
+        self.assertEqual(pipeline_runner.extract_core_phrase(title), "travel bottle")
 
     def test_search_qualifiers_are_derived_from_the_current_title(self) -> None:
-        queries = run_pipeline.build_search_queries(
+        queries = pipeline_runner.build_search_queries(
             "travel bottle", "Northwind Travel Bottle, Stainless Steel Drinkware"
         )
         self.assertIn("travel bottle stainless steel drinkware", queries)
         self.assertTrue(all("best seller" not in query for query in queries))
 
     def test_strict_relevance_requires_all_core_tokens(self) -> None:
-        self.assertTrue(run_pipeline.strict_relevance({"title": "Insulated Travel Bottle"}, "travel bottle"))
-        self.assertFalse(run_pipeline.strict_relevance({"title": "Travel Organizer"}, "travel bottle"))
-        self.assertFalse(run_pipeline.strict_relevance({"title": "Glass Bottle"}, "travel bottle"))
-        self.assertTrue(run_pipeline.strict_relevance({"title": "Sci-Fi Turret Model"}, "sci fi turret"))
-        self.assertTrue(run_pipeline.strict_relevance({"title": "Sci Fi Turret Model"}, "sci-fi turret"))
+        self.assertTrue(pipeline_runner.strict_relevance({"title": "Insulated Travel Bottle"}, "travel bottle"))
+        self.assertFalse(pipeline_runner.strict_relevance({"title": "Travel Organizer"}, "travel bottle"))
+        self.assertFalse(pipeline_runner.strict_relevance({"title": "Glass Bottle"}, "travel bottle"))
+        self.assertTrue(pipeline_runner.strict_relevance({"title": "Sci-Fi Turret Model"}, "sci fi turret"))
+        self.assertTrue(pipeline_runner.strict_relevance({"title": "Sci Fi Turret Model"}, "sci-fi turret"))
 
     def test_strict_relevance_rejects_digital_only_result(self) -> None:
         item = {"title": "Travel Bottle STL File Digital Download"}
-        self.assertFalse(run_pipeline.strict_relevance(item, "travel bottle"))
-        self.assertTrue(run_pipeline.strict_relevance(item, "travel bottle", seed_is_digital=True))
+        self.assertFalse(pipeline_runner.strict_relevance(item, "travel bottle"))
+        self.assertTrue(pipeline_runner.strict_relevance(item, "travel bottle", seed_is_digital=True))
 
     def test_browser_fallback_threshold(self) -> None:
-        self.assertTrue(run_pipeline.needs_browser_fallback(9))
-        self.assertFalse(run_pipeline.needs_browser_fallback(10))
+        self.assertTrue(pipeline_runner.needs_browser_fallback(9))
+        self.assertFalse(pipeline_runner.needs_browser_fallback(10))
 
     def test_shared_top_limit_keeps_top10_audit_but_only_exposes_top1_reference(self) -> None:
         """批次保留 Top10 排名审计，但参考下载只能接收最终 Top1。"""
 
-        self.assertEqual(run_pipeline.TOP_PRODUCT_COUNT, 10)
-        self.assertEqual(run_pipeline.MIN_TOP_COUNT, run_pipeline.TOP_PRODUCT_COUNT)
-        self.assertEqual(run_pipeline.MAX_VISUAL_CANDIDATES, run_pipeline.TOP_PRODUCT_COUNT)
-        self.assertEqual(run_pipeline.DETAIL_CANDIDATES, run_pipeline.TOP_PRODUCT_COUNT)
+        self.assertEqual(pipeline_runner.TOP_PRODUCT_COUNT, 10)
+        self.assertEqual(pipeline_runner.MIN_TOP_COUNT, pipeline_runner.TOP_PRODUCT_COUNT)
+        self.assertEqual(pipeline_runner.MAX_VISUAL_CANDIDATES, pipeline_runner.TOP_PRODUCT_COUNT)
+        self.assertEqual(pipeline_runner.DETAIL_CANDIDATES, pipeline_runner.TOP_PRODUCT_COUNT)
         ranked = [
-            run_pipeline.normalize_product({"id": f"item-{index:02d}", "title": "Travel Bottle"})
+            pipeline_runner.normalize_product({"id": f"item-{index:02d}", "title": "Travel Bottle"})
             for index in range(15)
         ]
         raw = [{"id": item.asin, "title": item.title} for item in ranked]
@@ -292,8 +292,8 @@ class PipelineLogicTests(unittest.TestCase):
                 pipeline_stages,
                 "_run_stage",
                 side_effect=lambda current, _step, handler: handler(current)[0],
-            ), patch("app.seed.extract_seed_content", return_value={"title": "Travel Bottle"}), patch.object(
-                run_pipeline, "rank_products", return_value=ranked,
+            ), patch("app.seed.extract_seed_content", return_value={"title": "Travel Bottle"}), patch(
+                "app.pipeline.ranking.rank_products", return_value=ranked,
             ):
                 result = pipeline_stages.rank_candidates(context)
 
@@ -313,7 +313,7 @@ class PipelineLogicTests(unittest.TestCase):
             {"id": f"ITEM-{index:02d}", "url": f"https://example.test/{index}"}
             for index in range(15)
         ]
-        budget = run_pipeline.DetailNavigationBudget(limit=10)
+        budget = pipeline_runner.DetailNavigationBudget(limit=10)
 
         first = budget.plan(records)
         self.assertEqual(len(first), 10)
@@ -354,7 +354,7 @@ class PipelineLogicTests(unittest.TestCase):
             {"id": f"ITEM-{index}", "title": "Travel Bottle", "url": f"https://example.test/{index}"}
             for index in range(3)
         ]
-        ranked = [run_pipeline.normalize_product(item) for item in raw]
+        ranked = [pipeline_runner.normalize_product(item) for item in raw]
         for index, item in enumerate(ranked):
             item.final_score = 0.9 - index * 0.1
             item._public_rank_score = 0.6 - index * 0.1
@@ -392,9 +392,9 @@ class PipelineLogicTests(unittest.TestCase):
                 pipeline_stages,
                 "_run_stage",
                 side_effect=lambda current, _step, handler: handler(current)[0],
-            ), patch("app.seed.extract_seed_content", return_value={"title": "Travel Bottle"}), patch.object(
-                run_pipeline, "rank_products", return_value=ranked,
-            ), patch.object(run_pipeline, "enrich_top1_details", side_effect=enrich) as detail:
+            ), patch("app.seed.extract_seed_content", return_value={"title": "Travel Bottle"}), patch(
+                "app.pipeline.ranking.rank_products", return_value=ranked,
+            ), patch("app.pipeline.detail_enrichment.enrich_top1_details", side_effect=enrich) as detail:
                 pipeline_stages.rank_candidates(context)
 
             pool = json.loads(
@@ -423,10 +423,10 @@ class PipelineLogicTests(unittest.TestCase):
             "detail_requested": 1, "detail_planned": 1,
             "detail_attempted": 1, "detail_succeeded": 1,
         }
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            run_pipeline, "run_browser_collection", return_value=([enriched], source_audit),
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "app.pipeline.detail_enrichment.run_browser_collection", return_value=([enriched], source_audit),
         ) as browser:
-            result, audit, budget_audit, error = run_pipeline.enrich_top1_details(
+            result, audit, budget_audit, error = pipeline_runner.enrich_top1_details(
                 candidate,
                 source="amazon",
                 output_dir=Path(directory),
@@ -472,8 +472,8 @@ class PipelineLogicTests(unittest.TestCase):
                 ]},
             },
         ]
-        public_ranked = run_pipeline.rank_products(
-            [run_pipeline.normalize_product(item) for item in records],
+        public_ranked = pipeline_runner.rank_products(
+            [pipeline_runner.normalize_product(item) for item in records],
             "Insulated Travel Bottle", "travel bottle", [], use_visuals=False,
         )
         public_scores = {item.asin: item.final_score for item in public_ranked}
@@ -483,11 +483,11 @@ class PipelineLogicTests(unittest.TestCase):
             seed_image = Path(directory) / "seed.jpg"
             Image.new("RGB", (32, 32), "white").save(seed_image)
             feature = object()
-            with patch.object(run_pipeline, "extract_image_features", return_value=feature), patch.object(
-                run_pipeline, "download_image_features", return_value=feature,
-            ) as download, patch.object(run_pipeline, "pairwise_similarity", return_value=0.5):
-                visual_ranked = run_pipeline.rank_products(
-                    [run_pipeline.normalize_product(item) for item in records],
+            with patch("app.pipeline.ranking.extract_image_features", return_value=feature), patch(
+                "app.pipeline.ranking.download_image_features", return_value=feature,
+            ) as download, patch("app.pipeline.ranking.pairwise_similarity", return_value=0.5):
+                visual_ranked = pipeline_runner.rank_products(
+                    [pipeline_runner.normalize_product(item) for item in records],
                     "Insulated Travel Bottle", "travel bottle", [seed_image], use_visuals=True,
                 )
 
@@ -508,13 +508,13 @@ class PipelineLogicTests(unittest.TestCase):
             {"id": "A000000001", "parent_asin": "P000000001", "title": "Travel Bottle"},
             {"id": "A000000002", "parent_asin": "P000000001", "title": "Travel Bottle", "summary": "Five bullets", "bsr": "#10"},
         ]
-        result = run_pipeline.dedupe_products(records)
+        result = pipeline_runner.dedupe_products(records)
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0]["id"], "A000000002")
 
     def test_image_payload_routes_models_correctly(self) -> None:
         config = {"AIHUB_TEXT_MODEL": "gpt-main", "AIHUB_IMAGE_MODEL": "gpt-image-test"}
-        payload = run_pipeline.build_image_payload(config, "prompt", [])
+        payload = pipeline_runner.build_image_payload(config, "prompt", [])
         self.assertEqual(payload["model"], "gpt-main")
         self.assertEqual(payload["tools"][0]["model"], "gpt-image-test")
         self.assertEqual(payload["tools"][0]["type"], "image_generation")
@@ -564,7 +564,7 @@ class PipelineLogicTests(unittest.TestCase):
             reference = Path(directory) / "reference.jpg"
             Image.new("RGB", (32, 32), "blue").save(reference)
             with patch.object(image_generation, "http_multipart_json", return_value={"data": [{"b64_json": encoded}]}), patch.object(image_generation, "http_json") as json_request:
-                result = run_pipeline.generate_detail_image(
+                result = pipeline_runner.generate_detail_image(
                     config, "prompt", output, [reference], external_reference_paths=[reference]
                 )
             self.assertTrue(result["ok"])
@@ -674,16 +674,16 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertEqual(request.call_args.kwargs["fields"]["size"], "1024x1536")
 
     def test_all_batch_entries_forward_language_detail_options(self) -> None:
-        """旧批次和阶段批次入口都必须把中文 3:4 选项传给生图层。"""
+        """runner 和阶段入口都必须把中文 3:4 选项传给生图层。"""
 
-        legacy_source = inspect.getsource(run_pipeline.run)
+        runner_source = inspect.getsource(pipeline_runner.run)
         stage_source = inspect.getsource(pipeline_stages.generate_images)
-        self.assertIn("detail_image_generation_options(route.source, language)", legacy_source)
+        self.assertIn("detail_image_generation_options(route.source, language)", runner_source)
         self.assertIn(
             "detail_image_generation_options(route.source, current.image_text_language)",
             stage_source,
         )
-        self.assertIn("**detail_options", legacy_source)
+        self.assertIn("**detail_options", runner_source)
         self.assertIn("**detail_options", stage_source)
 
     def test_product_main_image_uses_only_uploaded_input(self) -> None:
@@ -1342,7 +1342,7 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertNotIn("oss-secret", serialized)
 
     def test_pipeline_has_no_interactive_input(self) -> None:
-        source = inspect.getsource(run_pipeline)
+        source = inspect.getsource(pipeline_runner)
         self.assertIsNone(re.search(r"\binput\s*\(", source))
 
 

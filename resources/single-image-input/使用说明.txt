@@ -1,4 +1,4 @@
 请将待处理的单张商品图片放在本目录中。
 支持 jpg、jpeg、png、webp；运行时本目录必须恰好只有一张受支持的图片。
-双击项目根目录的 run_single_image.bat 即可执行，结果保存在 output/single-image 下。
+在项目根目录运行 `.\.venv\Scripts\python.exe -m app.single_image_generation.cli`，结果保存在 output/single-image 下。
 

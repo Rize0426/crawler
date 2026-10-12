@@ -591,7 +591,7 @@ class DatabaseManager:
             if latest is not None:
                 if diff_summary is None:
                     # 延迟导入，避免数据库模块和差异模块相互导入。
-                    from diff_utils import generate_diff_summary
+                    from app.rule_center.diff_utils import generate_diff_summary
 
                     summary = generate_diff_summary(
                         str(latest["content_text"]), value

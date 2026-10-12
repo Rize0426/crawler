@@ -1,5 +1,8 @@
 """FastAPI 应用入口。"""
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -8,8 +11,22 @@ from app.settings import get_settings
 from app.worker.actors import recover_stale_jobs
 
 
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """启动时以 PostgreSQL 为准重建可能丢失的排队消息。"""
+
+    recover_stale_jobs.send()
+    yield
+
+
 settings = get_settings()
-app = FastAPI(title=settings.app_name, version="1.0.0", openapi_url="/api/v1/openapi.json")
+app = FastAPI(
+    title=settings.app_name,
+    version="1.0.0",
+    openapi_url="/api/v1/openapi.json",
+    lifespan=lifespan,
+)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list,
@@ -18,13 +35,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.include_router(router)
-
-
-@app.on_event("startup")
-def recover_jobs_on_startup() -> None:
-    """API 启动后以 PostgreSQL 为准重建可能丢失的排队消息。"""
-
-    recover_stale_jobs.send()
 
 
 @app.get("/health")

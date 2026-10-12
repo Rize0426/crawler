@@ -2,8 +2,8 @@
 
 示例：
 
-``python main.py --init --platform voghion``
-``python main.py --check-update --platform another-platform --start-url https://...``
+``python -m app.rule_center --init --platform voghion``
+``python -m app.rule_center --check-update --platform another-platform --start-url https://...``
 
 平台配置、数据库位置和抓取参数均可通过参数或 JSON 配置文件替换，数据库中
 始终以 ``platform`` 字段隔离不同来源，旧版本正文不会被更新覆盖。
@@ -19,8 +19,8 @@ from pathlib import Path
 import sys
 from typing import Any, Iterable, Mapping
 
-from database import DEFAULT_DATABASE_PATH, DatabaseManager
-from scraper import (
+from app.rule_center.database import DEFAULT_DATABASE_PATH, DatabaseManager
+from app.rule_center.scraper import (
     DEFAULT_PLATFORM,
     DEFAULT_START_URL,
     PlatformConfig,

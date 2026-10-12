@@ -1,6 +1,17 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { ElMessage, type UploadFile } from 'element-plus'
+import {
+  ElAlert,
+  ElButton,
+  ElInput,
+  ElMessage,
+  ElProgress,
+  ElSegmented,
+  ElSwitch,
+  ElTag,
+  ElUpload,
+  type UploadFile,
+} from 'element-plus'
 import { useRoute, useRouter } from 'vue-router'
 import { ArrowLeft, Clipboard, Download, LoaderCircle, Play, RotateCcw, Square, Upload } from 'lucide-vue-next'
 import { api, type ManagedFile, type SingleImageJob } from '../api/client'

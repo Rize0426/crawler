@@ -1,8 +1,9 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import BatchListView from './views/BatchListView.vue'
-import BatchWorkspaceView from './views/BatchWorkspaceView.vue'
-import SingleImageHomeView from './views/SingleImageHomeView.vue'
-import SingleImageGenerationView from './views/SingleImageGenerationView.vue'
+
+const BatchListView = () => import('./views/BatchListView.vue')
+const BatchWorkspaceView = () => import('./views/BatchWorkspaceView.vue')
+const SingleImageHomeView = () => import('./views/SingleImageHomeView.vue')
+const SingleImageGenerationView = () => import('./views/SingleImageGenerationView.vue')
 
 export default createRouter({
   history: createWebHistory(),

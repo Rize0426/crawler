@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable
@@ -486,7 +485,9 @@ def download_single_reference_candidate(
 def amazon_original_image_url(url: str) -> str:
     """移除 Amazon 缩略图尺寸修饰符，优先请求原始分辨率图片。"""
 
-    return re.sub(r"\._[^./]+_\.(?=[A-Za-z0-9]+(?:\?|$))", ".", str(url).strip())
+    from app.product_sources.amazon.image_urls import original_image_url
+
+    return original_image_url(url)
 
 
 def average_hash(image: Image.Image) -> int:

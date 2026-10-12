@@ -132,11 +132,13 @@ def collect_candidates(context: PipelineContext) -> StageResult:
         )
         from app.product_utils import normalize_product
         from app.seed import extract_seed_content
-        from run_pipeline import (
+        from app.pipeline.ranking import rank_products
+        from app.pipeline.search import (
             build_search_queries, dedupe_products,
             extract_core_phrase, fetch_es_candidates, is_digital_product,
-            needs_browser_fallback, rank_products, run_browser_collection, strict_relevance,
+            needs_browser_fallback, strict_relevance,
         )
+        from app.product_sources.amazon.cli import run_browser_collection
         from app.vision.candidate_retrieval import RetrievalIntent, candidate_is_eligible
 
         issues: list[ValidationIssue] = []
@@ -276,10 +278,10 @@ def rank_candidates(context: PipelineContext) -> StageResult:
         from app.product_sources import TOP_PRODUCT_COUNT, source_route_for_language, source_route_for_source
         from app.product_utils import normalize_product
         from app.seed import extract_seed_content
-        from run_pipeline import (
-            DetailNavigationBudget, canonical_key, enrich_top1_details,
-            extract_core_phrase, rank_products,
-        )
+        from app.pipeline.detail_budget import DetailNavigationBudget
+        from app.pipeline.detail_enrichment import enrich_top1_details
+        from app.pipeline.ranking import rank_products
+        from app.pipeline.search import canonical_key, extract_core_phrase
 
         issues: list[ValidationIssue] = []
         product_source = getattr(current, "product_source", None)

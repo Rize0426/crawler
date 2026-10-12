@@ -2,7 +2,22 @@
 import { computed, ref } from 'vue'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query'
 import { useRouter } from 'vue-router'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import {
+  ElAlert,
+  ElButton,
+  ElDialog,
+  ElForm,
+  ElFormItem,
+  ElInput,
+  ElMessage,
+  ElMessageBox,
+  ElOption,
+  ElSegmented,
+  ElSelect,
+  ElTable,
+  ElTableColumn,
+  ElTag,
+} from 'element-plus'
 import { ArrowRight, Plus, RefreshCw, Trash2 } from 'lucide-vue-next'
 import { api, type BatchSummary } from '../api/client'
 
@@ -41,6 +56,10 @@ async function removeBatch(batch: BatchSummary) {
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '批次删除失败')
   }
+}
+
+function asBatchSummary(row: unknown): BatchSummary {
+  return row as BatchSummary
 }
 
 const statusLabel: Record<string, string> = {
@@ -99,7 +118,7 @@ const templateWidth = computed(() => textColumnWidth(
       <el-table-column label="图片文案" min-width="96"><template #default="scope">{{ imageLanguageLabel[scope.row.image_text_language] ?? scope.row.image_text_language }}</template></el-table-column>
       <el-table-column label="目标模板" :min-width="templateWidth" show-overflow-tooltip><template #default="scope">{{ templateLabel[scope.row.template_key] ?? scope.row.template_key }}</template></el-table-column>
       <el-table-column width="92" align="right" fixed="right">
-        <template #default="scope"><div class="table-actions"><el-button :icon="Trash2" circle title="删除批次" @click.stop="removeBatch(scope.row)" /><el-button :icon="ArrowRight" circle title="打开批次" @click.stop="router.push(`/batches/${scope.row.id}`)" /></div></template>
+        <template #default="scope"><div class="table-actions"><el-button :icon="Trash2" circle title="删除批次" @click.stop="removeBatch(asBatchSummary(scope.row))" /><el-button :icon="ArrowRight" circle title="打开批次" @click.stop="router.push(`/batches/${scope.row.id}`)" /></div></template>
       </el-table-column>
     </el-table>
 

@@ -4,16 +4,22 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from database import DatabaseManager
-from diff_utils import calculate_diff
-from main import RuleCenterRunner
-from scraper import PlatformConfig, RuleIndexItem, RuleProbe, RuleSnapshot, _date_like
+from app.rule_center.cli import RuleCenterRunner
+from app.rule_center.database import DatabaseManager
+from app.rule_center.diff_utils import calculate_diff
+from app.rule_center.scraper import (
+    PlatformConfig,
+    RuleIndexItem,
+    RuleProbe,
+    RuleSnapshot,
+    _date_like,
+)
 
 
 def _snapshot(platform: str, slug: str, text: str, updated: str = "2026-01-01") -> RuleSnapshot:
     """构造测试用正文快照。"""
 
-    from scraper import _sha256
+    from app.rule_center.scraper import _sha256
 
     return RuleSnapshot(
         platform=platform,

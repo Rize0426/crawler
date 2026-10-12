@@ -1,6 +1,14 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import {
+  ElAlert,
+  ElButton,
+  ElMessage,
+  ElMessageBox,
+  ElTable,
+  ElTableColumn,
+  ElTag,
+} from 'element-plus'
 import { ArrowRight, ImagePlus, RefreshCw, Trash2 } from 'lucide-vue-next'
 import { useRouter } from 'vue-router'
 import { api, type ManagedFile, type SingleImageJob } from '../api/client'
@@ -20,6 +28,10 @@ const statusLabel: Record<string, string> = {
 const terminalStatuses = new Set(['completed', 'partial', 'failed', 'cancelled'])
 const completedCount = computed(() => jobs.value.filter((job) => job.status === 'completed').length)
 const runningCount = computed(() => jobs.value.filter((job) => !terminalStatuses.has(job.status)).length)
+
+function asSingleImageJob(row: unknown): SingleImageJob {
+  return row as SingleImageJob
+}
 
 function inputFile(job: SingleImageJob): ManagedFile | undefined {
   return job.files.find((file) => file.kind === 'input')
@@ -109,7 +121,7 @@ onMounted(loadJobs)
     <el-table v-loading="loading" :data="jobs" class="data-table single-image-history-table" empty-text="尚无历史生图任务" @row-click="openJob">
       <el-table-column label="商品图" width="92">
         <template #default="scope">
-          <img v-if="inputFile(scope.row)" class="history-thumb" :src="inputFile(scope.row)!.url" alt="商品主图" />
+          <img v-if="inputFile(asSingleImageJob(scope.row))" class="history-thumb" :src="inputFile(asSingleImageJob(scope.row))!.url" alt="商品主图" />
           <span v-else class="history-thumb-empty">暂无</span>
         </template>
       </el-table-column>
@@ -126,7 +138,7 @@ onMounted(loadJobs)
         <template #default="scope"><el-tag effect="plain" :type="statusType(scope.row.status)">{{ statusLabel[scope.row.status] ?? scope.row.status }}</el-tag></template>
       </el-table-column>
       <el-table-column label="结果" width="100">
-        <template #default="scope">{{ resultCount(scope.row) }}</template>
+        <template #default="scope">{{ resultCount(asSingleImageJob(scope.row)) }}</template>
       </el-table-column>
       <el-table-column label="创建时间" width="180">
         <template #default="scope">{{ formatDate(scope.row.created_at) }}</template>
@@ -134,14 +146,14 @@ onMounted(loadJobs)
       <el-table-column width="112" align="right">
         <template #default="scope">
           <div class="table-actions">
-            <el-button :icon="ArrowRight" circle title="打开任务" @click.stop="openJob(scope.row)" />
+            <el-button :icon="ArrowRight" circle title="打开任务" @click.stop="openJob(asSingleImageJob(scope.row))" />
             <el-button
               :icon="Trash2"
               circle
               :title="terminalStatuses.has(scope.row.status) ? '删除任务' : '进行中的任务请先取消'"
               :disabled="!terminalStatuses.has(scope.row.status)"
               :loading="deletingId === scope.row.id"
-              @click.stop="removeJob(scope.row)"
+              @click.stop="removeJob(asSingleImageJob(scope.row))"
             />
           </div>
         </template>

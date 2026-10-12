@@ -61,13 +61,9 @@ from app.vision.reference_download import (
     select_diverse_reference_indices as _shared_select_diverse_reference_indices,
 )
 from app.validation import raise_for_startup_errors
-from run_pipeline import (
-    dedupe_products,
-    fetch_es_candidates,
-    rank_products,
-    run_browser_collection,
-    strict_relevance,
-)
+from app.pipeline.ranking import rank_products
+from app.pipeline.search import dedupe_products, fetch_es_candidates, strict_relevance
+from app.product_sources.amazon.cli import run_browser_collection
 
 SUPPORTED_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
 DEFAULT_INPUT_DIR = ROOT / "resources" / "single-image-input"

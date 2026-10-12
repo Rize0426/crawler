@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 from unittest.mock import MagicMock, patch
 
-import amazon_browser_collect
+from app.product_sources.amazon import collector as amazon_collector
 
 
 def _product(index: int, *, url: bool = True, detail_status: str = "not_attempted") -> dict:
@@ -46,7 +46,7 @@ class AmazonBrowserCollectBudgetTests(unittest.TestCase):
         """详情图片选择范围限定在当前商品图库与 A+ 内容。"""
 
         page = MagicMock()
-        amazon_browser_collect.detail_snapshot(page)
+        amazon_collector.detail_snapshot(page)
         script = page.evaluate.call_args.args[0]
 
         self.assertIn("#landingImage", script)
@@ -59,7 +59,7 @@ class AmazonBrowserCollectBudgetTests(unittest.TestCase):
     def test_lazy_detail_loader_scrolls_in_bounded_steps(self) -> None:
         page = MagicMock()
 
-        amazon_browser_collect._load_amazon_detail_content(page)
+        amazon_collector._load_amazon_detail_content(page)
 
         self.assertEqual(page.mouse.wheel.call_count, 8)
         self.assertEqual(page.wait_for_timeout.call_args_list[0].args, (600,))
@@ -82,10 +82,10 @@ class AmazonBrowserCollectBudgetTests(unittest.TestCase):
             "detailsText": "", "directBsr": "", "attributes": [], "html": "",
         }
         with (
-            patch.object(amazon_browser_collect, "_load_amazon_detail_content") as load_content,
-            patch.object(amazon_browser_collect, "detail_snapshot", return_value=data),
+            patch.object(amazon_collector, "_load_amazon_detail_content") as load_content,
+            patch.object(amazon_collector, "detail_snapshot", return_value=data),
         ):
-            succeeded = amazon_browser_collect.enrich_detail(page, product, [], None)
+            succeeded = amazon_collector.enrich_detail(page, product, [], None)
 
         self.assertTrue(succeeded)
         load_content.assert_called_once_with(page)
@@ -99,8 +99,8 @@ class AmazonBrowserCollectBudgetTests(unittest.TestCase):
         page.title.return_value = "Amazon CAPTCHA"
         issues: list[dict] = []
 
-        with patch.object(amazon_browser_collect, "_load_amazon_detail_content") as load_content:
-            succeeded = amazon_browser_collect.enrich_detail(page, _product(1), issues, None)
+        with patch.object(amazon_collector, "_load_amazon_detail_content") as load_content:
+            succeeded = amazon_collector.enrich_detail(page, _product(1), issues, None)
 
         self.assertFalse(succeeded)
         self.assertEqual(issues[0]["issue"], "captcha_or_robot_page")
@@ -111,16 +111,16 @@ class AmazonBrowserCollectBudgetTests(unittest.TestCase):
         manager, _ = _playwright_mock()
 
         with (
-            patch.object(amazon_browser_collect, "sync_playwright", return_value=manager),
-            patch.object(amazon_browser_collect, "find_chrome", return_value=None),
-            patch.object(amazon_browser_collect.time, "sleep"),
+            patch.object(amazon_collector, "sync_playwright", return_value=manager),
+            patch.object(amazon_collector, "find_chrome", return_value=None),
+            patch.object(amazon_collector.time, "sleep"),
             patch.object(
-                amazon_browser_collect,
+                amazon_collector,
                 "enrich_detail",
                 side_effect=[True] * 4 + [False] * 6,
             ) as enrich,
         ):
-            _, audit = amazon_browser_collect.collect_amazon(
+            _, audit = amazon_collector.collect_amazon(
                 queries=[],
                 pages=1,
                 details=20,
@@ -149,16 +149,16 @@ class AmazonBrowserCollectBudgetTests(unittest.TestCase):
         manager, _ = _playwright_mock()
 
         with (
-            patch.object(amazon_browser_collect, "sync_playwright", return_value=manager),
-            patch.object(amazon_browser_collect, "find_chrome", return_value=None),
-            patch.object(amazon_browser_collect.time, "sleep"),
+            patch.object(amazon_collector, "sync_playwright", return_value=manager),
+            patch.object(amazon_collector, "find_chrome", return_value=None),
+            patch.object(amazon_collector.time, "sleep"),
             patch.object(
-                amazon_browser_collect,
+                amazon_collector,
                 "enrich_detail",
                 side_effect=lambda _page, product, _issues, _snapshots: bool(product.get("url")),
             ),
         ):
-            _, audit = amazon_browser_collect.collect_amazon(
+            _, audit = amazon_collector.collect_amazon(
                 queries=[],
                 pages=1,
                 details=3,
@@ -181,16 +181,16 @@ class AmazonBrowserCollectBudgetTests(unittest.TestCase):
         manager, search_page = _playwright_mock()
 
         with (
-            patch.object(amazon_browser_collect, "sync_playwright", return_value=manager),
-            patch.object(amazon_browser_collect, "find_chrome", return_value=None),
-            patch.object(amazon_browser_collect.time, "sleep"),
+            patch.object(amazon_collector, "sync_playwright", return_value=manager),
+            patch.object(amazon_collector, "find_chrome", return_value=None),
+            patch.object(amazon_collector.time, "sleep"),
             patch.object(
-                amazon_browser_collect,
+                amazon_collector,
                 "parse_search_page",
                 side_effect=[first_page, second_page],
             ) as parse,
         ):
-            products, audit = amazon_browser_collect.collect_amazon(
+            products, audit = amazon_collector.collect_amazon(
                 queries=["query", "second query", "third query"],
                 pages=3,
                 details=0,
@@ -216,12 +216,12 @@ class AmazonBrowserCollectBudgetTests(unittest.TestCase):
         manager, search_page = _playwright_mock()
 
         with (
-            patch.object(amazon_browser_collect, "sync_playwright", return_value=manager),
-            patch.object(amazon_browser_collect, "find_chrome", return_value=None),
-            patch.object(amazon_browser_collect.time, "sleep"),
-            patch.object(amazon_browser_collect, "parse_search_page", return_value=repeated_page),
+            patch.object(amazon_collector, "sync_playwright", return_value=manager),
+            patch.object(amazon_collector, "find_chrome", return_value=None),
+            patch.object(amazon_collector.time, "sleep"),
+            patch.object(amazon_collector, "parse_search_page", return_value=repeated_page),
         ):
-            products, audit = amazon_browser_collect.collect_amazon(
+            products, audit = amazon_collector.collect_amazon(
                 queries=["query", "second query"],
                 pages=3,
                 details=0,

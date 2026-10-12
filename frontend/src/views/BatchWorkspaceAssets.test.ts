@@ -8,10 +8,14 @@ import { api, type BatchDetail, type ProductDraft } from '../api/client'
 import BatchWorkspaceView from './BatchWorkspaceView.vue'
 
 const confirm = vi.hoisted(() => vi.fn<(...args: unknown[]) => Promise<void>>())
-vi.mock('element-plus', () => ({
-  ElMessage: { success: vi.fn(), error: vi.fn(), warning: vi.fn() },
-  ElMessageBox: { confirm },
-}))
+vi.mock('element-plus', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('element-plus')>()
+  return {
+    ...actual,
+    ElMessage: { success: vi.fn(), error: vi.fn(), warning: vi.fn() },
+    ElMessageBox: { confirm },
+  }
+})
 vi.mock('../api/client', () => ({ api: {
   getBatch: vi.fn(), listPlatformTemplates: vi.fn(), listImports: vi.fn(), saveProduct: vi.fn(),
   uploadProductAssets: vi.fn(), deleteProductAsset: vi.fn(),

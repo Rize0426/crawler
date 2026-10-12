@@ -1,7 +1,7 @@
 """Amazon 商品采集适配器。
 
-本模块保持原有 ``amazon_browser_collect`` 调用参数不变，并与淘宝的持久化
-Profile、Xvfb、访问锁和门禁状态完全隔离。
+本模块通过包内 collector 提供 Amazon 采集能力，并与淘宝的持久化 Profile、
+Xvfb、访问锁和门禁状态完全隔离。
 """
 
 from __future__ import annotations
@@ -21,16 +21,16 @@ class AmazonPlaywrightAdapter:
     kind = ProductSourceKind.AMAZON
 
     def normalize_image_url(self, url: str) -> str:
-        """委托单图工作流已有的 Amazon 原图 URL 规范化规则。"""
+        """恢复 Amazon 商品图的原始分辨率 URL。"""
 
-        from app.single_image_generation.workflow import _amazon_original_image_url
+        from app.product_sources.amazon.image_urls import original_image_url
 
-        return _amazon_original_image_url(url)
+        return original_image_url(url)
 
     def collect_candidates(self, request: ProductSearchRequest) -> ProductCollectionResult:
         """调用现有 Amazon 采集器，保证旧数据源行为不发生变化。"""
 
-        from amazon_browser_collect import collect_amazon
+        from app.product_sources.amazon.collector import collect_amazon
 
         records, audit = collect_amazon(
             queries=list(request.queries), pages=request.pages, details=0,
@@ -41,7 +41,7 @@ class AmazonPlaywrightAdapter:
     def enrich_details(self, request: ProductDetailRequest) -> ProductCollectionResult:
         """复用原有 Amazon 详情页抓取逻辑补全候选。"""
 
-        from amazon_browser_collect import collect_amazon
+        from app.product_sources.amazon.collector import collect_amazon
 
         records, audit = collect_amazon(
             queries=[], pages=1, details=request.limit, headed=request.headed,

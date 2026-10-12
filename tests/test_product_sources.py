@@ -207,7 +207,9 @@ class ProductSourceContractTests(unittest.TestCase):
         )
         with patch.dict(
             "os.environ", {"TAOBAO_PROFILE_DIR": "/data/taobao-profile"}, clear=False,
-        ), patch("amazon_browser_collect.collect_amazon", return_value=([], {})) as collect:
+        ), patch(
+            "app.product_sources.amazon.collector.collect_amazon", return_value=([], {})
+        ) as collect:
             result = AmazonPlaywrightAdapter().collect_candidates(request)
 
         collect.assert_called_once_with(

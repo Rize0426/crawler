@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ElAside, ElContainer, ElMain } from 'element-plus'
 import { Boxes, ImagePlus, PackageSearch } from 'lucide-vue-next'
 </script>
 

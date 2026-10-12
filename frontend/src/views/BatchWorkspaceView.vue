@@ -2,7 +2,31 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage, ElMessageBox, type UploadFile, type UploadInstance } from 'element-plus'
+import {
+  ElAlert,
+  ElButton,
+  ElCheckbox,
+  ElDialog,
+  ElEmpty,
+  ElForm,
+  ElFormItem,
+  ElIcon,
+  ElInput,
+  ElInputNumber,
+  ElMessage,
+  ElMessageBox,
+  ElOption,
+  ElSelect,
+  ElTabPane,
+  ElTable,
+  ElTableColumn,
+  ElTabs,
+  ElTag,
+  ElTooltip,
+  ElUpload,
+  type UploadFile,
+  type UploadInstance,
+} from 'element-plus'
 import { AlertCircle, ArrowLeft, Check, Clipboard, Download, Eye, FileCheck2, LoaderCircle, Play, Plus, RotateCcw, Save, Trash2, Upload, X } from 'lucide-vue-next'
 import { api, type ArtifactPreview, type GeneratedImage, type ImportRecord, type ProductDraft } from '../api/client'
 import { useWorkspaceStore } from '../stores/workspace'
@@ -344,6 +368,10 @@ async function openArtifactPreview(artifact: { id: string; filename: string }) {
   }
 }
 
+function asArtifact(row: unknown): { id: string; filename: string } {
+  return row as { id: string; filename: string }
+}
+
 function addSku() {
   if (!localDraft.value || editingLocked.value) return
   const template = JSON.parse(JSON.stringify(localDraft.value.skus[0])) as ProductDraft['skus'][number]
@@ -613,7 +641,7 @@ onBeforeUnmount(() => eventSource?.close())
         <el-table :data="artifacts.data.value ?? []" class="data-table" empty-text="流水线完成后将在这里显示产物">
           <el-table-column prop="filename" label="文件" min-width="260" />
           <el-table-column label="类型" min-width="180"><template #default="scope">{{ artifactKindLabel[scope.row.kind] ?? '流水线产物' }}</template></el-table-column>
-          <el-table-column width="110" align="right"><template #default="scope"><div class="table-actions"><el-button :icon="Eye" circle title="在线预览" @click="openArtifactPreview(scope.row)" /><el-button :icon="Download" circle title="下载" tag="a" :href="`/api/v1/artifacts/${scope.row.id}/download`" /></div></template></el-table-column>
+          <el-table-column width="110" align="right"><template #default="scope"><div class="table-actions"><el-button :icon="Eye" circle title="在线预览" @click="openArtifactPreview(asArtifact(scope.row))" /><el-button :icon="Download" circle title="下载" tag="a" :href="`/api/v1/artifacts/${scope.row.id}/download`" /></div></template></el-table-column>
         </el-table>
       </el-tab-pane>
     </el-tabs>
