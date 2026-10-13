@@ -37,7 +37,8 @@ _EXECUTABLE_SUFFIXES = {".exe", ".dll", ".bat", ".cmd", ".com", ".msi", ".ps1", 
 _NESTED_ARCHIVES = {".zip", ".rar", ".7z", ".tar", ".gz"}
 _FACT_FIELDS = {
     "spu", "category_id", "brand_id", "dangerous_goods_code", "weight",
-    "package_length", "package_width", "package_height", "dimension_unit", "size_template_id", "skus",
+    "product_length", "product_width", "product_height", "product_dimensions", "dimension_unit",
+    "component_colors", "colors", "size_template_id", "skus",
 }
 
 # 商品基础信息的中英文别名；标签归一化后再匹配，兼容常见的表单导出写法。
@@ -47,10 +48,14 @@ _FIELD_ALIASES = {
     "category_id": ("categoryid", "category_id", "平台类目id", "平台类目编号", "类目id", "类目编号","类目信息","平台类目 ID"),
     "brand_id": ("brandid", "brand_id", "品牌id","品牌ID：", "品牌编号", "品牌名称", "brandname", "brand"),
     "weight": ("weight", "weightkg", "重量", "商品重量", "净重", "毛重"),
-    "package_dimensions": ("packagedimensions", "包装尺寸", "包裹尺寸", "包装大小", "外箱尺寸"),
-    "package_length": ("packagelength", "包装长度", "长度", "长"),
-    "package_width": ("packagewidth", "包装宽度", "宽度", "宽"),
-    "package_height": ("packageheight", "包装高度", "高度", "高"),
+    "product_dimensions": ("productdimensions", "product_dimensions", "商品尺寸", "产品尺寸", "本体尺寸", "尺寸"),
+    "product_length": ("productlength", "product_length", "商品长度", "产品长度", "长度", "长"),
+    "product_width": ("productwidth", "product_width", "商品宽度", "产品宽度", "宽度", "宽"),
+    "product_height": ("productheight", "product_height", "商品高度", "产品高度", "高度", "高"),
+    "component_colors": (
+        "componentcolors", "component_colors", "colors", "colours",
+        "商品配色", "组成色", "固定配色", "颜色", "配色",
+    ),
     "size_template_id": ("sizetemplateid", "size_template_id", "尺码模板id", "尺码表id", "尺寸模板id"),
 }
 
@@ -242,7 +247,7 @@ def _clean_number(value: Any, *, minimum: float | None = None, maximum: float | 
 
 
 def _dimension_values(value: Any) -> tuple[float, float, float] | None:
-    """解析 100x50x20 mm/cm 等包装尺寸，并统一换算为领域契约要求的毫米。"""
+    """解析 100x50x20 mm/cm 等商品尺寸，并统一换算为领域契约要求的毫米。"""
 
     if value in (None, ""):
         return None
@@ -266,7 +271,7 @@ def apply_fact_fields(draft: ProductDraft, values: dict[str, Any] | None, *, sou
 
     def fill(name: str, value: Any, *, minimum: float | None = None, maximum: float | None = None, integer: bool = False) -> None:
         field = getattr(draft, name)
-        cleaned = _clean_number(value, minimum=minimum, maximum=maximum, integer=integer) if name in {"category_id", "brand_id", "size_template_id", "weight", "package_length", "package_width", "package_height"} else value
+        cleaned = _clean_number(value, minimum=minimum, maximum=maximum, integer=integer) if name in {"category_id", "brand_id", "size_template_id", "weight", "product_length", "product_width", "product_height"} else value
         if cleaned in (None, ""):
             return
         # 平台 ID 在领域契约中以字符串保存，避免 Excel/JSON 改写前导零。
@@ -280,13 +285,20 @@ def apply_fact_fields(draft: ProductDraft, values: dict[str, Any] | None, *, sou
     fill("brand_id", values.get("brand_id"), minimum=0, maximum=999999, integer=True)
     fill("weight", values.get("weight_kg", values.get("weight")), minimum=0)
     fill("size_template_id", values.get("size_template_id"), minimum=0, maximum=999999, integer=True)
-    parsed_dimensions = _dimension_values(values.get("package_dimensions") or values.get("dimensions"))
+    parsed_dimensions = _dimension_values(values.get("product_dimensions") or values.get("dimensions"))
     if parsed_dimensions:
-        for name, number in zip(("package_length", "package_width", "package_height"), parsed_dimensions):
+        for name, number in zip(("product_length", "product_width", "product_height"), parsed_dimensions):
             fill(name, number, minimum=0)
-    for name in ("package_length", "package_width", "package_height"):
+    for name in ("product_length", "product_width", "product_height"):
         if getattr(draft, name).value in (None, ""):
             fill(name, values.get(name), minimum=0)
+    colors = values.get("component_colors", values.get("colors"))
+    if isinstance(colors, str):
+        colors = re.split(r"[,，、;/；|]+", colors)
+    if isinstance(colors, list) and not draft.component_colors:
+        draft.component_colors = list(dict.fromkeys(
+            str(color).strip() for color in colors if str(color).strip()
+        ))
     return draft
 
 
@@ -299,9 +311,9 @@ def missing_fact_fields(draft: ProductDraft) -> list[str]:
         "category_id": draft.category_id.value,
         "brand_id": draft.brand_id.value,
         "weight": draft.weight.value,
-        "package_length": draft.package_length.value,
-        "package_width": draft.package_width.value,
-        "package_height": draft.package_height.value,
+        "product_length": draft.product_length.value,
+        "product_width": draft.product_width.value,
+        "product_height": draft.product_height.value,
     }
     return [name for name, value in fields.items() if value in (None, "")]
 
@@ -632,6 +644,18 @@ def apply_vision_form_data(
     draft.core_keyword = fill(draft.core_keyword, form_data.get("core_keyword"), "core_keyword")
     draft.listing.search_terms = fill(draft.listing.search_terms, form_data.get("core_keyword"), "listing.search_terms")
     draft.listing.description = fill(draft.listing.description, form_data.get("description"), "listing.description")
+    parsed_dimensions = _dimension_values(form_data.get("product_dimensions"))
+    if parsed_dimensions:
+        for field_name, value in zip(("product_length", "product_width", "product_height"), parsed_dimensions):
+            current_field = getattr(draft, field_name)
+            setattr(draft, field_name, fill(current_field, value, field_name))
+    colors = form_data.get("component_colors")
+    if isinstance(colors, str):
+        colors = re.split(r"[,，、;/；|]+", colors)
+    if isinstance(colors, list) and not draft.component_colors:
+        draft.component_colors = list(dict.fromkeys(
+            str(color).strip() for color in colors if str(color).strip()
+        ))
     selling_points = form_data.get("selling_points")
     if isinstance(selling_points, list):
         for index, value in enumerate(selling_points[:5]):
@@ -654,20 +678,33 @@ def import_json(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
     result = draft or ProductDraft()
     raw = json.loads(path.read_text(encoding="utf-8-sig"))
     facts = {key: value for key, value in raw.items() if key in _FACT_FIELDS}
-    dimension_fields = {"package_length", "package_width", "package_height"}
+    dimension_fields = {"product_length", "product_width", "product_height"}
     if any(name in facts and facts[name] not in (None, "") for name in dimension_fields):
         unit = str(facts.get("dimension_unit") or "").strip().lower()
         if unit not in {"mm", "cm"}:
-            raise ValueError("DIMENSION_UNIT_REQUIRED: 包装尺寸必须明确声明 dimension_unit 为 mm 或 cm")
+            raise ValueError("DIMENSION_UNIT_REQUIRED: 商品尺寸必须明确声明 dimension_unit 为 mm 或 cm")
         if unit == "cm":
             for name in dimension_fields:
                 if name in facts and facts[name] not in (None, ""):
                     facts[name] = float(facts[name]) * 10
-    for field_name in _FACT_FIELDS - {"skus", "dimension_unit"}:
+    product_dimensions = facts.pop("product_dimensions", None)
+    if product_dimensions not in (None, ""):
+        parsed = _dimension_values(product_dimensions)
+        if parsed:
+            for field_name, value in zip(("product_length", "product_width", "product_height"), parsed):
+                facts.setdefault(field_name, value)
+    for field_name in _FACT_FIELDS - {"skus", "dimension_unit", "product_dimensions", "component_colors", "colors"}:
         if field_name in facts:
             current = getattr(result, field_name)
             incoming = _source(facts[field_name], path.name, FieldSource.STRUCTURED_FILE)
             setattr(result, field_name, _merge_field(current, incoming, field_name, result))
+    colors = facts.get("component_colors", facts.get("colors"))
+    if isinstance(colors, str):
+        colors = re.split(r"[,，、;/；|]+", colors)
+    if isinstance(colors, list) and not result.component_colors:
+        result.component_colors = list(dict.fromkeys(
+            str(color).strip() for color in colors if str(color).strip()
+        ))
     if isinstance(facts.get("skus"), list) and facts["skus"]:
         skus: list[SkuDraft] = []
         for item in facts["skus"]:

@@ -189,6 +189,22 @@ def context_from_product(
         "【Search Terms | English】", str(draft.listing.search_terms.value or ""),
         "【属性建议】", "",
     ])
+    color_count = {1: "一种", 2: "两种", 3: "三种", 4: "四种"}.get(
+        len(draft.component_colors), f"{len(draft.component_colors)} 种",
+    )
+    color_copy = (
+        f"商品采用 {'、'.join(draft.component_colors)} {color_count}颜色组合。"
+        if draft.component_colors else ""
+    )
+    generation_contract = "\n".join(filter(None, (
+        "尺寸：表单中的尺寸描述商品本体，不代表包装、外箱或运输尺寸。未提供包装尺寸时，不得推算或生成包装尺寸。",
+        (
+            "颜色与 SKU：当前商品仅有一个 SKU。已提供的颜色是同一商品的组成色，属于固定配色。"
+            "不得将组成色转换为颜色选项、可选配色或独立变体，不得生成选择颜色、选择配色等购买指引。"
+            if len(draft.skus) == 1 and draft.component_colors else ""
+        ),
+    )))
+    generation_product_copy = "\n".join(filter(None, (seed_text, color_copy)))
     seed_path = input_dir / "seed_listing.txt"
     facts_path = input_dir / "product_facts.json"
     previous_facts = json.loads(facts_path.read_text(encoding="utf-8")) if facts_path.exists() else {}
@@ -198,6 +214,8 @@ def context_from_product(
         and previous_facts.get("image_text_language") == language.value
         and previous_facts.get("product_source") == source.value
         and previous_facts.get("template_key") == template_key
+        and previous_facts.get("component_colors") == draft.component_colors
+        and previous_facts.get("sku_count") == len(draft.skus)
         and isinstance(previous_facts.get("generation_product_copy"), str)
         and isinstance(previous_facts.get("specification_copy"), str)
     )
@@ -205,14 +223,14 @@ def context_from_product(
         generation_product_copy = previous_facts["generation_product_copy"]
         specification_copy = previous_facts["specification_copy"]
     else:
-        generation_product_copy = seed_text
-        # 表单字段单位为毫米且含义为包装尺寸；空值省略，不读取导入原文补回旧值。
+        generation_product_copy = "\n".join(filter(None, (seed_text, color_copy)))
+        # 表单字段单位为毫米且含义为商品本体尺寸；空值省略，不读取导入原文补回旧值。
         specification_copy = "\n".join(
             f"{label}：{format(Decimal(str(value)).normalize(), 'f')} mm"
             for label, value in (
-                ("包装长度", draft.package_length.value),
-                ("包装宽度", draft.package_width.value),
-                ("包装高度", draft.package_height.value),
+                ("商品长度", draft.product_length.value),
+                ("商品宽度", draft.product_width.value),
+                ("商品高度", draft.product_height.value),
             )
             if value not in (None, "")
         )
@@ -226,12 +244,15 @@ def context_from_product(
         "image_text_language": language.value,
         "template_key": template_key,
         "generation_product_copy": generation_product_copy,
+        "generation_contract": generation_contract,
         "specification_copy": specification_copy,
+        "component_colors": draft.component_colors,
+        "sku_count": len(draft.skus),
         "weight_kg": draft.weight.value,
-        "package_dimensions_cm": "x".join(
+        "product_dimensions_cm": "x".join(
             "" if value in (None, "") else format((Decimal(str(value)) / Decimal("10")).normalize(), "f")
             for value in (
-                draft.package_length.value, draft.package_width.value, draft.package_height.value,
+                draft.product_length.value, draft.product_width.value, draft.product_height.value,
             )
         ),
         "brand_id": draft.brand_id.value, "size_template_id": draft.size_template_id.value,

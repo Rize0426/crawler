@@ -18,9 +18,9 @@ def validate_product(product: ProductDraft, template_key: str = "amazon-us-v1") 
         "category_id": (product.category_id.value, "平台类目 ID"),
         "brand_id": (product.brand_id.value, "品牌 ID"),
         "weight": (product.weight.value, "重量"),
-        "package_length": (product.package_length.value, "包装长度"),
-        "package_width": (product.package_width.value, "包装宽度"),
-        "package_height": (product.package_height.value, "包装高度"),
+        "product_length": (product.product_length.value, "商品长度"),
+        "product_width": (product.product_width.value, "商品宽度"),
+        "product_height": (product.product_height.value, "商品高度"),
     }
     for field_name, (value, label) in required_product_fields.items():
         if value not in (None, ""):
@@ -72,9 +72,9 @@ def validate_product(product: ProductDraft, template_key: str = "amazon-us-v1") 
 
     for field_name, value, label in (
         ("weight", product.weight.value, "重量"),
-        ("package_length", product.package_length.value, "包装长度"),
-        ("package_width", product.package_width.value, "包装宽度"),
-        ("package_height", product.package_height.value, "包装高度"),
+        ("product_length", product.product_length.value, "商品长度"),
+        ("product_width", product.product_width.value, "商品宽度"),
+        ("product_height", product.product_height.value, "商品高度"),
     ):
         if value not in (None, "") and float(value) <= 0:
             issues.append(ValidationIssue(

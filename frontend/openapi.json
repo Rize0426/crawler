@@ -3022,14 +3022,21 @@
           "weight": {
             "$ref": "#/components/schemas/SourceField_float_"
           },
-          "package_length": {
+          "product_length": {
             "$ref": "#/components/schemas/SourceField_float_"
           },
-          "package_width": {
+          "product_width": {
             "$ref": "#/components/schemas/SourceField_float_"
           },
-          "package_height": {
+          "product_height": {
             "$ref": "#/components/schemas/SourceField_float_"
+          },
+          "component_colors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Component Colors"
           },
           "size_template_id": {
             "$ref": "#/components/schemas/SourceField_str_"
@@ -3144,14 +3151,21 @@
           "weight": {
             "$ref": "#/components/schemas/SourceField_float_"
           },
-          "package_length": {
+          "product_length": {
             "$ref": "#/components/schemas/SourceField_float_"
           },
-          "package_width": {
+          "product_width": {
             "$ref": "#/components/schemas/SourceField_float_"
           },
-          "package_height": {
+          "product_height": {
             "$ref": "#/components/schemas/SourceField_float_"
+          },
+          "component_colors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Component Colors"
           },
           "size_template_id": {
             "$ref": "#/components/schemas/SourceField_str_"

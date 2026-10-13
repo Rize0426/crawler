@@ -23,7 +23,7 @@ class CoreOptimizationTests(unittest.TestCase):
             first = root / "01-base.txt"
             second = root / "02-size.txt"
             first.write_text("SPU：SPU-001\n平台类目 ID: 123\n品牌 ID：0\n重量: 1.25kg\n", encoding="utf-8")
-            second.write_text("包装尺寸: 100x50x20 mm\n尺码模板 ID: 88\n", encoding="utf-8")
+            second.write_text("商品尺寸: 100x50x20 mm\n尺码模板 ID: 88\n", encoding="utf-8")
             context = merge_txt_context([second, first])
             draft = import_loose_files([second, first])
         self.assertIn("01-base.txt", context)
@@ -32,9 +32,9 @@ class CoreOptimizationTests(unittest.TestCase):
         self.assertEqual(draft.spu.value, "SPU-001")
         self.assertEqual(draft.category_id.value, "123")
         self.assertEqual(draft.brand_id.value, "0")
-        self.assertEqual(draft.package_length.value, 100)
-        self.assertEqual(draft.package_width.value, 50)
-        self.assertEqual(draft.package_height.value, 20)
+        self.assertEqual(draft.product_length.value, 100)
+        self.assertEqual(draft.product_width.value, 50)
+        self.assertEqual(draft.product_height.value, 20)
         self.assertEqual(draft.size_template_id.value, "88")
 
     def test_archive_preserves_dimensions_from_every_source_txt(self) -> None:

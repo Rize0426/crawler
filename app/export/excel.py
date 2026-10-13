@@ -280,7 +280,7 @@ def write_import_draft(
             "category_id": product_facts.get("category_id", ""),
             "main_image": assets["main"],
             "weight_kg": product_facts.get("weight_kg"),
-            "package_dimensions_cm": product_facts.get("package_dimensions_cm", ""),
+            "product_dimensions_cm": product_facts.get("product_dimensions_cm", ""),
             "spec_1": spec_values[1],
             "spec_1_image": spec_images[1],
             "spec_2": spec_values[2],

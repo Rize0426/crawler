@@ -299,8 +299,8 @@ def parse_import(import_id: str) -> None:
             required_fields = {
                 "spu": draft.spu.value, "商品标题": draft.title.value or draft.listing.english_title.value,
                 "类目 ID": draft.category_id.value, "重量": draft.weight.value,
-                "包装长度": draft.package_length.value, "包装宽度": draft.package_width.value,
-                "包装高度": draft.package_height.value, "品牌 ID": draft.brand_id.value,
+                "商品长度": draft.product_length.value, "商品宽度": draft.product_width.value,
+                "商品高度": draft.product_height.value, "品牌 ID": draft.brand_id.value,
                 "SKU": draft.skus[0].sku.value if draft.skus else None,
                 "价格": draft.skus[0].price.value if draft.skus else None,
                 "库存": draft.skus[0].stock.value if draft.skus else None,

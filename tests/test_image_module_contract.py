@@ -81,10 +81,12 @@ class ImageModuleContractTests(unittest.TestCase):
             product_copy,
             "{{product_copy}}",
             "en",
+            component_colors=["Blue", "purple", "yellow"],
+            sku_count=1,
         )
         self.assertIn(product_copy, prompt)
-        self.assertIn("当前商品配色不代表其他可选颜色", prompt)
-        self.assertIn("把商品本体多色或部件颜色转换成可选颜色", prompt)
+        self.assertIn("当前商品仅有一个 SKU", prompt)
+        self.assertIn("不得转换为颜色选项", prompt)
         self.assertGreater(prompt.index("【最高优先级：本槽位任务合同】"), prompt.index(product_copy))
 
     def test_dimensions_slot_allows_explicit_available_color_choices(self) -> None:
@@ -98,7 +100,8 @@ class ImageModuleContractTests(unittest.TestCase):
         prompt = image_prompt(module, product_copy, "{{product_copy}}", "en")
 
         self.assertIn(product_copy, prompt)
-        self.assertIn("只有明确说明消费者可选择或对应真实 SKU 的颜色变体才可列为颜色选项", prompt)
+        self.assertIn("只有明确对应真实 SKU 的颜色变体才可列为选项", prompt)
+        self.assertNotIn("当前商品仅有一个 SKU", prompt)
         self.assertGreater(prompt.index("【最高优先级：本槽位任务合同】"), prompt.index("Available colors"))
 
     def test_dimensions_records_keep_axes_values_units_and_qualifiers(self) -> None:
@@ -116,7 +119,7 @@ class ImageModuleContractTests(unittest.TestCase):
                 self.assertIn("先完整展示所有明确尺寸及单位", prompt)
                 self.assertIn("不得只写长宽高名称或画无数字箭头", prompt)
                 self.assertIn("方向不明时保留原文尺寸组合，不猜轴向", prompt)
-                self.assertIn("包装、部件和商品本体尺寸分开", prompt)
+                self.assertIn("表单尺寸始终标注为商品尺寸", prompt)
                 if language == "en":
                     self.assertIn("records are exempt from label length and count limits", prompt)
                 else:

@@ -198,9 +198,11 @@ class ProductDraft(BaseModel):
     brand_id: SourceField[str] = Field(default_factory=SourceField[str])
     dangerous_goods_code: SourceField[int] = Field(default_factory=SourceField[int])
     weight: SourceField[float] = Field(default_factory=SourceField[float])
-    package_length: SourceField[float] = Field(default_factory=SourceField[float])
-    package_width: SourceField[float] = Field(default_factory=SourceField[float])
-    package_height: SourceField[float] = Field(default_factory=SourceField[float])
+    product_length: SourceField[float] = Field(default_factory=SourceField[float])
+    product_width: SourceField[float] = Field(default_factory=SourceField[float])
+    product_height: SourceField[float] = Field(default_factory=SourceField[float])
+    # 商品组成色属于同一 SKU 的固定外观，不参与 SKU/规格变体展开。
+    component_colors: list[str] = Field(default_factory=list)
     size_template_id: SourceField[str] = Field(default_factory=SourceField[str])
     listing: ListingDraft = Field(default_factory=ListingDraft)
     # 视觉模型从商品 TXT 提取的通用表单字段，保留原始结构供审计和导出适配。

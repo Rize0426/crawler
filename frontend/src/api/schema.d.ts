@@ -971,9 +971,11 @@ export interface components {
             brand_id?: components["schemas"]["SourceField_str_"];
             dangerous_goods_code?: components["schemas"]["SourceField_int_"];
             weight?: components["schemas"]["SourceField_float_"];
-            package_length?: components["schemas"]["SourceField_float_"];
-            package_width?: components["schemas"]["SourceField_float_"];
-            package_height?: components["schemas"]["SourceField_float_"];
+            product_length?: components["schemas"]["SourceField_float_"];
+            product_width?: components["schemas"]["SourceField_float_"];
+            product_height?: components["schemas"]["SourceField_float_"];
+            /** Component Colors */
+            component_colors?: string[];
             size_template_id?: components["schemas"]["SourceField_str_"];
             listing?: components["schemas"]["ListingDraft-Input"];
             /** Form Data */
@@ -1030,9 +1032,11 @@ export interface components {
             brand_id?: components["schemas"]["SourceField_str_"];
             dangerous_goods_code?: components["schemas"]["SourceField_int_"];
             weight?: components["schemas"]["SourceField_float_"];
-            package_length?: components["schemas"]["SourceField_float_"];
-            package_width?: components["schemas"]["SourceField_float_"];
-            package_height?: components["schemas"]["SourceField_float_"];
+            product_length?: components["schemas"]["SourceField_float_"];
+            product_width?: components["schemas"]["SourceField_float_"];
+            product_height?: components["schemas"]["SourceField_float_"];
+            /** Component Colors */
+            component_colors?: string[];
             size_template_id?: components["schemas"]["SourceField_str_"];
             listing?: components["schemas"]["ListingDraft-Output"];
             /** Form Data */

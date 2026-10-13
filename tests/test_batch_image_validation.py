@@ -80,7 +80,7 @@ class BatchImageValidationTests(unittest.TestCase):
         listing = {"title": "A Valid Product Title", "bullet_points": [], "description": ""}
         facts = {
             "spu": "SPU-1", "category_id": "1", "weight_kg": 1,
-            "package_dimensions_cm": "1x1x1", "brand_id": "1", "dangerous_goods_code": 1,
+            "product_dimensions_cm": "1x1x1", "brand_id": "1", "dangerous_goods_code": 1,
             "skus": [{
                 "id": "sku-1", "sku": "SKU-1", "spec_1": "size:Small", "spec_2": "",
                 "spec_3": "", "price": 10, "inventory": 1, "upload_sku_image": False,

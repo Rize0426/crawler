@@ -148,10 +148,10 @@ def product_rows(
             "category_id": _field_value(product.category_id),
             "main_image": assets.main,
             "weight_kg": _field_value(product.weight),
-            "package_dimensions_cm": "x".join(str(value or "") for value in (
-                _millimeters_to_centimeters(_field_value(product.package_length)),
-                _millimeters_to_centimeters(_field_value(product.package_width)),
-                _millimeters_to_centimeters(_field_value(product.package_height)),
+            "product_dimensions_cm": "x".join(str(value or "") for value in (
+                _millimeters_to_centimeters(_field_value(product.product_length)),
+                _millimeters_to_centimeters(_field_value(product.product_width)),
+                _millimeters_to_centimeters(_field_value(product.product_height)),
             )),
             "spec_1": spec_values[1],
             "spec_1_image": written_spec_images[1],
@@ -174,7 +174,7 @@ def product_rows(
             ),
         }
         required = {
-            "spu", "title", "category_id", "main_image", "weight_kg", "package_dimensions_cm",
+            "spu", "title", "category_id", "main_image", "weight_kg", "product_dimensions_cm",
             "sku", "price", "inventory", "carousel_images", "detail_images",
             "brand_id", "dangerous_goods_code",
         }

@@ -9,6 +9,101 @@ from typing import Any
 from app.http_client import http_json
 from app.models import Product
 
+
+_PACKAGE_DIMENSION_PATTERN = re.compile(
+    r"(?:package|packaging|shipping|carton|包装|包裹|外箱|运输)"
+    r".{0,24}(?:dimensions?|size|length|width|height|尺寸|长度|宽度|高度)",
+    re.I | re.S,
+)
+_COLOR_CHOICE_PATTERNS = (
+    re.compile(r"(?:choose|select|pick)\s+(?:a\s+)?(?:color|colour|colorway)", re.I),
+    re.compile(r"(?:available|offered|comes?)\s+in\s+(?:\w+\s+){0,3}(?:colors?|colours?|colorways?)", re.I),
+    re.compile(r"(?:colors?|colours?|colorways?)\s+(?:available|to choose|options?)", re.I),
+    re.compile(r"(?:选择|可选|任选|挑选).{0,8}(?:颜色|配色)", re.S),
+    re.compile(r"(?:颜色|配色).{0,8}(?:可选|任选|供选择|选项)", re.S),
+    re.compile(r"提供.{0,8}(?:种|款)?(?:颜色|配色)", re.S),
+)
+_FIXED_COLOR_COMBINATION_PATTERN = re.compile(
+    r"(?:fixed|single).{0,80}(?:combination|composition)"
+    r"|(?:composed|made up)\s+of.{0,40}(?:colors?|colours?)"
+    r"|color[- ]blocked|multicolou?r|组成色|固定配色|颜色组合|配色组合|拼色",
+    re.I | re.S,
+)
+
+
+def _listing_text(listing: dict[str, Any]) -> str:
+    """只汇总面向消费者的文案字段，供语义合同检查。"""
+
+    values = [listing.get("title"), listing.get("description")]
+    values.extend(listing.get("bullet_points") or [])
+    return "\n".join(str(value) for value in values if value not in (None, ""))
+
+
+def generation_contract_violations(
+    listing: dict[str, Any], generation_facts: dict[str, Any] | None = None,
+) -> list[str]:
+    """校验生成结构和文案没有把商品尺寸/组成色改写成包装或可选变体。"""
+
+    facts = generation_facts or {}
+    colors = [str(value).strip() for value in facts.get("component_colors", []) if str(value).strip()]
+    single_sku_fixed_colors = int(facts.get("sku_count") or 0) == 1 and bool(colors)
+    violations: list[str] = []
+
+    def inspect(value: Any, path: str = "") -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                normalized = re.sub(r"[^a-z0-9]+", "_", str(key).lower()).strip("_")
+                item_path = f"{path}.{key}" if path else str(key)
+                if normalized in {
+                    "package_dimensions", "packaging_dimensions", "shipping_dimensions", "carton_dimensions",
+                    "package_length", "package_width", "package_height",
+                }:
+                    violations.append(f"{item_path} 生成了无来源的包装/运输尺寸")
+                if single_sku_fixed_colors and normalized in {
+                    "color_options", "colour_options", "available_colors", "available_colours",
+                    "color_variants", "colour_variants", "variants",
+                } and item not in (None, "", [], {}):
+                    violations.append(f"{item_path} 把固定组成色转换成了可选颜色或变体")
+                if single_sku_fixed_colors and normalized == "skus" and isinstance(item, list) and len(item) != 1:
+                    violations.append(f"{item_path} 为单一 SKU 生成了额外 SKU")
+                inspect(item, item_path)
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                inspect(item, f"{path}.{index}" if path else str(index))
+
+    inspect(listing)
+    copy = _listing_text(listing)
+    if _PACKAGE_DIMENSION_PATTERN.search(copy):
+        violations.append("文案将商品本体尺寸表述为包装、外箱或运输尺寸")
+    if single_sku_fixed_colors and any(pattern.search(copy) for pattern in _COLOR_CHOICE_PATTERNS):
+        violations.append("文案暗示消费者可以选择颜色或配色")
+    if single_sku_fixed_colors:
+        lowered = copy.casefold()
+        missing_colors = [color for color in colors if color.casefold() not in lowered]
+        if all(color.isascii() for color in colors) and missing_colors:
+            violations.append("文案未完整描述组成色：" + "、".join(missing_colors))
+        if not _FIXED_COLOR_COMBINATION_PATTERN.search(copy):
+            violations.append("文案未明确说明这些颜色属于同一商品的固定组合")
+    return list(dict.fromkeys(violations))
+
+
+def generation_contract_text(generation_facts: dict[str, Any] | None = None) -> str:
+    """把稳定事实写入模型合同；字段缺失时仍禁止凭空生成包装尺寸。"""
+
+    facts = generation_facts or {}
+    colors = [str(value).strip() for value in facts.get("component_colors", []) if str(value).strip()]
+    lines = [
+        "Dimensions: form dimensions describe the product itself, not packaging, carton, or shipping dimensions.",
+        "Do not infer or generate packaging dimensions when no independent packaging dimensions were supplied.",
+    ]
+    if int(facts.get("sku_count") or 0) == 1 and colors:
+        lines.extend((
+            "Color and SKU: this product has exactly one SKU.",
+            f"The fixed product is composed of these colors: {', '.join(colors)}.",
+            "Describe them only as one fixed color combination. Do not create color options, selectable colorways, variants, extra SKUs, or instructions to choose a color.",
+        ))
+    return "\n".join(f"- {line}" for line in lines)
+
 def extract_json_object(text: str) -> dict[str, Any] | None:
     """从普通文本或代码块形式的模型响应中提取 JSON 对象。"""
 
@@ -43,7 +138,8 @@ def listing_fallback(seed: dict[str, str]) -> dict[str, Any]:
 
 
 def optimize_listing(
-    config: dict[str, str], seed: dict[str, str], asset_guide: str, top_products: list[Product]
+    config: dict[str, str], seed: dict[str, str], asset_guide: str, top_products: list[Product],
+    generation_facts: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """生成原创 Listing 文案，并返回服务调用审计信息。"""
 
@@ -98,40 +194,61 @@ Confirmed asset guide:
 
 Current public-signal Top 10 detail references:
 {json.dumps(references, ensure_ascii=False)}
+
+Mandatory generation contract:
+{generation_contract_text(generation_facts)}
 """
     attempts: list[dict[str, Any]] = []
     for route in routes:
         model = route["model"]
         try:
-            response = http_json(
-                f"{route['base_url']}/chat/completions",
-                payload={
-                    "model": model,
-                    "messages": [
-                        {"role": "system", "content": "Return one valid JSON object only."},
-                        {"role": "user", "content": prompt},
-                    ],
-                    "temperature": 0.25,
-                },
-                api_key=route["api_key"],
-                timeout=240,
-            )
-            content = response["choices"][0]["message"]["content"]
-            parsed = extract_json_object(content)
-            if not parsed or not isinstance(parsed.get("bullet_points"), list):
-                raise RuntimeError("Text model did not return the required JSON structure")
-            if len(parsed["bullet_points"]) != 5:
-                raise RuntimeError("Text model did not return exactly five bullet points")
-            attempts.append({"channel": route["channel"], "model": model, "ok": True})
-            return parsed, {
-                "ok": True,
-                "endpoint": "/chat/completions",
-                "channel": route["channel"],
-                "model": response.get("model", model),
-                "response_id": response.get("id"),
-                "attempts": attempts,
-                "fallback": False,
-            }
+            messages = [
+                {"role": "system", "content": "Return one valid JSON object only."},
+                {"role": "user", "content": prompt},
+            ]
+            for contract_attempt in range(2):
+                response = http_json(
+                    f"{route['base_url']}/chat/completions",
+                    payload={
+                        "model": model,
+                        "messages": messages,
+                        "temperature": 0.25,
+                    },
+                    api_key=route["api_key"],
+                    timeout=240,
+                )
+                content = response["choices"][0]["message"]["content"]
+                parsed = extract_json_object(content)
+                if not parsed or not isinstance(parsed.get("bullet_points"), list):
+                    raise RuntimeError("Text model did not return the required JSON structure")
+                if len(parsed["bullet_points"]) != 5:
+                    raise RuntimeError("Text model did not return exactly five bullet points")
+                violations = generation_contract_violations(parsed, generation_facts)
+                if not violations:
+                    attempts.append({
+                        "channel": route["channel"], "model": model, "ok": True,
+                        "contract_correction": bool(contract_attempt),
+                    })
+                    return parsed, {
+                        "ok": True,
+                        "endpoint": "/chat/completions",
+                        "channel": route["channel"],
+                        "model": response.get("model", model),
+                        "response_id": response.get("id"),
+                        "attempts": attempts,
+                        "fallback": False,
+                        "contract_valid": True,
+                        "contract_corrections": contract_attempt,
+                    }
+                if contract_attempt == 1:
+                    raise RuntimeError("Generation contract failed after correction: " + "; ".join(violations))
+                messages.extend((
+                    {"role": "assistant", "content": content},
+                    {"role": "user", "content": (
+                        "The JSON violates the mandatory generation contract. Correct it and return the full JSON only. "
+                        "Violations: " + "; ".join(violations)
+                    )},
+                ))
         except Exception as error:
             attempts.append({
                 "channel": route["channel"], "model": model,

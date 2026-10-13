@@ -80,9 +80,9 @@ class BatchFormRunTests(unittest.TestCase):
         draft = ProductDraft(batch_id=batch.id, status=product_status, version=version)
         draft.title.value = "Current Form Product"
         draft.listing.english_title.value = "Current Form Listing"
-        draft.package_length.value = 125
-        draft.package_width.value = 80
-        draft.package_height.value = 40
+        draft.product_length.value = 125
+        draft.product_width.value = 80
+        draft.product_height.value = 40
         record = SimpleNamespace(
             id=draft.id, batch_id=batch.id, version=version, status=product_status,
             draft=draft.model_dump(mode="json"), assets=[], skus=[], spu=None,
@@ -99,6 +99,26 @@ class BatchFormRunTests(unittest.TestCase):
         )
         for query in queries:
             self.assertIsNotNone(query._for_update_arg)
+
+    def test_product_dimensions_and_fixed_component_colors_are_preserved_as_one_sku(self) -> None:
+        product = ProductDraft()
+        product.product_length.value = 120
+        product.product_width.value = 80
+        product.product_height.value = 40
+        product.skus[0].sku.value = "SKU-ONE"
+        product.component_colors = ["A", "B", "C", "D"]
+        with tempfile.TemporaryDirectory() as directory:
+            context = context_from_product(product, Path(directory))
+            facts = json.loads(context.product_facts_path.read_text(encoding="utf-8"))
+            self.assertEqual(facts["sku_count"], 1)
+            self.assertEqual(facts["component_colors"], ["A", "B", "C", "D"])
+            self.assertEqual(
+                facts["specification_copy"],
+                "商品长度：120 mm\n商品宽度：80 mm\n商品高度：40 mm",
+            )
+            self.assertIn("商品采用 A、B、C、D 四种颜色组合。", facts["generation_product_copy"])
+            self.assertIn("不得将组成色转换为颜色选项", facts["generation_contract"])
+            self.assertNotIn("package_dimensions", facts)
 
     def test_patch_rejects_active_batches_and_products_without_mutating_form(self) -> None:
         """队列后与各执行阶段保存都被拒绝，不增加版本、不改变草稿。"""
@@ -188,7 +208,7 @@ class BatchFormRunTests(unittest.TestCase):
             previous = draft.model_copy(deep=True)
             previous.version = 1
             previous.listing.english_title.value = "Stale Listing"
-            previous.package_length.value = 999
+            previous.product_length.value = 999
             context_from_product(previous, output, image_text_language="zh-CN")
             snapshot_calls = []
 
@@ -225,7 +245,7 @@ class BatchFormRunTests(unittest.TestCase):
         self.assertEqual(frozen["image_text_language"], "en")
         self.assertIn("Current Form Listing", frozen["generation_product_copy"])
         self.assertNotIn("Stale", frozen["generation_product_copy"])
-        self.assertEqual(frozen["specification_copy"], "包装长度：125 mm\n包装宽度：80 mm\n包装高度：40 mm")
+        self.assertEqual(frozen["specification_copy"], "商品长度：125 mm\n商品宽度：80 mm\n商品高度：40 mm")
         self.assertEqual(after_copy["generation_product_copy"], frozen["generation_product_copy"])
         self.assertEqual(record.status, "queued")
         self.assertEqual(record.version, 2)
@@ -371,9 +391,9 @@ class ContractTests(unittest.TestCase):
         product.category_id.value = "100000"
         product.brand_id.value = "brand"
         product.weight.value = 1
-        product.package_length.value = 10
-        product.package_width.value = 20
-        product.package_height.value = 30
+        product.product_length.value = 10
+        product.product_width.value = 20
+        product.product_height.value = 30
         product.assets = [InputAsset(
             role="main", path="main.jpg", filename="main.jpg", mime_type="image/jpeg",
             width=100, height=100, sha256="b" * 64,
@@ -1072,15 +1092,29 @@ english organizer search
     def test_json_dimensions_require_unit_and_normalize_to_mm(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "facts.json"
-            path.write_text('{"package_length":12.5,"package_width":2,"package_height":3}', encoding="utf-8")
+            path.write_text('{"product_length":12.5,"product_width":2,"product_height":3}', encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "DIMENSION_UNIT_REQUIRED"):
                 from app.importers import import_json
                 import_json(path)
-            path.write_text('{"dimension_unit":"cm","package_length":12.5,"package_width":2,"package_height":3}', encoding="utf-8")
+            path.write_text('{"dimension_unit":"cm","product_length":12.5,"product_width":2,"product_height":3}', encoding="utf-8")
             from app.importers import import_json
             product = import_json(path)
-            self.assertEqual(product.package_length.value, 125)
-            self.assertEqual(product.package_width.value, 20)
+            self.assertEqual(product.product_length.value, 125)
+            self.assertEqual(product.product_width.value, 20)
+
+    def test_json_colors_are_component_colors_without_expanding_skus(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "facts.json"
+            path.write_text(
+                '{"colors":["A","B","C","D"],"skus":[{"sku":"SKU-ONE"}]}',
+                encoding="utf-8",
+            )
+            from app.importers import import_json
+            product = import_json(path)
+            self.assertEqual(product.component_colors, ["A", "B", "C", "D"])
+            self.assertEqual(len(product.skus), 1)
+            self.assertEqual(product.skus[0].sku.value, "SKU-ONE")
+            self.assertIsNone(product.skus[0].spec_1.value)
 
     def test_manual_value_is_not_overwritten(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

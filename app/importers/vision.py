@@ -38,7 +38,10 @@ _FORM_FIELD_ALIASES = {
     "brand": ("brand", "brand_name", "品牌"),
     "model": ("model", "model_number", "型号", "款号"),
     "weight": ("weight", "重量"),
-    "package_dimensions": ("package_dimensions", "包装尺寸", "包裹尺寸"),
+    "product_dimensions": ("product_dimensions", "商品尺寸", "产品尺寸", "本体尺寸", "尺寸"),
+    "component_colors": (
+        "component_colors", "colors", "colours", "商品配色", "组成色", "固定配色", "颜色", "配色",
+    ),
     "sku": ("sku", "SKU", "货号"),
     "price": ("price", "价格", "售价"),
     "inventory": ("inventory", "stock", "库存"),
@@ -222,7 +225,8 @@ def _analysis_prompt(image_names: list[str], txt_text: str, sku_candidates: list
         "dimension_evidence_text 必须逐字抄录图片中可见的尺寸证据（包括数值和 mm/cm/in/inch/毫米/厘米/英寸等单位；"
         "尺码表单位在表头时连同表头一起抄录），禁止概括、翻译或补写；没有这类原文证据时必须返回空字符串并将类型设为 none。"
         "商品表单字段必须放在 form_data 中，键名使用 product_name、category、specifications、"
-        "material、selling_points、description、core_keyword；缺失字段返回空字符串或空数组。"
+        "material、selling_points、description、core_keyword、product_dimensions、component_colors；"
+        "component_colors 是同一商品的固定组成色数组，绝不能据此新增 SKU、规格或颜色选项；缺失字段返回空字符串或空数组。"
         "form_data 中所有文本必须逐字保留图片或 TXT 的原始语言，中文保持中文、英文保持英文；"
         "禁止翻译、润色、扩写或为了匹配发布平台而改写，发布模板会在后续独立转换。"
         "如果 TXT 同时包含 Amazon listing asset guide、Image order suggestion 或交付文件说明，"
@@ -236,7 +240,8 @@ def _analysis_prompt(image_names: list[str], txt_text: str, sku_candidates: list
         '"dimension_evidence_type":"none","dimension_evidence_text":"",'
         '"white_background":true,"front_view":true,"confidence":0.0}],'
         '"form_data":{"product_name":"","category":"","specifications":"",'
-        '"material":"","selling_points":[],"description":"","core_keyword":""},'
+        '"material":"","selling_points":[],"description":"","core_keyword":"",'
+        '"product_dimensions":"","component_colors":[]},'
         '"warnings":[]}。\n'
         f"SKU 候选（只能原样返回）：{json.dumps(sku_candidates, ensure_ascii=False)}\n"
         f"输入图片（按序号）：{names}\n"
@@ -272,11 +277,12 @@ def _normalize_form_data(value: Any, txt_text: str = "") -> dict[str, Any]:
     normalized: dict[str, Any] = {}
     for field, aliases in _FORM_FIELD_ALIASES.items():
         item = next((raw.get(alias) for alias in aliases if alias in raw), None)
-        if field == "selling_points":
+        if field in {"selling_points", "component_colors"}:
             if isinstance(item, list):
                 normalized[field] = [str(entry).strip() for entry in item if str(entry).strip()]
             elif isinstance(item, str) and item.strip():
-                normalized[field] = [line.strip() for line in re.split(r"[\n;；|]", item) if line.strip()]
+                separator = r"[,，、;；|\n]" if field == "component_colors" else r"[\n;；|]"
+                normalized[field] = [line.strip() for line in re.split(separator, item) if line.strip()]
             else:
                 normalized[field] = []
             continue

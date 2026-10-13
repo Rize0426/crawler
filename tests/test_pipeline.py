@@ -549,6 +549,32 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertEqual(request.call_args_list[1].args[0], "https://alternate.example/v1/chat/completions")
         self.assertEqual(request.call_args_list[1].kwargs["api_key"], "alternate-key")
 
+    def test_generation_contract_retries_fixed_component_colors_without_new_sku(self) -> None:
+        config = {
+            "AIHUB_BASE_URL": "https://primary.example/v1",
+            "AIHUB_API_KEY": "primary-key",
+            "AIHUB_TEXT_MODEL": "gpt-primary",
+        }
+        seed = {
+            "title": "A Product With A Long Descriptive English Title",
+            "bullets": "One\nTwo\nThree\nFour\nFive",
+            "description": "Description", "search_terms": "search terms",
+        }
+        invalid = '{"title":"A Product With A Long Descriptive English Title","bullet_points":["Choose black or white","2","3","4","5"],"description":"Available colors: black and white","search_terms":"terms","variants":["black","white"]}'
+        valid = '{"title":"A Product With A Long Descriptive English Title","bullet_points":["Fixed blue red green yellow composition","2","3","4","5"],"description":"One fixed color combination","search_terms":"terms"}'
+        with patch.object(text_generation, "http_json", side_effect=[
+            {"id":"bad","choices":[{"message":{"content": invalid}}]},
+            {"id":"good","choices":[{"message":{"content": valid}}]},
+        ]) as request:
+            listing, meta = text_generation.optimize_listing(
+                config, seed, "guide", [],
+                {"sku_count": 1, "component_colors": ["blue", "red", "green", "yellow"]},
+            )
+        self.assertEqual(len(request.call_args_list), 2)
+        self.assertTrue(meta["contract_valid"])
+        self.assertEqual(meta["contract_corrections"], 1)
+        self.assertNotIn("variants", listing)
+
     def test_independent_image_api_prefers_edits_with_references(self) -> None:
         image_buffer = BytesIO()
         Image.new("RGB", (32, 32), "red").save(image_buffer, format="PNG")
@@ -908,7 +934,7 @@ class PipelineLogicTests(unittest.TestCase):
         listing = {"title": "Generic Product", "bullet_points": [], "description": "Description"}
         facts = {
             "spu": "SPU-1", "category_id": "100", "weight_kg": 1,
-            "package_dimensions_cm": "1x2x3", "brand_id": "200", "dangerous_goods_code": 0,
+            "product_dimensions_cm": "1x2x3", "brand_id": "200", "dangerous_goods_code": 0,
             "skus": [
                 {
                     "id": "sku-selected", "sku": "SKU-SELECTED", "price": 10, "inventory": 1,
@@ -989,9 +1015,9 @@ class PipelineLogicTests(unittest.TestCase):
         product.listing.description.value = "Confirmed description"
         product.listing.search_terms.value = "confirmed search"
         product.core_keyword.value = "Old core keyword"
-        product.package_length.value = 125
-        product.package_width.value = 80
-        product.package_height.value = 40
+        product.product_length.value = 125
+        product.product_width.value = 80
+        product.product_height.value = 40
         product.listing.raw_text = "Title: Old Source Title\nLength: 999 mm\nLayer height: 0.20 mm"
         product.form_data["specifications"] = "Old imported dimensions: 999 mm"
 
@@ -1004,22 +1030,22 @@ class PipelineLogicTests(unittest.TestCase):
             product.title.value = "Optimized Product"
             product.listing.english_title.value = "Optimized Listing Title"
             product.listing.bullet_points[0].value = "Optimized benefit"
-            product.package_length.value = 150
+            product.product_length.value = 150
             same_version = context_from_product(product, output_dir)
             same_facts = json.loads(same_version.product_facts_path.read_text(encoding="utf-8"))
             self.assertEqual(same_facts["generation_product_copy"], initial["generation_product_copy"])
             self.assertEqual(same_facts["specification_copy"], initial["specification_copy"])
             self.assertEqual(same_version.seed_listing_path.read_text(encoding="utf-8"), seed)
-            self.assertEqual(same_facts["package_dimensions_cm"], "15x8x4")
+            self.assertEqual(same_facts["product_dimensions_cm"], "15x8x4")
 
             product.version = 2
             product.title.value = "Current Form Product"
             product.listing.english_title.value = "Current Form Listing"
             product.listing.bullet_points[0].value = "Current form benefit"
             product.listing.search_terms.value = ""
-            product.package_length.value = 250
-            product.package_width.value = 90
-            product.package_height.value = 50
+            product.product_length.value = 250
+            product.product_width.value = 90
+            product.product_height.value = 50
             refreshed = context_from_product(product, output_dir)
             current = json.loads(refreshed.product_facts_path.read_text(encoding="utf-8"))
             self.assertEqual(current["generation_input_version"], 2)
@@ -1028,7 +1054,7 @@ class PipelineLogicTests(unittest.TestCase):
             self.assertIn("Current form benefit", current["generation_product_copy"])
             self.assertNotIn("Confirmed Listing Title", current["generation_product_copy"])
             self.assertNotIn("Old core keyword", current["generation_product_copy"])
-            self.assertEqual(current["specification_copy"], "包装长度：250 mm\n包装宽度：90 mm\n包装高度：50 mm")
+            self.assertEqual(current["specification_copy"], "商品长度：250 mm\n商品宽度：90 mm\n商品高度：50 mm")
             self.assertEqual(refreshed.seed_listing_path.read_text(encoding="utf-8"), current["generation_product_copy"])
 
             product.version = 3
@@ -1037,9 +1063,9 @@ class PipelineLogicTests(unittest.TestCase):
             for bullet in product.listing.bullet_points:
                 bullet.value = ""
             product.listing.description.value = ""
-            product.package_length.value = None
-            product.package_width.value = None
-            product.package_height.value = None
+            product.product_length.value = None
+            product.product_width.value = None
+            product.product_height.value = None
             cleared = context_from_product(product, output_dir)
             empty = json.loads(cleared.product_facts_path.read_text(encoding="utf-8"))
 
@@ -1047,7 +1073,7 @@ class PipelineLogicTests(unittest.TestCase):
         for old_value in ("Old Source Title", "999", "0.20", "Old core keyword", "Current Form Listing"):
             self.assertNotIn(old_value, empty["generation_product_copy"])
         self.assertNotIn("999", initial["specification_copy"])
-        self.assertEqual(initial["specification_copy"], "包装长度：125 mm\n包装宽度：80 mm\n包装高度：40 mm")
+        self.assertEqual(initial["specification_copy"], "商品长度：125 mm\n商品宽度：80 mm\n商品高度：40 mm")
 
     def test_generation_input_refreshes_current_form_when_language_changes(self) -> None:
         """同版本切换图片语言也需按当前表单重建，不复用旧语言的文案或尺寸。"""
@@ -1055,7 +1081,7 @@ class PipelineLogicTests(unittest.TestCase):
         product = ProductDraft()
         product.title.value = "Initial Form Product"
         product.listing.english_title.value = "Initial Form Listing"
-        product.package_length.value = 125
+        product.product_length.value = 125
         with tempfile.TemporaryDirectory() as directory:
             output_dir = Path(directory) / "output"
             english = context_from_product(product, output_dir, image_text_language="en")
@@ -1063,7 +1089,7 @@ class PipelineLogicTests(unittest.TestCase):
 
             product.title.value = "当前表单商品"
             product.listing.english_title.value = "Current Form Listing"
-            product.package_length.value = 250
+            product.product_length.value = 250
             chinese = context_from_product(product, output_dir, image_text_language="zh-CN")
             facts = json.loads(chinese.product_facts_path.read_text(encoding="utf-8"))
 
@@ -1071,26 +1097,27 @@ class PipelineLogicTests(unittest.TestCase):
             self.assertEqual(facts["image_text_language"], "zh-CN")
             self.assertIn("当前表单商品", facts["generation_product_copy"])
             self.assertNotIn("Initial Form Listing", facts["generation_product_copy"])
-            self.assertEqual(facts["specification_copy"], "包装长度：250 mm")
+            self.assertEqual(facts["specification_copy"], "商品长度：250 mm")
             self.assertEqual(chinese.seed_listing_path.read_text(encoding="utf-8"), facts["generation_product_copy"])
             self.assertNotEqual(chinese.seed_listing_path.read_text(encoding="utf-8"), english_seed)
 
             product.title.value = "同一运行的优化商品名称"
-            product.package_length.value = 500
+            product.product_length.value = 500
             repeated = context_from_product(product, output_dir, image_text_language="zh-CN")
             frozen = json.loads(repeated.product_facts_path.read_text(encoding="utf-8"))
             self.assertEqual(frozen["generation_product_copy"], facts["generation_product_copy"])
             self.assertEqual(frozen["specification_copy"], facts["specification_copy"])
 
-    def test_image_stage_prefers_form_snapshot_and_sends_packaging_only_to_slot_four(self) -> None:
-        """实际保存的四槽提示词服从确认表单；包装标签仅送图四，空快照不回退旧 seed。"""
+    def test_image_stage_prefers_form_snapshot_and_sends_product_dimensions_only_to_slot_four(self) -> None:
+        """实际保存的四槽提示词服从确认表单；商品尺寸仅送图四，空快照不回退旧 seed。"""
 
         product = ProductDraft()
         product.title.value = "Current Form Product"
         product.listing.english_title.value = "Current Form Listing"
-        product.package_length.value = 125
-        product.package_width.value = 80
-        product.package_height.value = 40
+        product.product_length.value = 125
+        product.product_width.value = 80
+        product.product_height.value = 40
+        product.component_colors = ["Red", "Blue", "Green", "Yellow"]
         product.listing.raw_text = "Title: Old Source Title\nLength: 999 mm"
         product.form_data["specifications"] = "Old imported dimensions: 999 mm"
 
@@ -1112,13 +1139,15 @@ class PipelineLogicTests(unittest.TestCase):
                 self.assertIn("Current Form Listing", prompt)
                 self.assertNotIn("Stale Seed Title", prompt)
                 self.assertNotIn("999", prompt)
+                self.assertIn("当前商品仅有一个 SKU", prompt)
+                self.assertIn("Red、Blue、Green、Yellow", prompt)
                 if module["slot"] == "04_dimensions_specs":
-                    self.assertIn("包装长度：125 mm", prompt)
-                    self.assertIn("包装宽度：80 mm", prompt)
-                    self.assertIn("包装高度：40 mm", prompt)
+                    self.assertIn("商品长度：125 mm", prompt)
+                    self.assertIn("商品宽度：80 mm", prompt)
+                    self.assertIn("商品高度：40 mm", prompt)
                     self.assertIn("specification_copy", call.kwargs)
                 else:
-                    self.assertNotIn("包装长度：125 mm", prompt)
+                    self.assertNotIn("商品长度：125 mm", prompt)
                     self.assertNotIn("specification_copy", call.kwargs)
 
             facts = json.loads(context.product_facts_path.read_text(encoding="utf-8"))

@@ -35,8 +35,8 @@ function product(): ProductDraft {
   return {
     id: 'product-1', batch_id: 'batch-1', version: 1, status: 'draft',
     title: field('Original title'), spu: field('SPU-1'), core_keyword: field(),
-    category_id: field(), brand_id: field(), weight: field<number>(), package_length: field<number>(),
-    package_width: field<number>(), package_height: field<number>(), size_template_id: field(), dangerous_goods_code: field<number>(),
+    category_id: field(), brand_id: field(), weight: field<number>(), product_length: field<number>(),
+    product_width: field<number>(), product_height: field<number>(), component_colors: [], size_template_id: field(), dangerous_goods_code: field<number>(),
     listing: { english_title: field(), bullet_points: Array.from({ length: 5 }, () => field()),
       description: field(), search_terms: field(), raw_text: '', source_lines: {} },
     skus: [{ id: 'sku-1', sku: field('SKU-1'), spec_1: field(), spec_2: field(), spec_3: field(),

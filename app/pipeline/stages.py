@@ -378,7 +378,7 @@ def generate_copy(context: PipelineContext) -> StageResult:
     def handler(current: PipelineContext) -> tuple[dict[str, Any], list[ValidationIssue]]:
         from app.config import load_dotenv
         from app.export.templates import get_platform_template
-        from app.generation.text import listing_fallback, optimize_listing
+        from app.generation.text import generation_contract_violations, listing_fallback, optimize_listing
         from app.models import Product
         from app.seed import extract_seed_content
 
@@ -387,6 +387,7 @@ def generate_copy(context: PipelineContext) -> StageResult:
             current.seed_listing_path.read_text(encoding="utf-8-sig"), platform_template.copy_language,
         )
         top = [Product(**item) for item in json.loads((current.output_dir / "top10.json").read_text(encoding="utf-8"))]
+        generation_facts = json.loads(current.product_facts_path.read_text(encoding="utf-8-sig"))
         # TXT 已包含完整英文标题和五点时直接复用，避免再次调用全量文案模型。
         existing_title = str(seed.get("title") or "").strip()
         raw_bullets = str(seed.get("bullets") or "")
@@ -398,13 +399,19 @@ def generate_copy(context: PipelineContext) -> StageResult:
         if has_complete_copy:
             listing = listing_fallback(seed)
             meta = {"ok": True, "skipped": True, "reason": "source_copy_complete", "fallback": False}
+            source_violations = generation_contract_violations(listing, generation_facts)
+            if source_violations and not (current.service_options.skip_copy or current.service_options.offline):
+                listing, meta = optimize_listing(
+                    load_dotenv(Path(__file__).resolve().parents[2] / ".env"), seed,
+                    current.asset_guide_path.read_text(encoding="utf-8-sig"), top, generation_facts,
+                )
         elif current.service_options.skip_copy or current.service_options.offline:
             listing = listing_fallback(seed)
             meta = {"ok": False, "skipped": True, "fallback": True}
         else:
             listing, meta = optimize_listing(
                 load_dotenv(Path(__file__).resolve().parents[2] / ".env"), seed,
-                current.asset_guide_path.read_text(encoding="utf-8-sig"), top,
+                current.asset_guide_path.read_text(encoding="utf-8-sig"), top, generation_facts,
             )
         meta = {**meta, "template_key": platform_template.key, "target_language": platform_template.language}
         save_json(current.output_dir / "optimized_listing.json", listing)
@@ -414,6 +421,13 @@ def generate_copy(context: PipelineContext) -> StageResult:
             issues.append(ValidationIssue(
                 level=IssueLevel.ERROR, code="COPY_GENERATION_FAILED",
                 message=f"文案服务失败：{meta.get('error', '未知错误')}", product_id=current.product_id,
+            ))
+        contract_violations = generation_contract_violations(listing, generation_facts)
+        if contract_violations:
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR, code="COPY_CONTRACT_FAILED",
+                message="生成合同未通过：" + "；".join(contract_violations),
+                product_id=current.product_id, field="listing",
             ))
         return {"listing": listing, "meta": meta}, issues
 
@@ -488,7 +502,7 @@ def generate_images(context: PipelineContext) -> StageResult:
         results: list[dict[str, Any]] = []
         issues: list[ValidationIssue] = []
         for module in modules:
-            # 当前确认表单的包装尺寸仅补充图四，不用它推断商品本体尺寸线。
+            # 当前确认表单的商品尺寸仅补充图四，且不得被解释为包装尺寸。
             specification_options = (
                 {"specification_copy": specification_copy}
                 if module["slot"] == "04_dimensions_specs" else {}
@@ -496,6 +510,8 @@ def generate_images(context: PipelineContext) -> StageResult:
             prompt = image_prompt(
                 module, product_copy, template, current.image_text_language,
                 external_reference_count=len(reference_paths),
+                component_colors=facts.get("component_colors"),
+                sku_count=facts.get("sku_count"),
                 **specification_options,
             )
             (prompt_dir / f"{module['slot']}.txt").write_text(prompt, encoding="utf-8")

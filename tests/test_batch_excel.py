@@ -24,9 +24,9 @@ def complete_product(product) -> None:
     product.category_id.value = "100"
     product.brand_id.value = "200"
     product.weight.value = 1.2
-    product.package_length.value = 10
-    product.package_width.value = 20
-    product.package_height.value = 30
+    product.product_length.value = 10
+    product.product_width.value = 20
+    product.product_height.value = 30
     product.dangerous_goods_code.value = 0
     for sku in product.skus:
         sku.price.value = 19.9
@@ -119,19 +119,19 @@ class BatchExcelTests(unittest.TestCase):
         self.assertEqual(rows[0]["carousel_images"], "https://cdn.example/feature.jpg,https://cdn.example/detail.jpg")
         self.assertEqual(rows[0]["detail_images"], "https://cdn.example/feature.jpg,https://cdn.example/detail.jpg")
 
-    def test_package_dimensions_convert_mm_to_cm_without_float_noise(self) -> None:
+    def test_product_dimensions_convert_mm_to_cm_without_float_noise(self) -> None:
         batch = Batch.model_validate_json((FIXTURES / "single_product_single_sku.json").read_text(encoding="utf-8"))
         product = batch.products[0]
         complete_product(product)
-        product.package_length.value = 1
-        product.package_width.value = 125
-        product.package_height.value = 30
+        product.product_length.value = 1
+        product.product_width.value = 125
+        product.product_height.value = 30
         assets = VerifiedAssetUrls(
             main="https://cdn.example/main.jpg", sku="https://cdn.example/sku.jpg",
             carousel=("https://cdn.example/carousel.jpg",), details=("https://cdn.example/detail.jpg",), verified=True,
         )
         rows, _ = product_rows(product, assets, first_excel_row=3)
-        self.assertEqual(rows[0]["package_dimensions_cm"], "0.1x12.5x3")
+        self.assertEqual(rows[0]["product_dimensions_cm"], "0.1x12.5x3")
 
     def test_variant_images_are_mapped_per_sku_without_cross_talk(self) -> None:
         batch = Batch.model_validate_json((FIXTURES / "three_products_four_skus.json").read_text(encoding="utf-8"))
