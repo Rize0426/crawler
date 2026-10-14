@@ -175,9 +175,10 @@ class ImageWorkerTimeoutTests(unittest.TestCase):
             generate_detail.assert_not_called()
 
     def test_actor_time_limit_exceeds_default_ten_minutes(self) -> None:
-        from app.worker.actors import run_single_image_job
+        from app.worker.actors import run_product, run_single_image_job
 
         self.assertEqual(run_single_image_job.options["time_limit"], 90 * 60 * 1000)
+        self.assertEqual(run_product.options["time_limit"], 90 * 60 * 1000)
 
     def test_second_detail_timeout_preserves_completed_images_and_marks_slot(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

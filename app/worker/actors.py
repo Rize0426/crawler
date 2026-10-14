@@ -17,6 +17,7 @@ from pathlib import Path
 from uuid import UUID
 
 import dramatiq
+from dramatiq.middleware.time_limit import TimeLimitExceeded
 from sqlalchemy import delete, select, text
 
 from app.db.models import (
@@ -727,6 +728,7 @@ def _export_finished_batch(db, batch: BatchRecord) -> set[str] | None:
 @dramatiq.actor(
     queue_name="pipeline", max_retries=3, min_backoff=5000, max_backoff=60000,
     throws=(PermanentPipelineError,),
+    time_limit=90 * 60 * 1000,
 )
 def run_product(product_id: str) -> None:
     """按阶段推进单个商品；成功记录存在时直接复用。"""
@@ -839,6 +841,32 @@ def run_product(product_id: str) -> None:
                 attempt_record.status = "succeeded"
                 attempt_record.lease_expires_at = None
                 db.commit()
+        except TimeLimitExceeded:
+            # Dramatiq 的时限异常继承 BaseException，不会进入普通异常分支。显式
+            # 回写并释放 advisory lock，确保中断后的消息能够从当前阶段重试。
+            message = "商品流水线超过 worker 执行时限，已从当前阶段重新排队"
+            if step is not None and step.status == "running":
+                step.status = "failed"
+                step.error_code = "PIPELINE_WORKER_TIME_LIMIT"
+                step.error_message = message
+                step.finished_at = _utc_now()
+            if attempt_record is not None and attempt_record.status == "running":
+                attempt_record.status = "failed"
+                attempt_record.lease_expires_at = None
+                attempt_record.error = {"type": "PIPELINE_WORKER_TIME_LIMIT", "message": message}
+            product.status = ProductStatus.QUEUED.value
+            draft = ProductDraft.model_validate(product.draft)
+            draft.status = ProductStatus.QUEUED
+            draft.last_error = message
+            product.draft = draft.model_dump(mode="json")
+            if batch:
+                statuses = [ProductStatus(value) for value in db.scalars(
+                    select(ProductRecord.status).where(ProductRecord.batch_id == batch.id)
+                ).all()]
+                batch.status = aggregate_batch_status(statuses).value
+            db.commit()
+            release_product_lock()
+            raise
         except VisionRateLimited as error:
             # 限流不能让商品变成永久失败；下次 worker 扫描会从当前阶段恢复。
             if step is not None:
