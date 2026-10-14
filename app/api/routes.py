@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import shutil
+from dataclasses import replace
 from mimetypes import guess_type
 from pathlib import Path
 from typing import Annotated, Any
@@ -20,8 +21,8 @@ from sqlalchemy.orm import Session, selectinload
 from app.api.dependencies import current_user_id
 from app.api.schemas import (
     BatchCreate, BatchDetail, BatchRunRequest, BatchSummary, BulkUpdateRequest,
-    ManagedFileResponse, MessageResponse, ProductPatch, SingleImageJobResponse,
-    SingleImageRetryRequest, ValidationResponse,
+    GeneratedImagesResponse, ManagedFileResponse, MessageResponse, PlatformTemplateResponse,
+    ProductPatch, SingleImageJobResponse, SingleImageRetryRequest, ValidationResponse,
 )
 from app.api.service import batch_detail, batch_summaries, product_from_record, refresh_batch_status, sync_product_children
 from app.api.validation import validate_product
@@ -193,6 +194,8 @@ def list_single_image_jobs(db: Db, user_id: User) -> list[SingleImageJobResponse
 @router.post("/batches", response_model=BatchSummary, status_code=201)
 def create_batch(payload: BatchCreate, db: Db, user_id: User) -> BatchSummary:
     template = get_platform_template(payload.template_key)
+    if template.copy_language == ImageTextLanguage.ZH_CN and payload.image_text_language != ImageTextLanguage.ZH_CN:
+        raise HTTPException(status_code=422, detail="抖音妙手模板 v1 固定使用中文图片文案")
     record = BatchRecord(
         name=payload.name, owner_id=user_id, platform=template.platform,
         marketplace=template.marketplace, language=template.language,
@@ -212,16 +215,25 @@ def create_batch(payload: BatchCreate, db: Db, user_id: User) -> BatchSummary:
     )
 
 
-@router.get("/platform-templates")
-def list_platform_templates(user_id: User) -> list[dict[str, str]]:
+@router.get("/platform-templates", response_model=list[PlatformTemplateResponse])
+def list_platform_templates(user_id: User) -> list[PlatformTemplateResponse]:
     """向新建批次页面提供唯一可信的模板选项。"""
 
     return [
-        {
-            "key": item.key, "label": item.label, "platform": item.platform,
-            "marketplace": item.marketplace, "language": item.language,
-            "rules_summary": item.rules_summary,
-        }
+        PlatformTemplateResponse(
+            key=item.key, label=item.label, platform=item.platform,
+            marketplace=item.marketplace, language=item.language,
+            rules_summary=item.rules_summary,
+            form_profile=item.form_profile,
+            title_label=item.title_label,
+            title_min_length=item.title_min_length,
+            title_max_length=item.title_max_length,
+            title_language=item.title_language,
+            spec_format=item.spec_format,
+            spec_required=item.spec_required,
+            image_profile=item.image_profile,
+            export_profile=item.export_profile,
+        )
         for item in TEMPLATES.values()
     ]
 
@@ -547,13 +559,40 @@ def upload_import(
     return {"import_ids": created, "status": "pending"}
 
 
-def _import_payload(record: ImportRecord) -> dict[str, object]:
+def _template_import_summary(summary: dict[str, object], template_key: str) -> dict[str, object]:
+    """读取旧导入记录时按当前模板收口字段名称与必填范围。"""
+
+    template = get_platform_template(template_key)
+    normalized = dict(summary)
+    if template.form_profile != "miaoshou-v1":
+        return normalized
+    label_map = {
+        "spu": "商品ID", "SPU": "商品ID",
+        "商品标题": "中文商品标题", "英文标题": "中文商品标题",
+        "SKU": "SKU编码", "价格": "SKU价格", "库存": "SKU库存",
+    }
+    allowed = {"商品ID", "中文商品标题", "SKU编码", "SKU价格", "SKU库存"}
+    for field_key in ("detected_fields", "missing_fields"):
+        fields = normalized.get(field_key)
+        if not isinstance(fields, list):
+            continue
+        output: list[str] = []
+        for field in fields:
+            label = label_map.get(str(field), str(field))
+            if label in allowed and label not in output:
+                output.append(label)
+        normalized[field_key] = output
+    return normalized
+
+
+def _import_payload(record: ImportRecord, template_key: str = "amazon-us-v1") -> dict[str, object]:
     """统一导入记录的前端响应，避免详情与列表口径漂移。"""
 
     return {
         "id": record.id, "status": record.status, "kind": record.kind,
         "filename": record.original_name, "error_code": record.error_code,
-        "error_message": record.error_message, "summary": record.summary or {},
+        "error_message": record.error_message,
+        "summary": _template_import_summary(record.summary or {}, template_key),
         "created_at": record.created_at, "updated_at": record.updated_at,
     }
 
@@ -562,20 +601,20 @@ def _import_payload(record: ImportRecord) -> dict[str, object]:
 def list_imports(batch_id: UUID, db: Db, user_id: User) -> list[dict[str, object]]:
     """列出批次全部解析任务，供页面持续展示成功、失败和待补字段。"""
 
-    _owned_batch(db, batch_id, user_id)
+    batch = _owned_batch(db, batch_id, user_id)
     records = db.scalars(
         select(ImportRecord).where(ImportRecord.batch_id == batch_id).order_by(ImportRecord.created_at.desc())
     ).all()
-    return [_import_payload(record) for record in records]
+    return [_import_payload(record, batch.template_key) for record in records]
 
 
 @router.get("/batches/{batch_id}/imports/{import_id}")
 def get_import(batch_id: UUID, import_id: UUID, db: Db, user_id: User) -> dict[str, object]:
-    _owned_batch(db, batch_id, user_id)
+    batch = _owned_batch(db, batch_id, user_id)
     record = db.scalar(select(ImportRecord).where(ImportRecord.id == import_id, ImportRecord.batch_id == batch_id))
     if not record:
         raise HTTPException(status_code=404, detail="导入记录不存在")
-    return _import_payload(record)
+    return _import_payload(record, batch.template_key)
 
 
 @router.delete("/batches/{batch_id}/imports/{import_id}", response_model=MessageResponse)
@@ -751,13 +790,18 @@ def recover_jobs(user_id: User) -> MessageResponse:
 @router.get("/batches/{batch_id}/events")
 async def batch_events(batch_id: UUID, db: Db, user_id: User) -> StreamingResponse:
     _owned_batch(db, batch_id, user_id)
+    db.rollback()
 
     async def events():
         last_payload = ""
         while True:
-            db.expire_all()
-            detail = batch_detail(db, batch_id)
-            payload = detail.model_dump_json()
+            try:
+                db.expire_all()
+                detail = batch_detail(db, batch_id)
+                payload = detail.model_dump_json()
+            finally:
+                # 长连接等待期间释放只读事务，避免占满数据库连接池。
+                db.rollback()
             if payload != last_payload:
                 yield f"event: batch\ndata: {payload}\n\n"
                 last_payload = payload
@@ -768,14 +812,39 @@ async def batch_events(batch_id: UUID, db: Db, user_id: User) -> StreamingRespon
     return StreamingResponse(events(), media_type="text/event-stream")
 
 
+def _artifact_matches_template(record: ArtifactRecord, template_key: str) -> bool:
+    if template_key == "douyin-miaoshou-v1":
+        return (
+            record.kind == "batch_full_draft"
+            and Path(record.filename).suffix.lower() == ".xlsx"
+            and Path(record.storage_path).suffix.lower() == ".xlsx"
+        )
+    if template_key == "amazon-us-v1":
+        if record.kind in {"batch_full_draft", "batch_import_ready"}:
+            return (
+                Path(record.filename).suffix.lower() == ".xlsx"
+                and Path(record.storage_path).suffix.lower() == ".xlsx"
+            )
+        return True
+    return False
+
+
 @router.get("/batches/{batch_id}/artifacts")
 def list_artifacts(batch_id: UUID, db: Db, user_id: User) -> list[dict[str, object]]:
-    _owned_batch(db, batch_id, user_id)
+    batch = _owned_batch(db, batch_id, user_id)
+    kinds = (
+        {"batch_full_draft"}
+        if batch.template_key == "douyin-miaoshou-v1"
+        else {"batch_full_draft", "optimized_copy"}
+    )
     records = db.scalars(select(ArtifactRecord).where(
         ArtifactRecord.batch_id == batch_id,
-        ArtifactRecord.kind.in_({"batch_full_draft", "optimized_copy"}),
+        ArtifactRecord.kind.in_(kinds),
     )).all()
-    return [{"id": item.id, "kind": item.kind, "filename": item.filename, "product_id": item.product_id} for item in records]
+    return [
+        {"id": item.id, "kind": item.kind, "filename": item.filename, "product_id": item.product_id}
+        for item in records if _artifact_matches_template(item, batch.template_key)
+    ]
 
 
 @router.get("/artifacts/{artifact_id}/download")
@@ -784,7 +853,9 @@ def download_artifact(artifact_id: UUID, db: Db, user_id: User) -> FileResponse:
     if not record:
         raise HTTPException(status_code=404, detail="产物不存在")
     if record.batch_id:
-        _owned_batch(db, record.batch_id, user_id)
+        batch = _owned_batch(db, record.batch_id, user_id)
+        if not _artifact_matches_template(record, batch.template_key):
+            raise HTTPException(status_code=404, detail="当前模板不提供该产物")
     path = Path(record.storage_path).resolve()
     storage = get_settings().storage_root.resolve()
     try:
@@ -804,7 +875,9 @@ def preview_artifact(artifact_id: UUID, db: Db, user_id: User) -> dict[str, obje
     if not record:
         raise HTTPException(status_code=404, detail="产物不存在")
     if record.batch_id:
-        _owned_batch(db, record.batch_id, user_id)
+        batch = _owned_batch(db, record.batch_id, user_id)
+        if not _artifact_matches_template(record, batch.template_key):
+            raise HTTPException(status_code=404, detail="当前模板不提供该产物")
     path = Path(record.storage_path).resolve()
     storage = get_settings().storage_root.resolve()
     try:
@@ -855,45 +928,127 @@ def preview_asset(
     return FileResponse(path, media_type=record.mime_type, filename=path.name if download else None)
 
 
-@router.get("/batches/{batch_id}/generated-images")
-def list_generated_images(batch_id: UUID, db: Db, user_id: User) -> list[dict[str, object]]:
-    """返回结果中心所需的四图地址，不暴露本机文件路径。"""
+@router.get("/batches/{batch_id}/generated-images", response_model=GeneratedImagesResponse)
+def list_generated_images(batch_id: UUID, db: Db, user_id: User) -> dict[str, object]:
+    """按稳定槽位顺序返回生成图片及其策略元数据，不暴露本机文件路径。"""
 
-    _owned_batch(db, batch_id, user_id)
+    batch = _owned_batch(db, batch_id, user_id)
+    from app.generation.profiles import image_profile
+
+    profile = image_profile(batch.template_key, batch.image_text_language)
     records = db.scalars(
         select(AssetRecord).join(ProductRecord).where(
-            ProductRecord.batch_id == batch_id, AssetRecord.role == "detail",
+            ProductRecord.batch_id == batch_id,
+            AssetRecord.role.in_({"detail", "generated_main_plain", "generated_main_text"}),
         ).order_by(ProductRecord.created_at, AssetRecord.position)
     ).all()
-    generated = [item for item in records if Path(item.storage_path).parent.name == "images"]
-    return [{
-        "id": item.id, "product_id": item.product_id,
-        "filename": Path(item.storage_path).name,
-        "slot": Path(item.storage_path).stem,
-        "preview_url": f"/api/v1/assets/{item.id}/preview",
-        "download_url": f"/api/v1/assets/{item.id}/preview?download=true",
-        "copy_url": item.public_url if item.public_verified and item.public_url else f"/api/v1/assets/{item.id}/preview",
-        "address_type": "public" if item.public_verified and item.public_url else "local",
-    } for item in generated]
+    generated = [
+        item for item in records
+        if item.origin == "generated" or Path(item.storage_path).parent.name == "images"
+    ]
+    products = db.scalars(select(ProductRecord).where(ProductRecord.batch_id == batch_id).order_by(ProductRecord.created_at)).all()
+    by_product: dict[UUID, list[AssetRecord]] = {}
+    for item in generated:
+        by_product.setdefault(item.product_id, []).append(item)
+
+    product_payloads: list[dict[str, object]] = []
+    for product in products:
+        product_profile = profile
+        product_records = by_product.get(product.id, [])
+        manifest_profile_found = False
+        manifest_path = get_settings().storage_root / "batches" / str(batch_id) / "pipeline" / "products" / str(product.id) / "manifests" / "generate_images.json"
+        if manifest_path.is_file():
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                slots = list((manifest.get("data") or {}).get("slots") or [])
+                if not slots:
+                    slots = [
+                        str(item.get("slot")) for item in (manifest.get("data") or {}).get("images", [])
+                        if isinstance(item, dict) and item.get("slot")
+                    ]
+                if slots:
+                    # 旧中文 Amazon 批次可能保存六图，按实际任务清单保留预览。
+                    known = {item.slot: item for item in image_profile("douyin-miaoshou-v1", "zh-CN").slots}
+                    known.update({item.slot: item for item in profile.slots})
+                    if len(set(slots)) != len(slots) or any(slot not in known for slot in slots):
+                        raise ValueError("UNKNOWN_HISTORICAL_IMAGE_SLOTS")
+                    strategy_version = str((manifest.get("data") or {}).get("image_strategy") or (
+                        profile.version if slots == [item.slot for item in profile.slots] else "historical"
+                    ))
+                    product_profile = type(profile)(
+                        key="historical", version=strategy_version,
+                        slots=tuple(replace(known[slot], order=index + 1) for index, slot in enumerate(slots)),
+                    )
+                manifest_profile_found = bool(slots)
+            except (OSError, ValueError, TypeError):
+                pass
+        if not manifest_profile_found and product_records and all(item.origin != "generated" for item in product_records):
+            legacy_slots = tuple(item for item in profile.slots if item.kind == "detail")
+            legacy_names = {item.slot for item in legacy_slots}
+            actual_names = {item.slot or Path(item.storage_path).stem for item in product_records}
+            if legacy_slots and actual_names.issubset(legacy_names):
+                product_profile = type(profile)(
+                    key="historical", version="legacy-four-v1", slots=legacy_slots,
+                )
+        specs = {item.slot: item for item in product_profile.slots}
+        latest: dict[str, AssetRecord] = {}
+        for item in sorted(product_records, key=lambda value: (value.position, str(value.id))):
+            slot = item.slot or Path(item.storage_path).stem
+            latest[slot] = item
+        images = [{
+            "id": item.id, "product_id": item.product_id,
+            "filename": Path(item.storage_path).name,
+            "slot": item.slot or Path(item.storage_path).stem,
+            "order": specs.get(item.slot or Path(item.storage_path).stem).order if (item.slot or Path(item.storage_path).stem) in specs else 999,
+            "usage": specs.get(item.slot or Path(item.storage_path).stem).usage if (item.slot or Path(item.storage_path).stem) in specs else "生成图片",
+            "label": specs.get(item.slot or Path(item.storage_path).stem).label if (item.slot or Path(item.storage_path).stem) in specs else (item.slot or Path(item.storage_path).stem),
+            "expected_count": product_profile.expected_count,
+            "strategy_version": product_profile.version,
+            "status": "uploaded" if item.public_verified and item.public_url else "generated",
+            "preview_url": f"/api/v1/assets/{item.id}/preview",
+            "download_url": f"/api/v1/assets/{item.id}/preview?download=true",
+            "copy_url": item.public_url if item.public_verified and item.public_url else f"/api/v1/assets/{item.id}/preview",
+            "address_type": "public" if item.public_verified and item.public_url else "local",
+        } for item in sorted(latest.values(), key=lambda value: (
+            specs.get(value.slot or Path(value.storage_path).stem).order if (value.slot or Path(value.storage_path).stem) in specs else 999,
+            value.position,
+        ))]
+        product_payloads.append({
+            "product_id": product.id,
+            "expected_count": product_profile.expected_count,
+            "strategy_version": product_profile.version,
+            "slots": [{
+                "slot": item.slot, "order": item.order, "label": item.label,
+                "usage": item.usage, "width": item.output_size[0], "height": item.output_size[1],
+            } for item in product_profile.slots],
+            "images": images,
+        })
+    return {"products": product_payloads}
 
 
 def _batch_artifact_response(db: Session, batch_id: UUID, kind: str, user_id: str) -> FileResponse:
-    _owned_batch(db, batch_id, user_id)
+    batch = _owned_batch(db, batch_id, user_id)
     record = db.scalar(select(ArtifactRecord).where(
         ArtifactRecord.batch_id == batch_id, ArtifactRecord.kind == kind,
     ))
-    if not record or not Path(record.storage_path).is_file():
+    if not record or not _artifact_matches_template(record, batch.template_key) or not Path(record.storage_path).is_file():
         raise HTTPException(status_code=404, detail="批次结果尚未生成")
     return FileResponse(Path(record.storage_path), media_type=record.mime_type, filename=record.filename)
 
 
 @router.get("/batches/{batch_id}/result.xlsx")
 def download_batch_result(batch_id: UUID, db: Db, user_id: User) -> FileResponse:
+    batch = _owned_batch(db, batch_id, user_id)
+    if batch.template_key not in {"amazon-us-v1", "douyin-miaoshou-v1"}:
+        raise HTTPException(status_code=404, detail="当前模板不生成 Excel")
     return _batch_artifact_response(db, batch_id, "batch_full_draft", user_id)
 
 
 @router.get("/batches/{batch_id}/validated-result.xlsx")
 def download_validated_batch_result(batch_id: UUID, db: Db, user_id: User) -> FileResponse:
+    batch = _owned_batch(db, batch_id, user_id)
+    if batch.template_key != "amazon-us-v1":
+        raise HTTPException(status_code=404, detail="当前模板不生成 Excel")
     return _batch_artifact_response(db, batch_id, "batch_import_ready", user_id)
 
 
@@ -916,7 +1071,9 @@ def download_optimized_copy(product_id: UUID, db: Db, user_id: User) -> FileResp
     product = db.get(ProductRecord, product_id)
     if not product:
         raise HTTPException(status_code=404, detail="商品不存在")
-    _owned_batch(db, product.batch_id, user_id)
+    batch = _owned_batch(db, product.batch_id, user_id)
+    if batch.template_key != "amazon-us-v1":
+        raise HTTPException(status_code=404, detail="妙手模板不生成优化文案")
     record = db.scalar(select(ArtifactRecord).where(
         ArtifactRecord.product_id == product_id, ArtifactRecord.kind == "optimized_copy",
     ))

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query'
 import { useRouter } from 'vue-router'
 import {
@@ -28,6 +28,9 @@ const batchName = ref('')
 const productSource = ref<'amazon' | 'taobao'>('amazon')
 const imageTextLanguage = ref<'zh-CN' | 'en'>('en')
 const templateKey = ref('amazon-us-v1')
+watch(templateKey, (key) => {
+  if (key === 'douyin-miaoshou-v1') imageTextLanguage.value = 'zh-CN'
+})
 const batches = useQuery({ queryKey: ['batches'], queryFn: api.listBatches })
 const templates = useQuery({ queryKey: ['platform-templates'], queryFn: api.listPlatformTemplates })
 const createBatch = useMutation({
@@ -66,7 +69,10 @@ const statusLabel: Record<string, string> = {
   draft: '草稿', parsing: '解析中', ready: '待执行', queued: '排队中', running: '执行中',
   completed: '已完成', completed_with_blockers: '部分完成', failed: '失败', cancelled: '已取消',
 }
-const templateLabel: Record<string, string> = { 'amazon-us-v1': 'Amazon 美国站 · 当前模板' }
+const templateLabel: Record<string, string> = {
+  'amazon-us-v1': 'Amazon 美国站 · 当前模板',
+  'douyin-miaoshou-v1': '抖音 · 妙手模板 v1',
+}
 const productSourceLabel: Record<string, string> = { amazon: '亚马逊源', taobao: '淘宝源' }
 const imageLanguageLabel: Record<string, string> = { en: 'English', 'zh-CN': '中文' }
 

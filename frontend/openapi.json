@@ -246,10 +246,7 @@
                 "schema": {
                   "type": "array",
                   "items": {
-                    "type": "object",
-                    "additionalProperties": {
-                      "type": "string"
-                    }
+                    "$ref": "#/components/schemas/PlatformTemplateResponse"
                   },
                   "title": "Response List Platform Templates Api V1 Platform Templates Get"
                 }
@@ -1674,7 +1671,7 @@
     "/api/v1/batches/{batch_id}/generated-images": {
       "get": {
         "summary": "List Generated Images",
-        "description": "返回结果中心所需的四图地址，不暴露本机文件路径。",
+        "description": "按稳定槽位顺序返回生成图片及其策略元数据，不暴露本机文件路径。",
         "operationId": "list_generated_images_api_v1_batches__batch_id__generated_images_get",
         "parameters": [
           {
@@ -1710,12 +1707,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "additionalProperties": true
-                  },
-                  "title": "Response List Generated Images Api V1 Batches  Batch Id  Generated Images Get"
+                  "$ref": "#/components/schemas/GeneratedImagesResponse"
                 }
               }
             }
@@ -2336,6 +2328,8 @@
         "type": "string",
         "enum": [
           "main",
+          "generated_main_plain",
+          "generated_main_text",
           "detail",
           "spec_1_image",
           "spec_2_image",
@@ -2674,6 +2668,183 @@
         ],
         "title": "FieldSource"
       },
+      "GeneratedImageProductResponse": {
+        "properties": {
+          "product_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Product Id"
+          },
+          "expected_count": {
+            "type": "integer",
+            "title": "Expected Count"
+          },
+          "strategy_version": {
+            "type": "string",
+            "title": "Strategy Version"
+          },
+          "slots": {
+            "items": {
+              "$ref": "#/components/schemas/GeneratedImageSlotResponse"
+            },
+            "type": "array",
+            "title": "Slots"
+          },
+          "images": {
+            "items": {
+              "$ref": "#/components/schemas/GeneratedImageResponse"
+            },
+            "type": "array",
+            "title": "Images"
+          }
+        },
+        "type": "object",
+        "required": [
+          "product_id",
+          "expected_count",
+          "strategy_version"
+        ],
+        "title": "GeneratedImageProductResponse"
+      },
+      "GeneratedImageResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "product_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Product Id"
+          },
+          "filename": {
+            "type": "string",
+            "title": "Filename"
+          },
+          "slot": {
+            "type": "string",
+            "title": "Slot"
+          },
+          "order": {
+            "type": "integer",
+            "title": "Order"
+          },
+          "usage": {
+            "type": "string",
+            "title": "Usage"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "expected_count": {
+            "type": "integer",
+            "title": "Expected Count"
+          },
+          "strategy_version": {
+            "type": "string",
+            "title": "Strategy Version"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "generated",
+              "uploaded"
+            ],
+            "title": "Status"
+          },
+          "preview_url": {
+            "type": "string",
+            "title": "Preview Url"
+          },
+          "download_url": {
+            "type": "string",
+            "title": "Download Url"
+          },
+          "copy_url": {
+            "type": "string",
+            "title": "Copy Url"
+          },
+          "address_type": {
+            "type": "string",
+            "enum": [
+              "local",
+              "public"
+            ],
+            "title": "Address Type"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "product_id",
+          "filename",
+          "slot",
+          "order",
+          "usage",
+          "label",
+          "expected_count",
+          "strategy_version",
+          "status",
+          "preview_url",
+          "download_url",
+          "copy_url",
+          "address_type"
+        ],
+        "title": "GeneratedImageResponse"
+      },
+      "GeneratedImageSlotResponse": {
+        "properties": {
+          "slot": {
+            "type": "string",
+            "title": "Slot"
+          },
+          "order": {
+            "type": "integer",
+            "title": "Order"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "usage": {
+            "type": "string",
+            "title": "Usage"
+          },
+          "width": {
+            "type": "integer",
+            "title": "Width"
+          },
+          "height": {
+            "type": "integer",
+            "title": "Height"
+          }
+        },
+        "type": "object",
+        "required": [
+          "slot",
+          "order",
+          "label",
+          "usage",
+          "width",
+          "height"
+        ],
+        "title": "GeneratedImageSlotResponse"
+      },
+      "GeneratedImagesResponse": {
+        "properties": {
+          "products": {
+            "items": {
+              "$ref": "#/components/schemas/GeneratedImageProductResponse"
+            },
+            "type": "array",
+            "title": "Products"
+          }
+        },
+        "type": "object",
+        "title": "GeneratedImagesResponse"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -2798,6 +2969,22 @@
             "type": "boolean",
             "title": "White Background",
             "default": false
+          },
+          "origin": {
+            "type": "string",
+            "title": "Origin",
+            "default": "upload"
+          },
+          "slot": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Slot"
           }
         },
         "type": "object",
@@ -2972,6 +3159,89 @@
         ],
         "title": "MessageResponse"
       },
+      "PlatformTemplateResponse": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "title": "Key"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "platform": {
+            "type": "string",
+            "title": "Platform"
+          },
+          "marketplace": {
+            "type": "string",
+            "title": "Marketplace"
+          },
+          "language": {
+            "type": "string",
+            "title": "Language"
+          },
+          "rules_summary": {
+            "type": "string",
+            "title": "Rules Summary"
+          },
+          "form_profile": {
+            "type": "string",
+            "title": "Form Profile"
+          },
+          "title_label": {
+            "type": "string",
+            "title": "Title Label"
+          },
+          "title_min_length": {
+            "type": "integer",
+            "title": "Title Min Length"
+          },
+          "title_max_length": {
+            "type": "integer",
+            "title": "Title Max Length"
+          },
+          "title_language": {
+            "type": "string",
+            "title": "Title Language"
+          },
+          "spec_format": {
+            "type": "string",
+            "title": "Spec Format"
+          },
+          "spec_required": {
+            "type": "boolean",
+            "title": "Spec Required"
+          },
+          "image_profile": {
+            "type": "string",
+            "title": "Image Profile"
+          },
+          "export_profile": {
+            "type": "string",
+            "title": "Export Profile"
+          }
+        },
+        "type": "object",
+        "required": [
+          "key",
+          "label",
+          "platform",
+          "marketplace",
+          "language",
+          "rules_summary",
+          "form_profile",
+          "title_label",
+          "title_min_length",
+          "title_max_length",
+          "title_language",
+          "spec_format",
+          "spec_required",
+          "image_profile",
+          "export_profile"
+        ],
+        "title": "PlatformTemplateResponse"
+      },
       "ProductDraft-Input": {
         "properties": {
           "id": {
@@ -3095,6 +3365,11 @@
             "type": "string",
             "title": "Measurement Schema Version",
             "default": "mm-v1"
+          },
+          "generation_snapshot": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Generation Snapshot"
           }
         },
         "type": "object",
@@ -3224,6 +3499,11 @@
             "type": "string",
             "title": "Measurement Schema Version",
             "default": "mm-v1"
+          },
+          "generation_snapshot": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Generation Snapshot"
           }
         },
         "type": "object",

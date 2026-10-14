@@ -1,6 +1,7 @@
 """仅属于 HTTP 边界的请求/响应结构；商品主体复用领域契约。"""
 
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -32,6 +33,24 @@ class BatchSummary(BaseModel):
 
 class BatchDetail(BatchSummary):
     products: list[ProductDraft] = Field(default_factory=list)
+
+
+class PlatformTemplateResponse(BaseModel):
+    key: str
+    label: str
+    platform: str
+    marketplace: str
+    language: str
+    rules_summary: str
+    form_profile: str
+    title_label: str
+    title_min_length: int
+    title_max_length: int
+    title_language: str
+    spec_format: str
+    spec_required: bool
+    image_profile: str
+    export_profile: str
 
 
 class ProductPatch(BaseModel):
@@ -73,6 +92,44 @@ class ManagedFileResponse(BaseModel):
     url: str
     public_url: str | None = None
     public_verified: bool = False
+
+
+class GeneratedImageResponse(BaseModel):
+    id: UUID
+    product_id: UUID
+    filename: str
+    slot: str
+    order: int
+    usage: str
+    label: str
+    expected_count: int
+    strategy_version: str
+    status: Literal["generated", "uploaded"]
+    preview_url: str
+    download_url: str
+    copy_url: str
+    address_type: Literal["local", "public"]
+
+
+class GeneratedImageSlotResponse(BaseModel):
+    slot: str
+    order: int
+    label: str
+    usage: str
+    width: int
+    height: int
+
+
+class GeneratedImageProductResponse(BaseModel):
+    product_id: UUID
+    expected_count: int
+    strategy_version: str
+    slots: list[GeneratedImageSlotResponse] = Field(default_factory=list)
+    images: list[GeneratedImageResponse] = Field(default_factory=list)
+
+
+class GeneratedImagesResponse(BaseModel):
+    products: list[GeneratedImageProductResponse] = Field(default_factory=list)
 
 
 class SingleImageJobResponse(BaseModel):

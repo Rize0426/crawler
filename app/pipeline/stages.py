@@ -16,9 +16,10 @@ from typing import Any
 
 from PIL import Image
 
-from app.domain.contracts import IssueLevel, StageResult, StepName, StepStatus, ValidationIssue
+from app.domain.contracts import IssueLevel, ProductDraft, StageResult, StepName, StepStatus, ValidationIssue
 from app.io_utils import save_json
 from app.pipeline.context import PipelineContext
+from app.generation.profiles import image_profile
 
 
 def _file_fingerprint(path: Path) -> dict[str, Any]:
@@ -47,6 +48,7 @@ def idempotency_key(context: PipelineContext, step: StepName) -> str:
         "product_source": context.product_source.value,
         "image_text_language": context.image_text_language.value,
         "template_key": context.template_key,
+        "image_strategy": image_profile(context.template_key, context.image_text_language).version,
         "inputs": [_file_fingerprint(path) for path in paths],
         "input_assets": context.model_dump(mode="json", include={"input_assets"})["input_assets"],
         "service_options": context.service_options.model_dump(mode="json"),
@@ -131,11 +133,10 @@ def collect_candidates(context: PipelineContext) -> StageResult:
             source_route_for_source,
         )
         from app.product_utils import normalize_product
-        from app.seed import extract_seed_content
-        from app.pipeline.ranking import rank_products
+        from app.pipeline.retrieval_seed import RetrievalSeedError, resolve_retrieval_seed
         from app.pipeline.search import (
             build_search_queries, dedupe_products,
-            extract_core_phrase, fetch_es_candidates, is_digital_product,
+            fetch_es_candidates, is_digital_product,
             needs_browser_fallback, strict_relevance,
         )
         from app.product_sources.amazon.cli import run_browser_collection
@@ -148,18 +149,28 @@ def collect_candidates(context: PipelineContext) -> StageResult:
             if product_source is not None
             else source_route_for_language(current.image_text_language)
         )
-        seed = extract_seed_content(
-            current.seed_listing_path.read_text(encoding="utf-8-sig"), route.language,
-        )
-        core_phrase = extract_core_phrase(seed["title"], route.language)
-        queries = build_search_queries(core_phrase, seed["title"], route.language)
+        config = load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+        try:
+            retrieval_seed = resolve_retrieval_seed(current, route, config)
+        except RetrievalSeedError as error:
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR, code="RETRIEVAL_QUERY_UNAVAILABLE",
+                message=str(error), product_id=current.product_id, field="listing",
+            ))
+            return {"source": route.source.value, "queries": []}, issues
+        core_phrase = str(retrieval_seed["core_phrase"])
+        retrieval_title = str(retrieval_seed["title"])
+        retrieval_search_terms = str(retrieval_seed.get("search_terms") or "")
+        queries = build_search_queries(core_phrase, retrieval_title, route.language)
         intent = RetrievalIntent.from_listing(
-            core_phrase, seed["title"], seed.get("search_terms", ""), route.language,
+            core_phrase, retrieval_title, retrieval_search_terms, route.language,
         )
         queries = list(dict.fromkeys([*queries, *intent.queries()]))[:12]
         browser_queries = queries[:BROWSER_SEARCH_QUERY_LIMIT]
-        seed_is_digital = is_digital_product(" ".join(seed.values()))
-        config = load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+        seed_is_digital = is_digital_product(" ".join((
+            current.seed_listing_path.read_text(encoding="utf-8-sig"),
+            retrieval_title, retrieval_search_terms,
+        )))
         es_raw: list[dict[str, Any]] = []
         query_audit: list[dict[str, Any]] = []
         if route.source == ProductSourceKind.AMAZON and not current.service_options.offline:
@@ -262,6 +273,7 @@ def collect_candidates(context: PipelineContext) -> StageResult:
         })
         return {
             "source": route.source.value, "core_phrase": core_phrase, "queries": queries,
+            "retrieval_seed_source": retrieval_seed.get("resolution_source"),
             "es_count": len(es_relevant), "browser_count": len(browser_relevant),
             "combined_count": len(combined),
         }, issues
@@ -275,13 +287,14 @@ def rank_candidates(context: PipelineContext) -> StageResult:
     def handler(current: PipelineContext) -> tuple[dict[str, Any], list[ValidationIssue]]:
         from dataclasses import asdict
         from app.export.excel import write_top_csv
+        from app.config import load_dotenv
         from app.product_sources import TOP_PRODUCT_COUNT, source_route_for_language, source_route_for_source
         from app.product_utils import normalize_product
-        from app.seed import extract_seed_content
         from app.pipeline.detail_budget import DetailNavigationBudget
         from app.pipeline.detail_enrichment import enrich_top1_details
         from app.pipeline.ranking import rank_products
-        from app.pipeline.search import canonical_key, extract_core_phrase
+        from app.pipeline.retrieval_seed import RetrievalSeedError, resolve_retrieval_seed
+        from app.pipeline.search import canonical_key
 
         issues: list[ValidationIssue] = []
         product_source = getattr(current, "product_source", None)
@@ -292,15 +305,23 @@ def rank_candidates(context: PipelineContext) -> StageResult:
         )
         source = current.output_dir / "relevant_candidates.json"
         raw = json.loads(source.read_text(encoding="utf-8"))
-        seed = extract_seed_content(
-            current.seed_listing_path.read_text(encoding="utf-8-sig"), route.language,
-        )
-        core_phrase = extract_core_phrase(seed["title"], route.language)
+        try:
+            retrieval_seed = resolve_retrieval_seed(
+                current, route, load_dotenv(Path(__file__).resolve().parents[2] / ".env"),
+            )
+        except RetrievalSeedError as error:
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR, code="RETRIEVAL_QUERY_UNAVAILABLE",
+                message=str(error), product_id=current.product_id, field="listing",
+            ))
+            return {"top_count": 0}, issues
+        core_phrase = str(retrieval_seed["core_phrase"])
+        retrieval_title = str(retrieval_seed["title"])
         raw_by_key = {
             str(item.get("id") or item.get("asin") or ""): item for item in raw
         }
         ranked = rank_products(
-            [normalize_product(item) for item in raw], seed["title"], core_phrase,
+            [normalize_product(item) for item in raw], retrieval_title, core_phrase,
             current.seed_images,
             use_visuals=not current.service_options.skip_visuals and not current.service_options.offline,
             language=route.language,
@@ -404,6 +425,7 @@ def generate_copy(context: PipelineContext) -> StageResult:
                 listing, meta = optimize_listing(
                     load_dotenv(Path(__file__).resolve().parents[2] / ".env"), seed,
                     current.asset_guide_path.read_text(encoding="utf-8-sig"), top, generation_facts,
+                    platform_template.copy_language,
                 )
         elif current.service_options.skip_copy or current.service_options.offline:
             listing = listing_fallback(seed)
@@ -412,6 +434,7 @@ def generate_copy(context: PipelineContext) -> StageResult:
             listing, meta = optimize_listing(
                 load_dotenv(Path(__file__).resolve().parents[2] / ".env"), seed,
                 current.asset_guide_path.read_text(encoding="utf-8-sig"), top, generation_facts,
+                platform_template.copy_language,
             )
         meta = {**meta, "template_key": platform_template.key, "target_language": platform_template.language}
         save_json(current.output_dir / "optimized_listing.json", listing)
@@ -435,16 +458,20 @@ def generate_copy(context: PipelineContext) -> StageResult:
 
 
 def generate_images(context: PipelineContext) -> StageResult:
-    """按运行语言选择提示词模板和配置化槽位调用真实生图服务。"""
+    """按版本化图片策略生成主图和详情图。"""
 
     def handler(current: PipelineContext) -> tuple[dict[str, Any], list[ValidationIssue]]:
         from app.config import load_dotenv
         from app.generation.images import (
             detail_image_generation_options,
             generate_detail_image,
+            generate_product_main_image,
             image_prompt,
             load_image_modules,
+            plain_product_main_image_prompt,
+            product_main_image_prompt,
         )
+        from app.generation.profiles import image_profile
         from app.product_sources import source_route_for_language, source_route_for_source
         from app.vision.reference_service import ensure_generation_references
 
@@ -462,6 +489,7 @@ def generate_images(context: PipelineContext) -> StageResult:
         )
         template = current.image_prompt_path.read_text(encoding="utf-8-sig")
         modules = load_image_modules(current.image_modules_path)
+        profile = image_profile(current.template_key, current.image_text_language, modules=modules)
         config = load_dotenv(Path(__file__).resolve().parents[2] / ".env")
         detail_options = detail_image_generation_options(route.source, current.image_text_language)
         external_reference_paths: list[Path] = []
@@ -501,11 +529,68 @@ def generate_images(context: PipelineContext) -> StageResult:
         prompt_dir.mkdir(parents=True, exist_ok=True)
         results: list[dict[str, Any]] = []
         issues: list[ValidationIssue] = []
-        for module in modules:
+        previous_results: dict[str, dict[str, Any]] = {}
+        manifest_path = current.output_dir / "manifests" / "generate_images.json"
+        if manifest_path.is_file():
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if manifest.get("idempotency_key") == idempotency_key(current, StepName.GENERATE_IMAGES):
+                    previous_results = {
+                        str(item.get("slot")): item
+                        for item in (manifest.get("data") or {}).get("images", [])
+                        if isinstance(item, dict) and item.get("slot")
+                    }
+            except (OSError, ValueError, TypeError):
+                previous_results = {}
+        module_by_slot = {str(module["slot"]): module for module in modules}
+        title = str(facts.get("title_zh") or facts.get("product_name") or facts.get("title") or "").strip()
+        product_name = str(facts.get("product_name") or title).strip()
+        product_info = str(facts.get("product_info") or product_copy).strip()
+        for slot_spec in profile.slots:
+            slot = slot_spec.slot
+            previous = previous_results.get(slot)
+            if previous and previous.get("ok") and previous.get("output") and Path(str(previous["output"])).is_file():
+                results.append(previous)
+                continue
+            module = module_by_slot.get(slot)
+            is_product_main = slot in {"00_product_main_plain", "00_product_main_text"}
+            if is_product_main:
+                prompt = (
+                    plain_product_main_image_prompt(title, product_copy)
+                    if slot == "00_product_main_plain" else
+                    product_main_image_prompt(title, product_name, product_info, current.image_text_language)
+                )
+                (prompt_dir / f"{slot}.txt").write_text(prompt, encoding="utf-8")
+                if current.service_options.skip_images or current.service_options.offline:
+                    result = {"ok": False, "skipped": True, "error": "按运行配置跳过生图"}
+                elif not current.seed_images:
+                    result = {"ok": False, "error": "缺少用户输入主图，无法生成商品主图", "attempts": 0}
+                else:
+                    result = generate_product_main_image(
+                        config, prompt, current.output_dir / "images" / f"{slot}.jpg",
+                        current.seed_images[0],
+                    )
+                result["slot"] = slot
+                results.append(result)
+                save_json(current.output_dir / f"{slot}.response.json", result)
+                if not result.get("ok") and not result.get("skipped"):
+                    issues.append(ValidationIssue(
+                        level=IssueLevel.ERROR, code="IMAGE_GENERATION_FAILED",
+                        message=f"图片槽位 {slot} 生成失败：{result.get('error', '未知错误')}",
+                        product_id=current.product_id, field="assets",
+                    ))
+                    break
+                continue
+            if module is None:
+                issues.append(ValidationIssue(
+                    level=IssueLevel.ERROR, code="IMAGE_SLOT_MISSING",
+                    message=f"图片策略槽位 {slot} 未找到详情模块配置", product_id=current.product_id,
+                ))
+                break
             # 当前确认表单的商品尺寸仅补充图四，且不得被解释为包装尺寸。
             specification_options = (
                 {"specification_copy": specification_copy}
-                if module["slot"] == "04_dimensions_specs" else {}
+                if slot == "04_dimensions_specs" else {}
             )
             prompt = image_prompt(
                 module, product_copy, template, current.image_text_language,
@@ -524,18 +609,24 @@ def generate_images(context: PipelineContext) -> StageResult:
                     external_reference_paths=external_reference_paths,
                     **detail_options,
                 )
-            result["slot"] = module["slot"]
+            result["slot"] = slot
             results.append(result)
-            save_json(current.output_dir / f"{module['slot']}.response.json", result)
+            save_json(current.output_dir / f"{slot}.response.json", result)
             if not result.get("ok") and not result.get("skipped"):
                 issues.append(ValidationIssue(
                     level=IssueLevel.ERROR, code="IMAGE_GENERATION_FAILED",
-                    message=f"图片槽位 {module['slot']} 生成失败：{result.get('error', '未知错误')}",
+                    message=f"图片槽位 {slot} 生成失败：{result.get('error', '未知错误')}",
                     product_id=current.product_id, field="assets",
                 ))
                 break
         save_json(current.output_dir / "image_results.json", results)
-        return {"images": results, "success_count": sum(bool(item.get("ok")) for item in results)}, issues
+        return {
+            "images": results,
+            "success_count": sum(bool(item.get("ok")) for item in results),
+            "expected_count": profile.expected_count,
+            "image_strategy": profile.version,
+            "slots": [item.slot for item in profile.slots],
+        }, issues
 
     return _run_stage(context, StepName.GENERATE_IMAGES, handler)
 
@@ -584,9 +675,53 @@ def upload_assets(context: PipelineContext) -> StageResult:
 
 
 def export_product(context: PipelineContext) -> StageResult:
-    """执行旧流水线的单商品模板导出，批次导出仍由 worker 统一生成。"""
+    """按当前发布模板导出单商品文件；批次导出仍由 worker 统一生成。"""
 
     def handler(current: PipelineContext) -> tuple[dict[str, Any], list[ValidationIssue]]:
+        if current.template_key == "douyin-miaoshou-v1":
+            from app.export.batch_excel import VerifiedAssetUrls, export_batch
+
+            if current.product_draft_path is None or not current.product_draft_path.is_file():
+                return {}, [ValidationIssue(
+                    level=IssueLevel.ERROR, code="PRODUCT_DRAFT_SNAPSHOT_MISSING",
+                    message="妙手单商品导出缺少确认表单快照", product_id=current.product_id,
+                )]
+            draft = ProductDraft.model_validate_json(current.product_draft_path.read_text(encoding="utf-8"))
+            bundle = json.loads((current.output_dir / "oss_assets.json").read_text(encoding="utf-8"))
+            uploaded_inputs = bundle.get("all_input_assets") or bundle.get("input_assets") or []
+            generated = {
+                str(item.get("slot")): str(item.get("public_url"))
+                for item in bundle.get("details") or []
+                if item.get("slot") and item.get("ok") and item.get("public_reachable") and item.get("public_url")
+            }
+            sku_by_id = {
+                str(item.get("sku_id")): str(item.get("public_url"))
+                for item in uploaded_inputs
+                if item.get("role") == "sku" and item.get("sku_id")
+                and item.get("ok") and item.get("public_reachable") and item.get("public_url")
+            }
+            verified_assets = VerifiedAssetUrls(
+                sku_by_id=sku_by_id, generated_by_slot=generated,
+                verified=bool(bundle.get("public_access_complete")),
+            )
+            report = export_batch(
+                str(draft.id), [draft], {str(draft.id): verified_assets}, current.output_dir,
+                current.import_template_path, current.import_mapping_path,
+                template_key=current.template_key,
+            )
+            destination = Path(report["artifacts"]["full"])
+            issues = [
+                ValidationIssue(
+                    level=IssueLevel.WARNING, code=str(item.get("code") or "EXPORT_BLOCKER"),
+                    message=f"导出仍有阻塞项：{item.get('message', '未知原因')}",
+                    product_id=current.product_id, field=item.get("field"), excel_row=item.get("excel_row"),
+                )
+                for item in report.get("issues", []) if item.get("level") == "error"
+            ]
+            return {"path": str(destination.resolve()), "audit": report}, issues
+
+        if current.template_key != "amazon-us-v1":
+            raise ValueError(f"UNSUPPORTED_PLATFORM_TEMPLATE: {current.template_key}")
         from app.export.excel import load_product_facts, write_import_draft
 
         listing = json.loads((current.output_dir / "optimized_listing.json").read_text(encoding="utf-8"))

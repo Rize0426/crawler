@@ -53,6 +53,7 @@ class PipelineContext(BaseModel):
     input_assets: list[PipelineAssetRef] = Field(default_factory=list)
     reference_images: list[Path] = Field(default_factory=list)
     product_facts_path: Path
+    product_draft_path: Path | None = None
     import_template_path: Path
     import_mapping_path: Path
     image_prompt_path: Path
@@ -207,6 +208,7 @@ def context_from_product(
     generation_product_copy = "\n".join(filter(None, (seed_text, color_copy)))
     seed_path = input_dir / "seed_listing.txt"
     facts_path = input_dir / "product_facts.json"
+    draft_path = input_dir / "product_draft.json"
     previous_facts = json.loads(facts_path.read_text(encoding="utf-8")) if facts_path.exists() else {}
     # 同一确认版本固定生图事实，避免后续文案阶段的 LLM 回写污染本次输入。
     reuse_generation_input = (
@@ -239,6 +241,10 @@ def context_from_product(
         seed_path.write_text(generation_product_copy, encoding="utf-8")
     facts = {
         "spu": draft.spu.value, "category_id": draft.category_id.value,
+        "title": draft_title or title_en,
+        "title_zh": title_zh,
+        "product_name": source_text("product_name") or draft_title or title_zh or title_en,
+        "product_info": source_text("product_info", "description_zh", "description") or str(draft.listing.description.value or ""),
         "generation_input_version": draft.version,
         "product_source": source.value,
         "image_text_language": language.value,
@@ -271,6 +277,7 @@ def context_from_product(
     }
     # 导出业务事实每次刷新，生图输入按确认版本保留独立快照。
     facts_path.write_text(json.dumps(facts, ensure_ascii=False, indent=2), encoding="utf-8")
+    draft_path.write_text(draft.model_dump_json(indent=2), encoding="utf-8")
     main_assets = [asset for asset in draft.assets if asset.valid and asset.role.value == "main"]
     seed_images = [Path(main_assets[0].path)] if main_assets else []
     reference_images = [
@@ -287,7 +294,7 @@ def context_from_product(
     def is_selected_for_upload(asset) -> bool:
         """可选变体图片只有完成 SKU 关联且槽位启用时才进入上传阶段。"""
 
-        if not asset.valid or asset.role.value == "style_reference":
+        if not asset.valid or asset.origin == "generated" or asset.role.value == "style_reference":
             return False
         if asset.role.value == "sku":
             sku = skus_by_id.get(asset.sku_id)
@@ -310,7 +317,8 @@ def context_from_product(
     return PipelineContext(
         product_id=draft.id, seed_listing_path=seed_path, asset_guide_path=ASSET_GUIDE,
         seed_images=seed_images, input_assets=input_assets, reference_images=reference_images,
-        product_facts_path=facts_path, import_template_path=platform_template.template_path,
+        product_facts_path=facts_path, product_draft_path=draft_path,
+        import_template_path=platform_template.template_path,
         import_mapping_path=platform_template.mapping_path, image_prompt_path=image_prompt_path(language, source),
         image_modules_path=IMAGE_MODULES_CONFIG, output_dir=output_dir,
         service_options=options or ServiceOptions(), config_version=config_version,

@@ -438,7 +438,7 @@ export interface paths {
         };
         /**
          * List Generated Images
-         * @description 返回结果中心所需的四图地址，不暴露本机文件路径。
+         * @description 按稳定槽位顺序返回生成图片及其策略元数据，不暴露本机文件路径。
          */
         get: operations["list_generated_images_api_v1_batches__batch_id__generated_images_get"];
         put?: never;
@@ -631,7 +631,7 @@ export interface components {
          * AssetRole
          * @enum {string}
          */
-        AssetRole: "main" | "detail" | "spec_1_image" | "spec_2_image" | "spec_3_image" | "style_reference" | "other" | "sku" | "other" | "other" | "other" | "other" | "other" | "other" | "detail" | "detail";
+        AssetRole: "main" | "generated_main_plain" | "generated_main_text" | "detail" | "spec_1_image" | "spec_2_image" | "spec_3_image" | "style_reference" | "other" | "sku" | "other" | "other" | "other" | "other" | "other" | "other" | "detail" | "detail";
         /** BatchCreate */
         BatchCreate: {
             /** Name */
@@ -813,6 +813,85 @@ export interface components {
          * @enum {string}
          */
         FieldSource: "manual" | "structured_file" | "txt" | "llm" | "vision" | "default";
+        /** GeneratedImageProductResponse */
+        GeneratedImageProductResponse: {
+            /**
+             * Product Id
+             * Format: uuid
+             */
+            product_id: string;
+            /** Expected Count */
+            expected_count: number;
+            /** Strategy Version */
+            strategy_version: string;
+            /** Slots */
+            slots?: components["schemas"]["GeneratedImageSlotResponse"][];
+            /** Images */
+            images?: components["schemas"]["GeneratedImageResponse"][];
+        };
+        /** GeneratedImageResponse */
+        GeneratedImageResponse: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /**
+             * Product Id
+             * Format: uuid
+             */
+            product_id: string;
+            /** Filename */
+            filename: string;
+            /** Slot */
+            slot: string;
+            /** Order */
+            order: number;
+            /** Usage */
+            usage: string;
+            /** Label */
+            label: string;
+            /** Expected Count */
+            expected_count: number;
+            /** Strategy Version */
+            strategy_version: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "generated" | "uploaded";
+            /** Preview Url */
+            preview_url: string;
+            /** Download Url */
+            download_url: string;
+            /** Copy Url */
+            copy_url: string;
+            /**
+             * Address Type
+             * @enum {string}
+             */
+            address_type: "local" | "public";
+        };
+        /** GeneratedImageSlotResponse */
+        GeneratedImageSlotResponse: {
+            /** Slot */
+            slot: string;
+            /** Order */
+            order: number;
+            /** Label */
+            label: string;
+            /** Usage */
+            usage: string;
+            /** Width */
+            width: number;
+            /** Height */
+            height: number;
+        };
+        /** GeneratedImagesResponse */
+        GeneratedImagesResponse: {
+            /** Products */
+            products?: components["schemas"]["GeneratedImageProductResponse"][];
+        };
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
@@ -875,6 +954,13 @@ export interface components {
              * @default false
              */
             white_background: boolean;
+            /**
+             * Origin
+             * @default upload
+             */
+            origin: string;
+            /** Slot */
+            slot?: string | null;
         };
         /**
          * IssueLevel
@@ -945,6 +1031,39 @@ export interface components {
             /** Message */
             message: string;
         };
+        /** PlatformTemplateResponse */
+        PlatformTemplateResponse: {
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
+            /** Platform */
+            platform: string;
+            /** Marketplace */
+            marketplace: string;
+            /** Language */
+            language: string;
+            /** Rules Summary */
+            rules_summary: string;
+            /** Form Profile */
+            form_profile: string;
+            /** Title Label */
+            title_label: string;
+            /** Title Min Length */
+            title_min_length: number;
+            /** Title Max Length */
+            title_max_length: number;
+            /** Title Language */
+            title_language: string;
+            /** Spec Format */
+            spec_format: string;
+            /** Spec Required */
+            spec_required: boolean;
+            /** Image Profile */
+            image_profile: string;
+            /** Export Profile */
+            export_profile: string;
+        };
         /**
          * ProductDraft
          * @description 商品/SPU 级标准输入；所有导入方式必须生成此结构。
@@ -1005,6 +1124,10 @@ export interface components {
              * @default mm-v1
              */
             measurement_schema_version: string;
+            /** Generation Snapshot */
+            generation_snapshot?: {
+                [key: string]: unknown;
+            };
         };
         /**
          * ProductDraft
@@ -1066,6 +1189,10 @@ export interface components {
              * @default mm-v1
              */
             measurement_schema_version: string;
+            /** Generation Snapshot */
+            generation_snapshot?: {
+                [key: string]: unknown;
+            };
         };
         /** ProductPatch */
         ProductPatch: {
@@ -1443,9 +1570,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: string;
-                    }[];
+                    "application/json": components["schemas"]["PlatformTemplateResponse"][];
                 };
             };
             /** @description Validation Error */
@@ -2276,9 +2401,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    }[];
+                    "application/json": components["schemas"]["GeneratedImagesResponse"];
                 };
             };
             /** @description Validation Error */

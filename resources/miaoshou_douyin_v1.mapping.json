@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "template_key": "douyin-miaoshou-v1",
+  "template_sha256": "e39349e0d40638215cd74db2bbc5aaa0ece69cc0de4e28ba97305021cc81a91f",
+  "sheet": "示例1模板",
+  "header_rows": 2,
+  "data_start_row": 3,
+  "columns": {
+    "spu": 1,
+    "title": 2,
+    "sku_spec_name": 3,
+    "spec_1": 4,
+    "spec_2": 5,
+    "spec_3": 6,
+    "sku": 7,
+    "price": 8,
+    "inventory": 9,
+    "sku_image": 10,
+    "main_image_1": 11,
+    "main_image_2": 12,
+    "main_image_3": 13,
+    "main_image_4": 14,
+    "main_image_5": 15,
+    "detail_images": 16,
+    "attributes": 17
+  },
+  "required_for_import": [
+    "spu",
+    "title",
+    "sku",
+    "price",
+    "inventory",
+    "main_image_1",
+    "detail_images"
+  ]
+}
+
+
+
+

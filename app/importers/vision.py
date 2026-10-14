@@ -28,9 +28,16 @@ IMAGE_COPY_FIELDS = ("image_title", "product_name", "product_info")
 
 # 视觉解析的字段是稳定的内部契约，模型输出的中英文别名会在边界处归一化。
 _FORM_FIELD_ALIASES = {
-    "product_name": ("product_name", "productName", "商品名称", "产品名称", "商品名", "title", "标题", "name"),
+    "product_name": (
+        "product_name", "productName", "商品名称", "产品名称", "商品名",
+        "商品标题", "title", "标题", "name",
+    ),
     "category": ("category", "类目", "品类", "分类", "category_name"),
-    "specifications": ("specifications", "specification", "规格", "规格参数", "参数", "尺寸", "specs", "size"),
+    "specifications": (
+        "specifications", "specification", "SKU规格名称", "规格1", "规格",
+        "规格参数", "参数", "尺寸", "specs", "size",
+    ),
+    "attributes": ("attributes", "商品属性"),
     "material": ("material", "材质", "材料"),
     "selling_points": ("selling_points", "卖点描述", "卖点", "五点", "features", "bullet_points"),
     "description": ("description", "描述", "商品描述", "product_description"),
@@ -42,9 +49,9 @@ _FORM_FIELD_ALIASES = {
     "component_colors": (
         "component_colors", "colors", "colours", "商品配色", "组成色", "固定配色", "颜色", "配色",
     ),
-    "sku": ("sku", "SKU", "货号"),
-    "price": ("price", "价格", "售价"),
-    "inventory": ("inventory", "stock", "库存"),
+    "sku": ("sku", "SKU", "SKU编码", "货号"),
+    "price": ("price", "SKU价格", "价格", "售价"),
+    "inventory": ("inventory", "stock", "SKU库存", "库存"),
 }
 _ROLE_ALIASES = {
     "main": "main",
@@ -115,7 +122,7 @@ def _form_data_from_text(text: str) -> dict[str, Any]:
     bullet_values: list[str] = []
     # 共享导入器的区块识别逻辑；只有商品 Listing 的五点区块允许解析裸序号。
     # 这样资产指南中的“1. amazon_01...”不会进入 selling_points。
-    from app.importers.service import _loose_listing_sections
+    from app.importers.service import _loose_listing_sections, parse_miaoshou_attributes
     from app.importers.listing import extract_bullet_lines
 
     loose_sections = _loose_listing_sections(text)
@@ -148,6 +155,9 @@ def _form_data_from_text(text: str) -> dict[str, Any]:
                 values[field] = value
     if bullet_values and "selling_points" not in values:
         values["selling_points"] = bullet_values
+    attributes = parse_miaoshou_attributes(text.splitlines())
+    if attributes:
+        values["attributes"] = attributes
     return values
 
 
@@ -225,7 +235,7 @@ def _analysis_prompt(image_names: list[str], txt_text: str, sku_candidates: list
         "dimension_evidence_text 必须逐字抄录图片中可见的尺寸证据（包括数值和 mm/cm/in/inch/毫米/厘米/英寸等单位；"
         "尺码表单位在表头时连同表头一起抄录），禁止概括、翻译或补写；没有这类原文证据时必须返回空字符串并将类型设为 none。"
         "商品表单字段必须放在 form_data 中，键名使用 product_name、category、specifications、"
-        "material、selling_points、description、core_keyword、product_dimensions、component_colors；"
+        "material、attributes、selling_points、description、core_keyword、product_dimensions、component_colors；"
         "component_colors 是同一商品的固定组成色数组，绝不能据此新增 SKU、规格或颜色选项；缺失字段返回空字符串或空数组。"
         "form_data 中所有文本必须逐字保留图片或 TXT 的原始语言，中文保持中文、英文保持英文；"
         "禁止翻译、润色、扩写或为了匹配发布平台而改写，发布模板会在后续独立转换。"
@@ -240,7 +250,7 @@ def _analysis_prompt(image_names: list[str], txt_text: str, sku_candidates: list
         '"dimension_evidence_type":"none","dimension_evidence_text":"",'
         '"white_background":true,"front_view":true,"confidence":0.0}],'
         '"form_data":{"product_name":"","category":"","specifications":"",'
-        '"material":"","selling_points":[],"description":"","core_keyword":"",'
+        '"material":"","attributes":"","selling_points":[],"description":"","core_keyword":"",'
         '"product_dimensions":"","component_colors":[]},'
         '"warnings":[]}。\n'
         f"SKU 候选（只能原样返回）：{json.dumps(sku_candidates, ensure_ascii=False)}\n"

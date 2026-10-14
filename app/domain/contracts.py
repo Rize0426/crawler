@@ -66,6 +66,8 @@ class ImageTextLanguage(StrEnum):
 
 class AssetRole(StrEnum):
     MAIN = "main"
+    GENERATED_MAIN_PLAIN = "generated_main_plain"
+    GENERATED_MAIN_TEXT = "generated_main_text"
     DETAIL = "detail"
     SPEC_1_IMAGE = "spec_1_image"
     SPEC_2_IMAGE = "spec_2_image"
@@ -142,6 +144,8 @@ class InputAsset(BaseModel):
     public_url: str | None = None
     public_verified: bool = False
     white_background: bool = False
+    origin: str = "upload"
+    slot: str | None = None
 
     @field_validator("role", mode="before")
     @classmethod
@@ -214,6 +218,7 @@ class ProductDraft(BaseModel):
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
     measurement_schema_version: str = "mm-v1"
+    generation_snapshot: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("skus")
     @classmethod

@@ -8,6 +8,8 @@ from app.export.templates import get_platform_template
 
 def validate_product(product: ProductDraft, template_key: str = "amazon-us-v1") -> list[ValidationIssue]:
     template = get_platform_template(template_key)
+    if template.validation_profile == "douyin-miaoshou-v1":
+        return _validate_douyin_miaoshou(product)
     if template.validation_profile != "amazon-us":
         raise ValueError(f"UNSUPPORTED_VALIDATION_PROFILE: {template.validation_profile}")
     issues: list[ValidationIssue] = []
@@ -187,4 +189,62 @@ def validate_product(product: ProductDraft, template_key: str = "amazon-us-v1") 
                 level=IssueLevel.ERROR, code="UNCONFIRMED_INFERENCE",
                 message="模型推测值必须人工确认", product_id=product.id, field=name,
             ))
+    return issues
+
+
+def _validate_douyin_miaoshou(product: ProductDraft) -> list[ValidationIssue]:
+    """妙手 v1 的本地合同；不套用 Amazon 类目、品牌、重量和英文规则。"""
+
+    issues: list[ValidationIssue] = []
+    title = str(product.title.value or product.listing.english_title.value or "").strip()
+    for field, value, label in (("spu", product.spu.value, "商品ID"), ("title", title, "商品标题")):
+        if value in (None, ""):
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR, code="REQUIRED_FIELD", message=f"{label}不能为空",
+                product_id=product.id, field=field,
+            ))
+    if title and len(title) > 150:
+        issues.append(ValidationIssue(
+            level=IssueLevel.ERROR, code="TITLE_TOO_LONG", message="商品标题最多 150 个字符",
+            product_id=product.id, field="title",
+        ))
+    if not product.assets:
+        issues.append(ValidationIssue(
+            level=IssueLevel.ERROR, code="IMAGE_REQUIRED", message="至少需要一张可识别的商品图片",
+            product_id=product.id, field="assets",
+        ))
+    sku_values: set[str] = set()
+    for index, sku in enumerate(product.skus):
+        sku_value = str(sku.sku.value or "").strip()
+        prefix = f"skus.{index}"
+        if not sku_value:
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR, code="REQUIRED_FIELD", message=f"第 {index + 1} 个 SKU 编码不能为空",
+                product_id=product.id, spu=str(product.spu.value or ""), field=f"{prefix}.sku",
+            ))
+        elif sku_value in sku_values:
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR, code="DUPLICATE_SKU", message=f"SKU 编码重复：{sku_value}",
+                product_id=product.id, spu=str(product.spu.value or ""), sku=sku_value, field=f"{prefix}.sku",
+            ))
+        sku_values.add(sku_value)
+        if sku.price.value in (None, "") or isinstance(sku.price.value, bool) or float(sku.price.value) < 0:
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR, code="PRICE_FORMAT", message=f"第 {index + 1} 个 SKU 价格必须为非负数",
+                product_id=product.id, spu=str(product.spu.value or ""), sku=sku_value, field=f"{prefix}.price",
+            ))
+        if sku.stock.value in (None, "") or isinstance(sku.stock.value, bool) or int(sku.stock.value) != sku.stock.value or int(sku.stock.value) < 0:
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR, code="STOCK_FORMAT", message=f"第 {index + 1} 个 SKU 库存必须为非负整数",
+                product_id=product.id, spu=str(product.spu.value or ""), sku=sku_value, field=f"{prefix}.stock",
+            ))
+        specs = [str(getattr(sku, name).value or "").strip() for name in ("spec_1", "spec_2", "spec_3")]
+        if any(specs[index:] for index in range(len(specs))):
+            # 保持规格列顺序一致：出现规格 2/3 时不能跳过前一列。
+            first_blank = next((pos for pos, value in enumerate(specs) if not value), len(specs))
+            if any(value for value in specs[first_blank:]):
+                issues.append(ValidationIssue(
+                    level=IssueLevel.ERROR, code="SPEC_ORDER", message="规格必须按规格1、规格2、规格3顺序填写",
+                    product_id=product.id, spu=str(product.spu.value or ""), sku=sku_value, field=f"{prefix}.spec",
+                ))
     return issues

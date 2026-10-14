@@ -8,6 +8,7 @@ from typing import Any
 
 from app.http_client import http_json
 from app.models import Product
+from app.domain.contracts import ImageTextLanguage
 
 
 _PACKAGE_DIMENSION_PATTERN = re.compile(
@@ -140,6 +141,7 @@ def listing_fallback(seed: dict[str, str]) -> dict[str, Any]:
 def optimize_listing(
     config: dict[str, str], seed: dict[str, str], asset_guide: str, top_products: list[Product],
     generation_facts: dict[str, Any] | None = None,
+    target_language: ImageTextLanguage | str = ImageTextLanguage.EN,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """生成原创 Listing 文案，并返回服务调用审计信息。"""
 
@@ -180,11 +182,24 @@ def optimize_listing(
         }
         for item in top_products
     ]
-    prompt = f"""Optimize an original Amazon US listing after market research and detail-image planning.
+    language = ImageTextLanguage(target_language)
+    publication_instruction = (
+        "Create original Simplified Chinese ecommerce copy for a Douyin/Miaoshou import. "
+        "All consumer-facing copy must be Simplified Chinese; preserve brands, model numbers, values, and units exactly."
+        if language == ImageTextLanguage.ZH_CN else
+        "Optimize an original Amazon US listing after market research and detail-image planning. "
+        "All consumer-facing copy must be English."
+    )
+    length_instruction = (
+        "Keep the title clear and suitable for a Chinese marketplace; keep each bullet concise."
+        if language == ImageTextLanguage.ZH_CN else
+        "Keep title at 30-150 characters and each bullet concise."
+    )
+    prompt = f"""{publication_instruction}
 Return JSON only with keys title, bullet_points (exactly 5 strings), description, search_terms.
 Use only confirmed seed facts. Do not copy phrases, brands, claims, certifications, age ranges,
-included accessories, or materials from competitors. Keep title at 30-150 characters and each
-bullet concise. Do not use promotional superlatives that cannot be substantiated.
+included accessories, or materials from competitors. {length_instruction}
+Do not use promotional superlatives that cannot be substantiated.
 
 Confirmed seed content:
 {json.dumps(seed, ensure_ascii=False)}
@@ -203,7 +218,7 @@ Mandatory generation contract:
         model = route["model"]
         try:
             messages = [
-                {"role": "system", "content": "Return one valid JSON object only."},
+                {"role": "system", "content": f"Return one valid JSON object only. Target language: {language.value}."},
                 {"role": "user", "content": prompt},
             ]
             for contract_attempt in range(2):

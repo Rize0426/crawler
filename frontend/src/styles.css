@@ -67,6 +67,7 @@ button, input, textarea { font: inherit; }
 .section-heading { justify-content: space-between; }
 .form-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 16px; }
 .form-grid .el-input-number { width: 100%; }
+.form-field-wide { grid-column: 1 / -1; }
 .field-source { display: block; width: 100%; margin-top: 4px; color: #76858d; font-size: 11px; }
 .sku-table { border: 1px solid #e0e6e8; }
 .sku-editor-list { display: grid; gap: 12px; }
@@ -116,11 +117,29 @@ button, input, textarea { font: inherit; }
 .table-actions { display: flex; justify-content: flex-end; gap: 4px; }
 .result-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
 .result-actions .el-button { display: inline-flex; align-items: center; gap: 7px; margin: 0; text-decoration: none; }
-.batch-image-results { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
-.batch-image-item { display: grid; grid-template-columns: 160px minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 10px; border: 1px solid #dce3e6; background: white; }
-.batch-image-item img { width: 160px; aspect-ratio: 16 / 9; object-fit: cover; background: #eef1f2; }
+.batch-image-results { display: grid; gap: 24px; margin-bottom: 16px; }
+.generated-product-results { min-width: 0; }
+.generated-product-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 12px; }
+.generated-product-title { min-width: 0; }
+.generated-product-title h3 { margin: 0; font-size: 17px; line-height: 1.5; overflow-wrap: anywhere; }
+.generated-product-title p { margin: 6px 0 0; color: #75838b; font-size: 12px; }
+.generated-product-heading > .el-tag { flex: 0 0 auto; }
+.generated-product-warning { margin-bottom: 12px; }
+.generated-product-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.batch-image-item { display: grid; min-width: 0; grid-template-columns: 160px minmax(0, 1fr); grid-template-rows: 1fr auto; align-items: center; column-gap: 12px; row-gap: 8px; padding: 10px; border: 1px solid #dce3e6; background: white; }
+.generated-image-meta { min-width: 0; }
+.batch-image-item .table-actions { grid-column: 2; }
+.batch-image-item .el-button + .el-button { margin-left: 0; }
+.generated-preview-trigger { width: 160px; height: 160px; padding: 0; border: 1px solid #dce3e6; background: #eef1f2; cursor: zoom-in; }
+.batch-image-item .generated-preview-trigger { grid-row: 1 / 3; }
+.image-slot-placeholder { display: grid; grid-column: 1 / -1; align-content: center; min-height: 160px; padding: 12px; background: #f5f7f8; }
+.batch-image-item img { width: 100%; height: 100%; object-fit: contain; background: #eef1f2; }
 .batch-image-item strong, .batch-image-item small { display: block; overflow-wrap: anywhere; }
 .batch-image-item small { margin-top: 4px; color: #75838b; font-size: 11px; }
+.batch-image-item .image-load-error { color: #b42318; }
+.generated-image-preview { display: grid; gap: 12px; justify-items: center; }
+.generated-image-preview > img { display: block; width: 100%; height: min(70vh, 760px); object-fit: contain; background: #eef1f2; }
+.generated-preview-controls { display: grid; grid-template-columns: 40px minmax(0, 1fr) 40px; align-items: center; gap: 12px; width: min(520px, 100%); text-align: center; }
 .blocker-table { margin-bottom: 16px; }
 .error-text { color: #c53f3f; overflow-wrap: anywhere; }
 .artifact-preview { min-height: 180px; max-width: 100%; }
@@ -205,13 +224,13 @@ button, input, textarea { font: inherit; }
   .sku-form-grid { grid-template-columns: 1fr; }
   .single-submit-layout { grid-template-columns: 1fr; }
   .upload-surface .el-upload, .upload-surface .el-upload-dragger { min-height: 360px; }
-  .single-results, .batch-image-results { grid-template-columns: 1fr; }
+  .single-results, .generated-product-grid { grid-template-columns: 1fr; }
   .source-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .job-strip { grid-template-columns: 1fr; }
   .job-strip > .el-button { margin: 10px; }
   .batch-image-item { grid-template-columns: 112px minmax(0, 1fr); }
-  .batch-image-item img { width: 112px; }
-  .batch-image-item .table-actions { grid-column: 1 / -1; }
+  .generated-preview-trigger { width: 112px; height: 112px; }
+  .batch-image-item .table-actions { grid-column: 2; }
 }
 
 @media (max-width: 600px) {

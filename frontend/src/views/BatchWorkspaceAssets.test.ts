@@ -4,7 +4,8 @@ import { flushPromises, shallowMount, type VueWrapper } from '@vue/test-utils'
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query'
 import { createPinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
-import { api, type BatchDetail, type ProductDraft } from '../api/client'
+import { api, type BatchDetail, type GeneratedImageProduct, type ProductDraft } from '../api/client'
+import { useWorkspaceStore } from '../stores/workspace'
 import BatchWorkspaceView from './BatchWorkspaceView.vue'
 
 const confirm = vi.hoisted(() => vi.fn<(...args: unknown[]) => Promise<void>>())
@@ -19,6 +20,7 @@ vi.mock('element-plus', async (importOriginal) => {
 vi.mock('../api/client', () => ({ api: {
   getBatch: vi.fn(), listPlatformTemplates: vi.fn(), listImports: vi.fn(), saveProduct: vi.fn(),
   uploadProductAssets: vi.fn(), deleteProductAsset: vi.fn(),
+  listArtifacts: vi.fn(), listBlockers: vi.fn(), listGeneratedImages: vi.fn(),
 } }))
 
 const copy = <T,>(value: T): T => JSON.parse(JSON.stringify(value))
@@ -29,7 +31,7 @@ const image = (id: string, role = 'main') => ({
   id, role, filename: `${id}.png`, path: `/storage/${id}.png`, mime_type: 'image/png',
   width: 18, height: 24, sha256: 'a'.repeat(64), sku_id: null,
   sku_labels: [], position: 0, processing_requirements: [], valid: true, warnings: [],
-  public_url: null, public_verified: false, white_background: false,
+  public_url: null, public_verified: false, white_background: false, origin: 'upload', slot: null,
 })
 function product(): ProductDraft {
   return {
@@ -42,7 +44,7 @@ function product(): ProductDraft {
     skus: [{ id: 'sku-1', sku: field('SKU-1'), spec_1: field(), spec_2: field(), spec_3: field(),
       price: field<number>(), stock: field<number>(), image: field(), spec_image: field(), upload_sku_image: false }],
     assets: [image('original')], conflicts: [], last_error: null, form_data: {},
-    created_at: '', updated_at: '', measurement_schema_version: 'mm-v1',
+    created_at: '', updated_at: '', measurement_schema_version: 'mm-v1', generation_snapshot: {},
   }
 }
 
@@ -78,14 +80,20 @@ async function mountPage() {
 
 beforeEach(() => {
   vi.clearAllMocks()
-  server = { id: 'batch-1', name: 'Batch', status: 'draft', sku_count: 1,
+  server = { id: 'batch-1', name: 'Batch', status: 'draft', sku_count: 1, template_key: 'amazon-us-v1',
     image_text_language: 'en', products: [product()] } as BatchDetail
   vi.mocked(api.getBatch).mockImplementation(async () => copy(server))
   vi.mocked(api.listPlatformTemplates).mockResolvedValue([{
     key: 'amazon-us-v1', label: 'Amazon 美国站表单', platform: 'amazon', marketplace: 'us',
     language: 'en-US', rules_summary: '英文 Listing 与 Amazon 美国站字段限制',
+    form_profile: 'amazon-us-v1', title_label: '英文标题', title_min_length: 30,
+    title_max_length: 150, title_language: 'en', spec_format: 'key:value', spec_required: true,
+    image_profile: 'amazon-detail-four-v1', export_profile: 'amazon-us',
   }])
   vi.mocked(api.listImports).mockResolvedValue([])
+  vi.mocked(api.listArtifacts).mockResolvedValue([])
+  vi.mocked(api.listBlockers).mockResolvedValue([])
+  vi.mocked(api.listGeneratedImages).mockResolvedValue({ products: [] })
   confirm.mockResolvedValue(undefined)
   vi.mocked(api.uploadProductAssets).mockImplementation(async (_id, _version, _files, role) => {
     server.products[0].assets.push(image('new', role))
@@ -119,7 +127,97 @@ async function selectImage(sectionIndex = 2) {
   return file
 }
 
+describe('template result displays', () => {
+  it.each([
+    { template: 'amazon-us-v1', count: 4, strategy: 'amazon-detail-four-v1', label: '下载 Amazon 批量导入 XLSX' },
+    { template: 'douyin-miaoshou-v1', count: 6, strategy: 'zh-cn-six-v1', label: '下载妙手 XLSX' },
+  ])('renders $template results even when template metadata is unavailable', async ({ template, count, strategy, label }) => {
+    server.template_key = template
+    server.products[0].title.value = 'A long product title with dimensions and material information'
+    vi.mocked(api.listPlatformTemplates).mockRejectedValueOnce(new Error('Metadata unavailable'))
+    const slots = Array.from({ length: count }, (_, index) => ({
+      slot: `slot-${index}`, order: index + 1, label: `Image ${index + 1}`,
+      usage: 'Details', width: 960, height: 1280,
+    }))
+    const result: GeneratedImageProduct = {
+      product_id: 'product-1', expected_count: count, strategy_version: strategy, slots,
+      images: slots.map((slot) => ({
+        id: slot.slot, product_id: 'product-1', filename: `${slot.slot}.png`, slot: slot.slot,
+        preview_url: `/preview/${slot.slot}`, download_url: `/download/${slot.slot}`,
+        copy_url: `/preview/${slot.slot}`, address_type: 'local' as const, status: 'generated' as const,
+      })).reverse(),
+    }
+    vi.mocked(api.listGeneratedImages).mockResolvedValue({ products: [result] })
+    await mountPage()
+    useWorkspaceStore().activeTab = 'results'
+    await flushPromises()
+
+    const links = wrapper.findAll('.result-actions a')
+    expect(links[0].text()).toBe(label)
+    expect(links[0].attributes('href')).toBe('/api/v1/batches/batch-1/result.xlsx')
+    expect(links).toHaveLength(template === 'amazon-us-v1' ? 2 : 1)
+    const group = wrapper.find('.generated-product-results')
+    expect(group.find('.generated-product-heading h3').text()).toBe(server.products[0].title.value)
+    expect(group.find('.generated-product-heading').text()).toContain(`已生成 ${count}/${count} 张`)
+    const grid = group.find('.generated-product-grid')
+    expect(grid.find('h3').exists()).toBe(false)
+    expect(grid.findAll('.batch-image-item')).toHaveLength(count)
+    expect(grid.findAll('img').map((item) => item.attributes('src'))).toEqual(slots.map((slot) => `/preview/${slot.slot}`))
+    expect(group.find('.is-missing').exists()).toBe(false)
+  })
+
+  it('keeps missing images visible beneath the product heading', async () => {
+    server.template_key = 'douyin-miaoshou-v1'
+    const slots = Array.from({ length: 6 }, (_, index) => ({
+      slot: `slot-${index}`, order: index + 1, label: `Image ${index + 1}`, usage: 'Details', width: 480, height: 480,
+    }))
+    vi.mocked(api.listGeneratedImages).mockResolvedValue({ products: [{
+      product_id: 'product-1', expected_count: 6, strategy_version: 'zh-cn-six-v1', slots, images: [],
+    }] })
+    await mountPage()
+    useWorkspaceStore().activeTab = 'results'
+    await flushPromises()
+    expect(wrapper.findAll('.generated-product-grid .is-missing')).toHaveLength(6)
+    expect(wrapper.find('.generated-product-heading').text()).toContain('已生成 0/6 张')
+    expect(wrapper.find('.generated-product-warning').exists()).toBe(true)
+  })
+})
+
 describe('single-product image actions', () => {
+  it('renders the Miaoshou 17-column input form instead of Amazon-only fields', async () => {
+    server.template_key = 'douyin-miaoshou-v1'
+    server.platform = 'douyin'
+    server.marketplace = 'cn'
+    server.language = 'zh-CN'
+    server.image_text_language = 'zh-CN'
+    server.products[0].form_data = { selling_points: ['便携耐用', '细节清晰'] }
+    vi.mocked(api.listPlatformTemplates).mockResolvedValueOnce([{
+      key: 'douyin-miaoshou-v1', label: '抖音 · 妙手模板 v1', platform: 'douyin', marketplace: 'cn',
+      language: 'zh-CN', rules_summary: '中文妙手数据包；17 列', form_profile: 'miaoshou-v1',
+      title_label: '中文商品标题', title_min_length: 1, title_max_length: 150, title_language: 'zh-CN',
+      spec_format: 'value', spec_required: false,
+      image_profile: 'zh-cn-six-v1', export_profile: 'miaoshou-v1',
+    }])
+
+    await mountPage()
+
+    const labels = wrapper.findAll('[data-label]').map((item) => item.attributes('data-label'))
+    expect(labels).toEqual(expect.arrayContaining(['商品ID', '中文商品标题', '商品属性', 'SKU编码', 'SKU价格', 'SKU库存']))
+    expect(labels).not.toEqual(expect.arrayContaining(['平台类目 ID', '品牌 ID', '重量（kg）', '英文标题']))
+    expect(wrapper.text()).toContain('主图与详情图由六图流程自动填入')
+    const attributes = wrapper.find<HTMLInputElement>('[data-label="商品属性"] input')
+    expect(attributes.element.value).toBe('便携耐用；细节清晰')
+    await attributes.setValue('耐磨；适合桌面摆放')
+    await wrapper.findAll('button').find((button) => button.text() === '保存草稿')!.trigger('click')
+    await flushPromises()
+    expect(server.products[0].form_data.attributes).toBe('耐磨；适合桌面摆放')
+    await attributes.setValue('')
+    await wrapper.findAll('button').find((button) => button.text() === '保存草稿')!.trigger('click')
+    await flushPromises()
+    expect(server.products[0].form_data.attributes).toBe('')
+    expect(attributes.element.value).toBe('')
+  })
+
   it('uploads into an empty section and preserves unsaved text and image roles through refresh', async () => {
     await mountPage()
     const title = wrapper.find<HTMLInputElement>('[data-label="商品标题"] input')

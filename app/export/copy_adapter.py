@@ -64,6 +64,54 @@ def _map_english_vision_sources(draft: ProductDraft, source_file: str) -> list[s
     return mapped
 
 
+def _map_chinese_sources(draft: ProductDraft, source_file: str) -> list[str]:
+    """把确认表单中的中文原文映射到妙手字段，不覆盖人工值。"""
+
+    form_data = draft.form_data if isinstance(draft.form_data, dict) else {}
+    mapped: list[str] = []
+
+    title_candidates = (
+        form_data.get("title_zh"), form_data.get("listing_title_zh"),
+        form_data.get("vision_source_title"), draft.title.value,
+        draft.listing.english_title.value,
+    )
+    title = next((str(value).strip() for value in title_candidates if str(value or "").strip()), "")
+    if title and (draft.title.value in (None, "") or not draft.title.confirmed):
+        draft.title = _vision_field(title, source_file) if form_data.get("vision_source_title") else SourceField(
+            value=title, source=FieldSource.STRUCTURED_FILE, source_file=source_file,
+            confidence=1.0, confirmed=False,
+        )
+        mapped.append("title")
+    # 旧 Listing 字段名称为 english_title；在领域模型迁移前将其作为通用标题镜像。
+    if draft.listing.english_title.value in (None, "") and title:
+        draft.listing.english_title = draft.title.model_copy(deep=True)
+        if "listing.english_title" not in mapped:
+            mapped.append("listing.english_title")
+
+    bullets = _source_list(form_data.get("bullets_zh") or form_data.get("selling_points"))
+    for index, value in enumerate(bullets[:5]):
+        if draft.listing.bullet_points[index].value in (None, ""):
+            draft.listing.bullet_points[index] = SourceField(
+                value=value, source=FieldSource.STRUCTURED_FILE, source_file=source_file,
+                confidence=1.0, confirmed=False,
+            )
+            if "bullet_points" not in mapped:
+                mapped.append("bullet_points")
+    for source_key, field_name in (
+        ("description_zh", "description"), ("listing_description_zh", "description"),
+        ("search_terms_zh", "search_terms"),
+    ):
+        value = str(form_data.get(source_key) or "").strip()
+        target = getattr(draft.listing, field_name)
+        if value and target.value in (None, ""):
+            setattr(draft.listing, field_name, SourceField(
+                value=value, source=FieldSource.STRUCTURED_FILE, source_file=source_file,
+                confidence=1.0, confirmed=False,
+            ))
+            mapped.append(field_name)
+    return mapped
+
+
 def adapt_listing_for_template(
     draft: ProductDraft,
     template_key: str,
@@ -80,6 +128,12 @@ def adapt_listing_for_template(
         "target_language": template.language,
         "mapped_source_fields": [],
     }
+    if template.copy_adapter == "douyin-miaoshou-v1":
+        audit["mapped_source_fields"] = _map_chinese_sources(draft, source_file)
+        audit["translation"] = {"ok": True, "requested_fields": [], "remaining_fields": []}
+        audit["ok"] = True
+        audit["remaining_fields"] = []
+        return draft, audit
     if template.copy_adapter != "amazon-us":
         raise ValueError(f"UNSUPPORTED_COPY_ADAPTER: {template.copy_adapter}")
 

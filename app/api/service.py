@@ -22,6 +22,8 @@ def product_from_record(record: ProductRecord) -> ProductDraft:
     for asset in draft.assets:
         stored = records.get(asset.id)
         if stored:
+            asset.origin = getattr(stored, "origin", "upload")
+            asset.slot = getattr(stored, "slot", None)
             asset.public_url = stored.public_url if stored.public_verified else None
             asset.public_verified = bool(stored.public_verified and stored.public_url)
     return draft
@@ -43,9 +45,13 @@ def sync_product_children(db: Session, record: ProductRecord, draft: ProductDraf
     existing_assets = {item.id: item for item in record.assets}
     for asset in list(record.assets):
         db.delete(asset)
-    record.assets = [
-        AssetRecord(
+    def asset_record(item) -> AssetRecord:
+        existing = existing_assets.get(item.id)
+        same_content = bool(existing and existing.sha256 == item.sha256)
+        return AssetRecord(
             id=item.id, product_id=record.id, role=item.role.value, storage_path=item.path,
+            origin=(getattr(existing, "origin", "upload") if same_content and item.origin == "upload" else item.origin),
+            slot=(item.slot or (getattr(existing, "slot", None) if same_content else None)),
             sku_id=item.sku_id, position=item.position,
             processing_requirements=[
                 *item.processing_requirements,
@@ -57,25 +63,23 @@ def sync_product_children(db: Session, record: ProductRecord, draft: ProductDraf
                 item.public_url
                 if item.public_verified and item.public_url
                 else (
-                    existing_assets[item.id].public_url
-                    if item.id in existing_assets
-                    and existing_assets[item.id].public_verified
-                    and existing_assets[item.id].public_url
-                    and existing_assets[item.id].sha256 == item.sha256
+                    existing.public_url
+                    if same_content
+                    and existing.public_verified
+                    and existing.public_url
                     else None
                 )
             ),
             public_verified=bool(
                 item.public_verified
                 or (
-                    item.id in existing_assets
-                    and existing_assets[item.id].public_verified
-                    and existing_assets[item.id].sha256 == item.sha256
+                    same_content
+                    and existing.public_verified
                 )
             ),
         )
-        for item in draft.assets
-    ]
+
+    record.assets = [asset_record(item) for item in draft.assets]
 
 
 def batch_detail(db: Session, batch_id: UUID) -> BatchDetail:

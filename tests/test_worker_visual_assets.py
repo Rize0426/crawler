@@ -10,9 +10,11 @@ from app.domain.contracts import AssetRole, InputAsset, ProductDraft, SkuDraft
 from app.worker.actors import (
     _apply_visual_asset_classification,
     _draft_sku_candidates,
+    _generated_slot_urls,
     _matched_sku_id,
     _verified_asset_urls,
 )
+from app.api.service import product_from_record
 
 
 class WorkerVisualAssetTests(unittest.TestCase):
@@ -158,6 +160,54 @@ class WorkerVisualAssetTests(unittest.TestCase):
             urls.spec_images_by_sku,
             {str(draft.skus[0].id): {1: "https://cdn.example/size-1.jpg"}},
         )
+
+    def test_generated_slot_identity_prefers_database_metadata(self) -> None:
+        records = [
+            SimpleNamespace(
+                id=uuid4(), position=0, origin="generated", slot="00_product_main_plain",
+                storage_path="C:/renamed/result.jpg", public_verified=True,
+                public_url="https://cdn.example/plain.jpg",
+            ),
+            SimpleNamespace(
+                id=uuid4(), position=1, origin="upload", slot=None,
+                storage_path="C:/legacy/images/01_lifestyle_atmosphere.jpg", public_verified=True,
+                public_url="https://cdn.example/lifestyle.jpg",
+            ),
+            SimpleNamespace(
+                id=uuid4(), position=2, origin="upload", slot=None,
+                storage_path="C:/uploads/00_product_main_text.jpg", public_verified=True,
+                public_url="https://cdn.example/not-generated.jpg",
+            ),
+            SimpleNamespace(
+                id=uuid4(), position=3, origin="generated", slot="00_product_main_plain",
+                storage_path="C:/renamed/retry.jpg", public_verified=True,
+                public_url="https://cdn.example/plain-retry.jpg",
+            ),
+        ]
+
+        self.assertEqual(_generated_slot_urls(records), {
+            "00_product_main_plain": "https://cdn.example/plain-retry.jpg",
+            "01_lifestyle_atmosphere": "https://cdn.example/lifestyle.jpg",
+        })
+
+    def test_product_response_restores_persisted_generated_identity(self) -> None:
+        asset = InputAsset(
+            path="result.jpg", filename="result.jpg", mime_type="image/jpeg",
+            width=480, height=480, sha256="a" * 64,
+        )
+        draft = ProductDraft(assets=[asset])
+        record = SimpleNamespace(
+            draft=draft.model_dump(mode="json"),
+            assets=[SimpleNamespace(
+                id=asset.id, origin="generated", slot="00_product_main_plain",
+                public_url=None, public_verified=False,
+            )],
+        )
+
+        restored = product_from_record(record)
+
+        self.assertEqual(restored.assets[0].origin, "generated")
+        self.assertEqual(restored.assets[0].slot, "00_product_main_plain")
 
 
 if __name__ == "__main__":

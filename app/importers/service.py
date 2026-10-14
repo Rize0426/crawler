@@ -44,7 +44,10 @@ _FACT_FIELDS = {
 # 商品基础信息的中英文别名；标签归一化后再匹配，兼容常见的表单导出写法。
 _FIELD_ALIASES = {
     "title": ("title", "producttitle", "productname", "商品标题", "商品名称", "产品名称", "标题", "英文标题", "englishtitle", "suggestedtitle"),
-    "spu": ("spu", "spu编码", "商品组编码", "商品组id", "产品组编码", "styleid","商品编号","SPU（商品组编码）"),
+    "spu": (
+        "spu", "spu编码", "商品id", "商品ID", "商品组编码", "商品组id",
+        "产品组编码", "styleid", "商品编号", "SPU（商品组编码）",
+    ),
     "category_id": ("categoryid", "category_id", "平台类目id", "平台类目编号", "类目id", "类目编号","类目信息","平台类目 ID"),
     "brand_id": ("brandid", "brand_id", "品牌id","品牌ID：", "品牌编号", "品牌名称", "brandname", "brand"),
     "weight": ("weight", "weightkg", "重量", "商品重量", "净重", "毛重"),
@@ -166,9 +169,18 @@ def _parse_txt_skus(lines: list[str], source_file: str) -> list[SkuDraft]:
     """按 SKU 编号分组解析规格、价格和库存，支持标签归一化及任意顺序。"""
 
     records: list[dict[str, Any]] = []
-    current: dict[str, Any] | None = None
+    current: dict[str, Any] = {}
     # 标签归一化后匹配，兼容“商品SKU编号/商品 SKU 编号”等写法。
     sku_header = re.compile(r"^([^:：]{1,100})\s*[:：]\s*(.+)$")
+
+    def finish_current() -> None:
+        nonlocal current
+        if current.get("sku"):
+            if not current.get("spec_1") and current.get("spec_name"):
+                current["spec_1"] = current["spec_name"]
+            records.append(current)
+        current = {}
+
     for raw_line in lines:
         match = sku_header.match(raw_line.strip())
         if not match:
@@ -176,16 +188,23 @@ def _parse_txt_skus(lines: list[str], source_file: str) -> list[SkuDraft]:
         label, raw_value = match.group(1).strip(), match.group(2).strip()
         normalized = _normalize_label(label)
         value = raw_value.strip().strip('"“”')
-        if normalized in {"商品sk编号", "商品sku编号", "sk编号", "sku编号", "sku"} or (
-            normalized.startswith("商品sku") and normalized.endswith("编号")
+        if normalized in {
+            "商品sk编号", "商品sku编号", "商品sku编码", "sk编号", "sku编号", "sku编码", "sku",
+        } or (
+            normalized.startswith("商品sku") and normalized.endswith(("编号", "编码"))
         ):
-            if current and current.get("sku"):
-                records.append(current)
-            current = {"sku": value}
+            if current.get("sku"):
+                finish_current()
+            current["sku"] = value
             continue
-        if current is None:
+        if normalized in {"sku规格名称", "规格名称", "skuspecname"}:
+            if current.get("sku"):
+                finish_current()
+            current["spec_name"] = value
             continue
         if normalized in {"规格1", "spec1", "specification1"}:
+            if current.get("sku") and ("price" in current or "stock" in current):
+                finish_current()
             current["spec_1"] = value
         elif normalized in {"规格2", "spec2", "specification2"}:
             current["spec_2"] = value
@@ -195,8 +214,7 @@ def _parse_txt_skus(lines: list[str], source_file: str) -> list[SkuDraft]:
             current["price"] = _sku_value_from_line(label, raw_value, "price")
         elif normalized.endswith("库存") or normalized.endswith("数量") or normalized in {"库存", "stock", "inventory"}:
             current["stock"] = _sku_value_from_line(label, raw_value, "stock")
-    if current and current.get("sku"):
-        records.append(current)
+    finish_current()
 
     result: list[SkuDraft] = []
     seen: set[str] = set()
@@ -211,6 +229,41 @@ def _parse_txt_skus(lines: list[str], source_file: str) -> list[SkuDraft]:
                 setattr(sku, field_name, _source(record[field_name], source_file))
         result.append(sku)
     return result
+
+
+_MIAOSHOU_ATTRIBUTE_LABELS = {
+    "产品特色": "产品特色",
+    "商品特色": "商品特色",
+    "核心卖点": "核心卖点",
+    "卖点": "卖点",
+    "材质": "材质",
+    "适用场景": "适用场景",
+    "适用人群用途": "适用人群/用途",
+    "适用人群": "适用人群",
+    "用途": "用途",
+}
+
+
+def parse_miaoshou_attributes(lines: list[str]) -> str:
+    """从妙手 TXT 的明确标签提取商品属性，不把相邻未知正文误并入。"""
+
+    direct_values: list[str] = []
+    labeled_values: list[str] = []
+    for raw_line in lines:
+        match = re.match(r"^([^:：]{1,60})\s*[:：]\s*(.*)$", raw_line.strip())
+        if not match:
+            continue
+        label, value = match.group(1).strip(), match.group(2).strip()
+        if not value:
+            continue
+        normalized = _normalize_label(label)
+        if normalized == "商品属性":
+            direct_values.append(value)
+            continue
+        canonical = _MIAOSHOU_ATTRIBUTE_LABELS.get(normalized)
+        if canonical:
+            labeled_values.append(f"{canonical}：{value}")
+    return "\n".join(dict.fromkeys([*direct_values, *labeled_values]))
 
 
 def _normalize_label(value: str) -> str:
@@ -324,6 +377,7 @@ def complete_missing_fields(
     config: dict[str, str] | None = None,
     *,
     source_file: str = "light_model",
+    form_profile: str = "amazon-us-v1",
 ) -> tuple[ProductDraft, dict[str, Any]]:
     """仅针对缺失字段调用轻量模型，失败时保留本地解析结果并返回审计信息。"""
 
@@ -336,6 +390,35 @@ def complete_missing_fields(
         if field_name:
             local_values[field_name] = match.group(2).strip()
     apply_fact_fields(draft, local_values, source_file=source_file, source=FieldSource.TXT)
+    attributes = parse_miaoshou_attributes(str(text or "").splitlines())
+    if attributes and "attributes" not in draft.form_data:
+        draft.form_data["attributes"] = attributes
+
+    if form_profile == "miaoshou-v1":
+        title = str(draft.form_data.get("title_zh") or "").strip()
+        if title and draft.title.value in (None, ""):
+            draft.title = _source(title, source_file, FieldSource.TXT)
+        required: dict[str, Any] = {
+            "spu": draft.spu.value,
+            "title": draft.title.value,
+        }
+        for index, sku in enumerate(draft.skus):
+            required.update({
+                f"skus.{index}.sku": sku.sku.value,
+                f"skus.{index}.price": sku.price.value,
+                f"skus.{index}.stock": sku.stock.value,
+            })
+        missing = [name for name, value in required.items() if value in (None, "")]
+        return draft, {
+            "profile": form_profile,
+            "requested_fields": missing,
+            "remaining_fields": missing,
+            "model": None,
+            "called": False,
+            "ok": not missing,
+            "reason": "deterministic_template_parser",
+        }
+
     missing = missing_fact_fields(draft)
     audit: dict[str, Any] = {
         "requested_fields": missing,
@@ -522,6 +605,9 @@ def import_txt(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
         result.form_data.setdefault("description_zh", description_zh)
     if search_terms_zh:
         result.form_data.setdefault("search_terms_zh", search_terms_zh)
+    attributes = parse_miaoshou_attributes(lines)
+    if attributes:
+        result.form_data.setdefault("attributes", attributes)
     result.listing.raw_text = text
     if title_en:
         title_line = next(
@@ -612,7 +698,7 @@ def apply_vision_form_data(
         return draft
     current = dict(draft.form_data)
     for key, value in form_data.items():
-        if value not in (None, "", []):
+        if value not in (None, "", []) and current.get(key) in (None, "", []):
             current[key] = value
     draft.form_data = current
 

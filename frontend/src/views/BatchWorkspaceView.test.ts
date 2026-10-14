@@ -43,4 +43,23 @@ describe('批次 SKU 与规格图片交互', () => {
     expect(styles).toContain('.sku-row-actions { flex: 1 1 100%; justify-content: space-between; }')
     expect(styles).toContain('.asset-grid { grid-template-columns: minmax(0, 1fr); }')
   })
+
+  it('结果中心按槽位展示完整图片并支持同商品图册预览', () => {
+    expect(source).toContain('productImages.slots')
+    expect(source).toContain('generatedCount(productImages)')
+    expect(source).toContain('openGeneratedPreview(productImages, slot.slot)')
+    expect(source).toContain('generatedPreviewImages')
+    expect(source).toContain('moveGeneratedPreview(-1)')
+    expect(source).toContain('moveGeneratedPreview(1)')
+    expect(source).toContain('浏览器加载失败，可下载原图后检查')
+    expect(styles).toContain('object-fit: contain')
+    expect(styles).not.toContain('.batch-image-item img { width: 160px; aspect-ratio: 16 / 9; object-fit: cover;')
+  })
+
+  it('妙手结果提供六图和独立命名的 XLSX 下载入口', () => {
+    expect(source).toContain("isMiaoshouForm ? '下载妙手 XLSX' : '下载 Amazon 批量导入 XLSX'")
+    expect(source).toContain('v-if="isAmazonForm"')
+    expect(source).not.toContain('result.csv')
+    expect(source).toContain('productImages.expected_count')
+  })
 })

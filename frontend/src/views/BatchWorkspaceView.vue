@@ -27,8 +27,8 @@ import {
   type UploadFile,
   type UploadInstance,
 } from 'element-plus'
-import { AlertCircle, ArrowLeft, Check, Clipboard, Download, Eye, FileCheck2, LoaderCircle, Play, Plus, RotateCcw, Save, Trash2, Upload, X } from 'lucide-vue-next'
-import { api, type ArtifactPreview, type GeneratedImage, type ImportRecord, type ProductDraft } from '../api/client'
+import { AlertCircle, ArrowLeft, Check, ChevronLeft, ChevronRight, Clipboard, Download, Eye, FileCheck2, LoaderCircle, Play, Plus, RotateCcw, Save, Trash2, Upload, X } from 'lucide-vue-next'
+import { api, type ArtifactPreview, type GeneratedImage, type GeneratedImageProduct, type ImportRecord, type ProductDraft } from '../api/client'
 import { useWorkspaceStore } from '../stores/workspace'
 
 const route = useRoute()
@@ -47,6 +47,10 @@ const previewVisible = ref(false)
 const previewLoading = ref(false)
 const previewName = ref('')
 const artifactPreview = ref<ArtifactPreview | null>(null)
+const generatedPreviewVisible = ref(false)
+const generatedPreviewProduct = ref<GeneratedImageProduct | null>(null)
+const generatedPreviewIndex = ref(0)
+const failedGeneratedImageIds = ref(new Set<string>())
 const runPending = ref(false)
 const assetPending = ref(false)
 const deletingAssetId = ref('')
@@ -58,8 +62,11 @@ function cloneDraft(product: ProductDraft): ProductDraft {
   // Vue Query 返回的响应可能被包装为 Proxy，JSON 契约克隆可避免 structuredClone 的 DataCloneError。
   const draft = JSON.parse(JSON.stringify(product)) as ProductDraft
   // 兼容旧批次与尚未更新的 OpenAPI 快照，确保新增字段在页面内具有稳定默认值。
+  draft.generation_snapshot = draft.generation_snapshot || {}
   draft.skus.forEach((sku) => { sku.upload_sku_image = sku.upload_sku_image === true })
   draft.assets.forEach((asset) => {
+    asset.origin = asset.origin || 'upload'
+    asset.slot = asset.slot || null
     asset.sku_labels = Array.isArray(asset.sku_labels)
       ? asset.sku_labels.filter((label) => typeof label === 'string' && label.trim())
       : []
@@ -83,6 +90,61 @@ const selectedTemplate = computed(() => (templates.data.value ?? []).find(
 ))
 const templateLabel = computed(() => selectedTemplate.value?.label ?? batch.data.value?.template_key ?? '平台模板')
 const templateRules = computed(() => selectedTemplate.value?.rules_summary ?? '按所选平台模板执行字段与发布限制')
+const templateKey = computed(() => batch.data.value?.template_key ?? '')
+const isMiaoshouForm = computed(() => templateKey.value === 'douyin-miaoshou-v1')
+const isAmazonForm = computed(() => templateKey.value === 'amazon-us-v1')
+const resultFileLabel = computed(() => isMiaoshouForm.value ? '妙手批量导入 XLSX' : 'Amazon 批量导入 XLSX')
+const imageStrategyLabels: Record<string, string> = {
+  'zh-cn-six-v1': '中文六图',
+  'amazon-detail-four-v1': 'Amazon 四图',
+  'legacy-four-v1': '历史四图',
+}
+const imageStrategyLabel = (version: string) => imageStrategyLabels[version] ?? '历史图片'
+const miaoshouAttributes = computed({
+  get: () => {
+    const formData = localDraft.value?.form_data ?? {}
+    const value = Object.prototype.hasOwnProperty.call(formData, 'attributes')
+      ? formData.attributes
+      : formData.selling_points ?? formData.material ?? ''
+    return Array.isArray(value)
+      ? value.map((item) => String(item).trim()).filter(Boolean).join('；')
+      : String(value ?? '')
+  },
+  set: (value: string) => {
+    if (localDraft.value) localDraft.value.form_data.attributes = value
+  },
+})
+const generatedProducts = computed<GeneratedImageProduct[]>(() => generatedImages.data.value?.products ?? [])
+function imageForSlot(productImages: GeneratedImageProduct, slot: string) {
+  return productImages.images.find((image) => image.slot === slot)
+}
+function orderedGeneratedImages(productImages: GeneratedImageProduct) {
+  return productImages.slots
+    .map((slot) => imageForSlot(productImages, slot.slot))
+    .filter((image): image is GeneratedImage => Boolean(image))
+}
+function generatedCount(productImages: GeneratedImageProduct) {
+  return productImages.slots.filter((slot) => imageForSlot(productImages, slot.slot)).length
+}
+const generatedPreviewImages = computed(() => generatedPreviewProduct.value
+  ? orderedGeneratedImages(generatedPreviewProduct.value)
+  : [])
+const generatedPreviewImage = computed(() => generatedPreviewImages.value[generatedPreviewIndex.value])
+function openGeneratedPreview(productImages: GeneratedImageProduct, slot: string) {
+  const images = orderedGeneratedImages(productImages)
+  const index = images.findIndex((image) => image.slot === slot)
+  if (index < 0) return
+  generatedPreviewProduct.value = productImages
+  generatedPreviewIndex.value = index
+  generatedPreviewVisible.value = true
+}
+function moveGeneratedPreview(offset: number) {
+  const count = generatedPreviewImages.value.length
+  if (count) generatedPreviewIndex.value = (generatedPreviewIndex.value + offset + count) % count
+}
+function markGeneratedImageFailed(id: string) {
+  failedGeneratedImageIds.value = new Set([...failedGeneratedImageIds.value, id])
+}
 const selected = computed(() => products.value.find((item) => item.id === store.selectedProductId) ?? products.value[0])
 // 排队与执行期间保持本次确认输入不变，防止后续保存使不同阶段读取不同版本。
 const activeProductStatuses = new Set(['queued', 'collecting', 'ranking', 'generating_copy', 'generating_images', 'uploading_assets', 'exporting'])
@@ -197,7 +259,7 @@ const assetRoleLabel: Record<string, string> = {
   spec_1_image: '规格 1 图片', spec_2_image: '规格 2 图片', spec_3_image: '规格 3 图片', other: '其他',
 }
 const artifactKindLabel: Record<string, string> = {
-  batch_full_draft: '主结果', optimized_copy: '优化文案',
+  batch_full_draft: '批量导入数据', optimized_copy: '优化文案',
 }
 const assetRoleOptions = Object.entries(assetRoleLabel).map(([value, label]) => ({ value, label }))
 const slottedAssetRoles = new Set(['sku', 'spec_1_image', 'spec_2_image', 'spec_3_image'])
@@ -519,7 +581,16 @@ onBeforeUnmount(() => eventSource?.close())
 
           <main v-if="localDraft" class="editor">
             <el-alert v-if="conflictMessage" :title="conflictMessage" type="warning" show-icon :closable="false" />
-            <section class="form-section">
+            <section v-if="isMiaoshouForm" class="form-section">
+              <div class="section-heading"><div><h2>妙手商品信息</h2><p>对应模板的商品ID、商品标题和商品属性；主图与详情图由六图流程自动填入。</p></div><el-tag effect="plain">17 列模板</el-tag></div>
+              <el-form label-position="top" class="form-grid" :disabled="editingLocked">
+                <el-form-item label="商品ID" required><el-input v-model="localDraft.spu.value" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.spu)" /><small class="field-source">同一商品的多个 SKU 共用该商品ID</small></el-form-item>
+                <el-form-item label="中文商品标题" required><el-input v-model="localDraft.title.value" :minlength="selectedTemplate?.title_min_length ?? 1" :maxlength="selectedTemplate?.title_max_length ?? 150" show-word-limit @update:model-value="markManual(localDraft.title)" /><small class="field-source">1-150 个字符 · {{ sourceLabel[localDraft.title.source] }}</small></el-form-item>
+                <el-form-item label="商品属性" class="form-field-wide"><el-input v-model="miaoshouAttributes" type="textarea" :rows="3" maxlength="1000" show-word-limit placeholder="可填写材质、功能、适用场景等已确认事实；选填" /><small class="field-source">写入模板 Q 列；请勿填写未经确认的品牌、材质或认证</small></el-form-item>
+              </el-form>
+            </section>
+
+            <section v-else class="form-section">
               <h2>基础信息</h2>
               <el-form label-position="top" class="form-grid" :disabled="editingLocked">
                 <el-form-item label="商品标题" required><el-input v-model="localDraft.title.value" minlength="30" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.title)" /><small class="field-source">30-150 characters, English only · {{ sourceLabel[localDraft.title.source] }}</small></el-form-item>
@@ -536,7 +607,7 @@ onBeforeUnmount(() => eventSource?.close())
               </el-form>
             </section>
 
-            <section class="form-section">
+            <section v-if="!isMiaoshouForm" class="form-section">
               <h2>Listing</h2>
               <el-form label-position="top" :disabled="editingLocked">
                 <el-form-item label="英文标题" required><el-input v-model="localDraft.listing.english_title.value" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.listing.english_title)" /></el-form-item>
@@ -549,23 +620,23 @@ onBeforeUnmount(() => eventSource?.close())
             </section>
 
             <section class="form-section">
-              <div class="section-heading"><h2>SKU</h2><el-button :icon="Plus" :disabled="editingLocked" @click="addSku">新增变体</el-button></div>
+              <div class="section-heading"><div><h2>{{ isMiaoshouForm ? '妙手 SKU 信息' : 'SKU' }}</h2><p v-if="isMiaoshouForm">每个 SKU 对应模板一行；规格为空时可作为单规格商品。</p></div><el-button :icon="Plus" :disabled="editingLocked" @click="addSku">新增变体</el-button></div>
               <div class="sku-editor-list">
                 <article v-for="(sku, index) in localDraft.skus" :key="sku.id" class="sku-editor-row">
                   <div class="sku-row-heading">
                     <strong>变体 {{ index + 1 }}</strong>
                     <div class="sku-row-actions">
-                      <el-checkbox v-model="sku.upload_sku_image" :disabled="editingLocked">上传 SKU 图片</el-checkbox>
+                      <el-checkbox v-model="sku.upload_sku_image" :disabled="editingLocked">{{ isMiaoshouForm ? '填写 SKU 规格图' : '上传 SKU 图片' }}</el-checkbox>
                       <el-button :icon="X" circle title="删除 SKU" :disabled="editingLocked || localDraft.skus.length === 1" @click="removeSku(index)" />
                     </div>
                   </div>
                   <el-form label-position="top" class="form-grid sku-form-grid" :disabled="editingLocked">
-                    <el-form-item label="SKU 编码" required><el-input v-model="sku.sku.value" maxlength="150" show-word-limit @update:model-value="markManual(sku.sku)" /></el-form-item>
-                    <el-form-item label="规格 1" required><el-input v-model="sku.spec_1.value" placeholder="color:Black" @update:model-value="markManual(sku.spec_1)" /></el-form-item>
-                    <el-form-item label="规格 2"><el-input v-model="sku.spec_2.value" placeholder="size:L（可选）" @update:model-value="markManual(sku.spec_2)" /></el-form-item>
-                    <el-form-item label="规格 3"><el-input v-model="sku.spec_3.value" @update:model-value="markManual(sku.spec_3)" /></el-form-item>
-                    <el-form-item label="售价" required><el-input-number v-model="sku.price.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(sku.price)" /></el-form-item>
-                    <el-form-item label="库存" required><el-input-number v-model="sku.stock.value" :min="0" :max="99999" :precision="0" controls-position="right" @update:model-value="markManual(sku.stock)" /></el-form-item>
+                    <el-form-item :label="isMiaoshouForm ? 'SKU编码' : 'SKU 编码'" required><el-input v-model="sku.sku.value" maxlength="150" show-word-limit @update:model-value="markManual(sku.sku)" /></el-form-item>
+                    <el-form-item label="规格 1" :required="!isMiaoshouForm"><el-input v-model="sku.spec_1.value" :placeholder="isMiaoshouForm ? '例如：红；导出时自动去除“颜色:”前缀' : 'color:Black'" @update:model-value="markManual(sku.spec_1)" /></el-form-item>
+                    <el-form-item label="规格 2"><el-input v-model="sku.spec_2.value" :placeholder="isMiaoshouForm ? '例如：L（可选）' : 'size:L（可选）'" @update:model-value="markManual(sku.spec_2)" /></el-form-item>
+                    <el-form-item label="规格 3"><el-input v-model="sku.spec_3.value" placeholder="可选" @update:model-value="markManual(sku.spec_3)" /></el-form-item>
+                    <el-form-item :label="isMiaoshouForm ? 'SKU价格' : '售价'" required><el-input-number v-model="sku.price.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(sku.price)" /></el-form-item>
+                    <el-form-item :label="isMiaoshouForm ? 'SKU库存' : '库存'" required><el-input-number v-model="sku.stock.value" :min="0" :max="99999" :precision="0" controls-position="right" @update:model-value="markManual(sku.stock)" /></el-form-item>
                   </el-form>
                 </article>
               </div>
@@ -623,15 +694,26 @@ onBeforeUnmount(() => eventSource?.close())
           <div><span>阻塞项</span><strong>{{ blockers.data.value?.length ?? 0 }}</strong></div>
         </div>
         <section class="result-actions">
-          <a class="el-button el-button--primary" :href="`/api/v1/batches/${batchId}/result.xlsx`"><Download :size="16" />下载批量导入结果</a>
-          <a class="el-button" :href="`/api/v1/batches/${batchId}/validated-result.xlsx`"><FileCheck2 :size="16" />下载仅通过校验的数据</a>
+          <a v-if="isMiaoshouForm || isAmazonForm" class="el-button el-button--primary" :href="`/api/v1/batches/${batchId}/result.xlsx`"><Download :size="16" />{{ isMiaoshouForm ? '下载妙手 XLSX' : '下载 Amazon 批量导入 XLSX' }}</a>
+          <a v-if="isAmazonForm" class="el-button" :href="`/api/v1/batches/${batchId}/validated-result.xlsx`"><FileCheck2 :size="16" />下载仅通过校验的数据</a>
         </section>
-        <section v-if="generatedImages.data.value?.length" class="batch-image-results">
-          <article v-for="image in generatedImages.data.value" :key="image.id" class="batch-image-item">
-            <img :src="image.preview_url" :alt="image.filename" />
-            <div><strong>{{ image.slot }}</strong><small>{{ image.address_type === 'public' ? '公网 HTTPS' : '本地鉴权地址' }}</small></div>
-            <div class="table-actions"><el-button :icon="Eye" circle title="预览图片" tag="a" target="_blank" :href="image.preview_url" /><el-button :icon="Clipboard" circle title="复制 URL" @click="copyGeneratedUrl(image)" /><el-button :icon="Download" circle title="下载原图" tag="a" :href="image.download_url" /></div>
-          </article>
+        <section class="batch-image-results">
+          <section v-for="productImages in generatedProducts" :key="productImages.product_id" class="generated-product-results">
+            <header class="generated-product-heading"><div class="generated-product-title"><h3>{{ products.find((product) => product.id === productImages.product_id)?.title.value || '商品' }}</h3><p>已生成 {{ generatedCount(productImages) }}/{{ productImages.expected_count }} 张 · {{ imageStrategyLabel(productImages.strategy_version) }}</p></div><el-tag effect="plain">{{ productImages.expected_count }} 张</el-tag></header>
+            <el-alert v-if="generatedCount(productImages) < productImages.expected_count" class="generated-product-warning" title="部分图片尚未生成" type="warning" show-icon :closable="false" />
+            <div class="generated-product-grid">
+              <article v-for="slot in productImages.slots" :key="slot.slot" class="batch-image-item" :class="{ 'is-missing': !imageForSlot(productImages, slot.slot) }">
+                <template v-if="imageForSlot(productImages, slot.slot)">
+                  <button class="generated-preview-trigger" type="button" :aria-label="`预览${slot.label}`" @click="openGeneratedPreview(productImages, slot.slot)"><img :src="imageForSlot(productImages, slot.slot)!.preview_url" :alt="slot.label" @error="markGeneratedImageFailed(imageForSlot(productImages, slot.slot)!.id)" /></button>
+                  <div class="generated-image-meta"><strong>{{ slot.label }}</strong><small>{{ slot.usage }} · {{ imageForSlot(productImages, slot.slot)!.status === 'uploaded' ? '已上传验证' : '已生成待上传' }}</small><small v-if="failedGeneratedImageIds.has(imageForSlot(productImages, slot.slot)!.id)" class="image-load-error">浏览器加载失败，可下载原图后检查</small></div>
+                  <div class="table-actions"><el-button :icon="Eye" circle title="预览图片" @click="openGeneratedPreview(productImages, slot.slot)" /><el-button :icon="Clipboard" circle title="复制 URL" @click="copyGeneratedUrl(imageForSlot(productImages, slot.slot)!)" /><el-button :icon="Download" circle title="下载原图" tag="a" :href="imageForSlot(productImages, slot.slot)!.download_url" /></div>
+                </template>
+                <template v-else>
+                  <div class="image-slot-placeholder"><strong>{{ slot.label }}</strong><small>等待生成 · {{ slot.usage }}</small></div>
+                </template>
+              </article>
+            </div>
+          </section>
         </section>
         <el-table v-if="blockers.data.value?.length" :data="blockers.data.value" class="data-table blocker-table">
           <el-table-column prop="message" label="阻塞原因" min-width="260" />
@@ -641,7 +723,7 @@ onBeforeUnmount(() => eventSource?.close())
         </el-table>
         <el-table :data="artifacts.data.value ?? []" class="data-table" empty-text="流水线完成后将在这里显示产物">
           <el-table-column prop="filename" label="文件" min-width="260" />
-          <el-table-column label="类型" min-width="180"><template #default="scope">{{ artifactKindLabel[scope.row.kind] ?? '流水线产物' }}</template></el-table-column>
+          <el-table-column label="类型" min-width="180"><template #default="scope">{{ scope.row.kind === 'batch_full_draft' ? resultFileLabel : artifactKindLabel[scope.row.kind] ?? '流水线产物' }}</template></el-table-column>
           <el-table-column width="110" align="right"><template #default="scope"><div class="table-actions"><el-button :icon="Eye" circle title="在线预览" @click="openArtifactPreview(asArtifact(scope.row))" /><el-button :icon="Download" circle title="下载" tag="a" :href="`/api/v1/artifacts/${scope.row.id}/download`" /></div></template></el-table-column>
         </el-table>
       </el-tab-pane>
@@ -667,6 +749,16 @@ onBeforeUnmount(() => eventSource?.close())
         </template>
         <pre v-else-if="artifactPreview?.type === 'json'">{{ JSON.stringify(artifactPreview.value, null, 2) }}</pre>
         <pre v-else-if="artifactPreview?.type === 'text'">{{ artifactPreview.value }}</pre>
+      </div>
+    </el-dialog>
+    <el-dialog v-model="generatedPreviewVisible" :title="generatedPreviewImage?.label || '生成图片预览'" width="min(960px, 94vw)" class="generated-preview-dialog">
+      <div v-if="generatedPreviewImage" class="generated-image-preview">
+        <img :src="generatedPreviewImage.preview_url" :alt="generatedPreviewImage.label || generatedPreviewImage.slot" @error="markGeneratedImageFailed(generatedPreviewImage.id)" />
+        <div class="generated-preview-controls">
+          <el-button :icon="ChevronLeft" circle title="上一张" :disabled="generatedPreviewImages.length < 2" @click="moveGeneratedPreview(-1)" />
+          <span>{{ generatedPreviewIndex + 1 }} / {{ generatedPreviewImages.length }} · {{ generatedPreviewImage.usage }}</span>
+          <el-button :icon="ChevronRight" circle title="下一张" :disabled="generatedPreviewImages.length < 2" @click="moveGeneratedPreview(1)" />
+        </div>
       </div>
     </el-dialog>
   </section>

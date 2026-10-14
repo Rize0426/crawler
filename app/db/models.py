@@ -86,6 +86,8 @@ class AssetRecord(TimestampMixin, Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     product_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("products.id", ondelete="CASCADE"), index=True)
     role: Mapped[str] = mapped_column(String(40))
+    origin: Mapped[str] = mapped_column(String(20), default="upload", server_default="upload")
+    slot: Mapped[str | None] = mapped_column(String(80), nullable=True)
     sku_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)
     position: Mapped[int] = mapped_column(Integer, default=0)
     processing_requirements: Mapped[list[str]] = mapped_column(JSONB, default=list)

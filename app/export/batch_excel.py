@@ -31,6 +31,7 @@ class VerifiedAssetUrls:
     spec_requested_by_sku: dict[str, set[int]] = field(default_factory=dict)
     carousel: tuple[str, ...] = ()
     details: tuple[str, ...] = ()
+    generated_by_slot: dict[str, str] = field(default_factory=dict)
     verified: bool = False
     # 旧 worker 构造参数暂时保留；新导出不会用全局图片回填任一 SKU 槽位。
     sku: str = ""
@@ -220,6 +221,95 @@ def product_rows(
     return rows, issues
 
 
+def _miaoshou_spec_value(field: Any) -> str:
+    value = str(_field_value(field) or "").strip()
+    if ":" in value or "：" in value:
+        value = re.split(r"[:：]", value, maxsplit=1)[1].strip()
+    return value
+
+
+def _miaoshou_sku_spec_name(sku: Any) -> str:
+    values = [_miaoshou_spec_value(getattr(sku, name)) for name in ("spec_1", "spec_2", "spec_3")]
+    return " / ".join(value for value in values if value)
+
+
+def miaoshou_title(product: ProductDraft) -> str:
+    """妙手只使用确认表单中的中文标题，不依赖 Listing 文案生成。"""
+
+    form_data = product.form_data if isinstance(product.form_data, dict) else {}
+    confirmed = str(_field_value(product.title) or "").strip() if product.title.confirmed else ""
+    return str(
+        confirmed
+        or form_data.get("title_zh")
+        or _field_value(product.title)
+        or ""
+    ).strip()
+
+
+def miaoshou_product_rows(
+    product: ProductDraft,
+    assets: VerifiedAssetUrls,
+    *,
+    first_excel_row: int,
+) -> tuple[list[dict[str, Any]], list[ValidationIssue]]:
+    """构造抖音妙手 17 列行；所有图片只来自当前生成槽位。"""
+
+    form_data = product.form_data if isinstance(product.form_data, dict) else {}
+    title = miaoshou_title(product)
+    attributes = (
+        form_data.get("attributes")
+        if "attributes" in form_data
+        else form_data.get("selling_points") or form_data.get("material") or ""
+    )
+    if isinstance(attributes, list):
+        attributes = "；".join(str(value).strip() for value in attributes if str(value).strip())
+    plain = assets.generated_by_slot.get("00_product_main_plain", "")
+    detail_slots = tuple(
+        assets.generated_by_slot.get(slot, "")
+        for slot in (
+            "00_product_main_plain", "00_product_main_text",
+            "01_lifestyle_atmosphere", "02_detail_closeup",
+            "03_features_function", "04_dimensions_specs",
+        )
+    )
+    detail_urls = tuple(value for value in detail_slots if value)
+    rows: list[dict[str, Any]] = []
+    issues: list[ValidationIssue] = []
+    for offset, sku in enumerate(product.skus):
+        row = first_excel_row + offset
+        sku_value = _field_value(sku.sku)
+        price = _field_value(sku.price)
+        stock = _field_value(sku.stock)
+        values = {
+            "spu": _field_value(product.spu), "title": title,
+            "sku_spec_name": _miaoshou_sku_spec_name(sku),
+            "spec_1": _miaoshou_spec_value(sku.spec_1),
+            "spec_2": _miaoshou_spec_value(sku.spec_2),
+            "spec_3": _miaoshou_spec_value(sku.spec_3),
+            "sku": sku_value, "price": price, "inventory": stock,
+            "sku_image": assets.sku_by_id.get(str(sku.id), "") if sku.upload_sku_image else "",
+            "main_image_1": plain, "main_image_2": "", "main_image_3": "", "main_image_4": "", "main_image_5": "",
+            "detail_images": ",".join(detail_urls), "attributes": str(attributes),
+        }
+        for field in ("spu", "title", "sku", "price", "inventory", "main_image_1", "detail_images"):
+            if values[field] in (None, ""):
+                issues.append(ValidationIssue(
+                    level=IssueLevel.ERROR, code="EXPORT_REQUIRED_FIELD",
+                    message=f"妙手导出必填字段为空: {field}", product_id=product.id,
+                    spu=_field_value(product.spu), sku=str(sku_value or ""), field=field, excel_row=row,
+                ))
+        urls = list(detail_urls)
+        if not assets.verified or not plain.startswith("https://") or len(urls) != 6 or not all(url.startswith("https://") for url in urls):
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR, code="MIAOSHOU_IMAGES_NOT_READY",
+                message="妙手模板要求六个生成槽位均为已验证 HTTPS 地址",
+                product_id=product.id, spu=_field_value(product.spu), sku=str(sku_value or ""),
+                field="detail_images", excel_row=row,
+            ))
+        rows.append(values)
+    return rows, issues
+
+
 def _write_rows(template: Path, mapping: dict[str, Any], destination: Path, rows: list[dict[str, Any]]) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(template, destination)
@@ -247,8 +337,10 @@ def export_batch(
     output_dir: Path,
     template: Path,
     mapping_path: Path,
+    *,
+    template_key: str = "amazon-us-v1",
 ) -> dict[str, Any]:
-    """生成两个 Excel 和一个 JSON 校验报告，并返回前端汇总口径。"""
+    """按平台模板生成 XLSX，并返回校验汇总。"""
 
     mapping = json.loads(mapping_path.read_text(encoding="utf-8-sig"))
     actual_hash = hashlib.sha256(template.read_bytes()).hexdigest()
@@ -259,8 +351,14 @@ def export_batch(
     ready_rows: list[dict[str, Any]] = []
     issues: list[ValidationIssue] = []
     ready_product_ids: set[str] = set()
+    if template_key == "douyin-miaoshou-v1":
+        row_builder = miaoshou_product_rows
+    elif template_key == "amazon-us-v1":
+        row_builder = product_rows
+    else:
+        raise ValueError(f"UNSUPPORTED_PLATFORM_TEMPLATE: {template_key}")
     for product in products:
-        rows, product_issues = product_rows(
+        rows, product_issues = row_builder(
             product, assets_by_product.get(str(product.id), VerifiedAssetUrls()),
             first_excel_row=start_row + len(all_rows),
         )
@@ -270,11 +368,17 @@ def export_batch(
             ready_rows.extend(rows)
             ready_product_ids.add(str(product.id))
 
-    full_path = output_dir / "批量导入结果.xlsx"
-    ready_path = output_dir / "批量导入_仅通过校验.xlsx"
     report_path = output_dir / f"批次校验报告_{batch_id}.json"
-    _write_rows(template, mapping, full_path, all_rows)
-    _write_rows(template, mapping, ready_path, ready_rows)
+    if template_key == "douyin-miaoshou-v1":
+        full_path = output_dir / "妙手批量导入.xlsx"
+        _write_rows(template, mapping, full_path, all_rows)
+        artifacts = {"full": str(full_path), "report": str(report_path)}
+    else:
+        full_path = output_dir / "批量导入结果.xlsx"
+        ready_path = output_dir / "批量导入_仅通过校验.xlsx"
+        _write_rows(template, mapping, full_path, all_rows)
+        _write_rows(template, mapping, ready_path, ready_rows)
+        artifacts = {"full": str(full_path), "ready": str(ready_path), "report": str(report_path)}
     report = {
         "batch_id": batch_id,
         "mapping_version": mapping.get("version"),
@@ -285,7 +389,7 @@ def export_batch(
         "import_ready_row_count": len(ready_rows),
         "blocked_row_count": len(all_rows) - len(ready_rows),
         "issues": [item.model_dump(mode="json") for item in issues],
-        "artifacts": {"full": str(full_path), "ready": str(ready_path), "report": str(report_path)},
+        "artifacts": artifacts,
     }
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return report

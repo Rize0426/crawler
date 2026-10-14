@@ -102,3 +102,7 @@ REFERENCE_IMAGES = sorted(
 IMPORT_TEMPLATE = resource_path(INPUTS["import_template"])
 IMPORT_MAPPING = resource_path(INPUTS["import_mapping"])
 PRODUCT_FACTS = resource_path(INPUTS["product_facts"])
+
+# 妙手模板与旧 Amazon 模板共存；模板注册表显式选择，不改变历史默认值。
+MIAOSHOU_DOUYIN_TEMPLATE = resource_path("miaoshou_douyin_v1.xlsx")
+MIAOSHOU_DOUYIN_MAPPING = resource_path("miaoshou_douyin_v1.mapping.json")

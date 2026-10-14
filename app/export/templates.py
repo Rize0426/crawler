@@ -1,6 +1,6 @@
 """平台导入模板注册表。
 
-当前只开放 Amazon 美国站发布表单。模板只决定导出字段和发布平台，不决定采集来源或生成语言。
+模板决定发布字段、表单配置和导出策略，不决定采集来源。
 """
 
 from __future__ import annotations
@@ -9,7 +9,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.domain.contracts import ImageTextLanguage
-from app.paths import IMPORT_MAPPING, IMPORT_TEMPLATE
+from app.paths import (
+    IMPORT_MAPPING,
+    IMPORT_TEMPLATE,
+    MIAOSHOU_DOUYIN_MAPPING,
+    MIAOSHOU_DOUYIN_TEMPLATE,
+)
 
 
 @dataclass(frozen=True)
@@ -25,6 +30,20 @@ class PlatformTemplate:
     rules_summary: str
     template_path: Path
     mapping_path: Path
+    form_profile: str = "amazon-us-v1"
+    image_profile: str = "amazon-detail-four-v1"
+    export_profile: str = "amazon-us"
+    required_image_language: ImageTextLanguage | None = None
+    required_product_fields: tuple[str, ...] = (
+        "spu", "listing.english_title", "category_id", "brand_id", "weight",
+        "product_length", "product_width", "product_height",
+    )
+    title_label: str = "英文标题"
+    title_min_length: int = 30
+    title_max_length: int = 150
+    title_language: str = "en"
+    spec_format: str = "key:value"
+    spec_required: bool = True
 
 
 TEMPLATES = {
@@ -36,6 +55,20 @@ TEMPLATES = {
         validation_profile="amazon-us",
         rules_summary="英文 Listing；标题 30-150 字符；Amazon 美国站字段与导出限制",
         template_path=IMPORT_TEMPLATE, mapping_path=IMPORT_MAPPING,
+        image_profile="amazon-detail-four-v1", export_profile="amazon-us",
+    ),
+    "douyin-miaoshou-v1": PlatformTemplate(
+        key="douyin-miaoshou-v1", label="抖音 · 妙手模板 v1",
+        platform="douyin", marketplace="cn", language="zh-CN",
+        copy_language=ImageTextLanguage.ZH_CN,
+        copy_adapter="douyin-miaoshou-v1",
+        validation_profile="douyin-miaoshou-v1",
+        rules_summary="中文妙手数据包；17 列；六张生成图；主图位置1与详情首图复用纯白主图",
+        template_path=MIAOSHOU_DOUYIN_TEMPLATE, mapping_path=MIAOSHOU_DOUYIN_MAPPING,
+        form_profile="miaoshou-v1", image_profile="zh-cn-six-v1",
+        export_profile="miaoshou-v1", required_image_language=ImageTextLanguage.ZH_CN,
+        required_product_fields=("spu", "title"), title_label="中文商品标题",
+        title_min_length=1, title_language="zh-CN", spec_format="value", spec_required=False,
     ),
 }
 
@@ -47,3 +80,11 @@ def get_platform_template(key: str) -> PlatformTemplate:
         return TEMPLATES[key]
     except KeyError as error:
         raise ValueError(f"UNSUPPORTED_PLATFORM_TEMPLATE: {key}") from error
+
+
+def template_image_language(key: str, language: ImageTextLanguage | str | None = None) -> ImageTextLanguage:
+    template = get_platform_template(key)
+    normalized = ImageTextLanguage(language) if language is not None else template.copy_language
+    if template.required_image_language and normalized != template.required_image_language:
+        raise ValueError(f"模板 {template.label} 的图片文案必须为 {template.required_image_language.value}")
+    return normalized

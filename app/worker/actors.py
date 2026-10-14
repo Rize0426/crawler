@@ -93,6 +93,40 @@ def _preserve_vision_listing_sources(form_data: object, draft: ProductDraft) -> 
     return filtered
 
 
+def _import_summary_required_fields(draft: ProductDraft, template_key: str) -> dict[str, object]:
+    """按发布模板生成导入摘要，避免妙手批次继续提示 Amazon 专属字段。"""
+
+    template = get_platform_template(template_key)
+    first_sku = draft.skus[0] if draft.skus else None
+    product_fields: dict[str, tuple[str, object]] = {
+        "spu": ("商品ID" if template.form_profile == "miaoshou-v1" else "SPU", draft.spu.value),
+        "title": (template.title_label, draft.title.value or draft.listing.english_title.value),
+        "listing.english_title": (template.title_label, draft.listing.english_title.value or draft.title.value),
+        "category_id": ("类目 ID", draft.category_id.value),
+        "brand_id": ("品牌 ID", draft.brand_id.value),
+        "weight": ("重量", draft.weight.value),
+        "product_length": ("商品长度", draft.product_length.value),
+        "product_width": ("商品宽度", draft.product_width.value),
+        "product_height": ("商品高度", draft.product_height.value),
+    }
+    required = {
+        product_fields[field_name][0]: product_fields[field_name][1]
+        for field_name in template.required_product_fields
+        if field_name in product_fields
+    }
+    sku_labels = (
+        ("SKU编码", "SKU价格", "SKU库存")
+        if template.form_profile == "miaoshou-v1"
+        else ("SKU", "价格", "库存")
+    )
+    required.update({
+        sku_labels[0]: first_sku.sku.value if first_sku else None,
+        sku_labels[1]: first_sku.price.value if first_sku else None,
+        sku_labels[2]: first_sku.stock.value if first_sku else None,
+    })
+    return required
+
+
 def _preferred_listing_text_path(paths: list[Path]) -> Path | None:
     """优先把明确 Listing 文案 TXT 传给视觉服务，资产说明只作为合并参考。"""
 
@@ -267,6 +301,7 @@ def parse_import(import_id: str) -> None:
                 draft, light_model_audit = complete_missing_fields(
                     draft, txt_content_for_vision, vision_config,
                     source_file=txt_path_for_vision.name if txt_path_for_vision else "light_model",
+                    form_profile=get_platform_template(template_key).form_profile,
                 )
             else:
                 light_model_audit = {"called": False, "requested_fields": []}
@@ -296,15 +331,7 @@ def parse_import(import_id: str) -> None:
             if vision.get("same_subject") is False:
                 draft.conflicts.append("视觉识别发现多种商品主体，请拆分或人工确认图片归属")
             product = _save_product(db, record.batch_id, draft)
-            required_fields = {
-                "spu": draft.spu.value, "商品标题": draft.title.value or draft.listing.english_title.value,
-                "类目 ID": draft.category_id.value, "重量": draft.weight.value,
-                "商品长度": draft.product_length.value, "商品宽度": draft.product_width.value,
-                "商品高度": draft.product_height.value, "品牌 ID": draft.brand_id.value,
-                "SKU": draft.skus[0].sku.value if draft.skus else None,
-                "价格": draft.skus[0].price.value if draft.skus else None,
-                "库存": draft.skus[0].stock.value if draft.skus else None,
-            }
+            required_fields = _import_summary_required_fields(draft, template_key)
             record.summary = {
                 **(record.summary or {}), "product_ids": [str(product.id)],
                 "image_count": len(draft.assets), "vision": vision,
@@ -354,6 +381,17 @@ _STAGES: list[tuple[str, ProductStatus]] = [
     ("export_product", ProductStatus.EXPORTING),
 ]
 
+
+def _stages_for_template(template_key: str) -> list[tuple[str, ProductStatus]]:
+    """妙手直接使用确认表单，不进入 Amazon Listing 文案生成阶段。"""
+
+    if template_key == "douyin-miaoshou-v1":
+        return [stage for stage in _STAGES if stage[0] != "generate_copy"]
+    if template_key == "amazon-us-v1":
+        return _STAGES
+    raise ValueError(f"UNSUPPORTED_PLATFORM_TEMPLATE: {template_key}")
+
+
 _STAGE_HANDLERS = {
     "collect_candidates": collect_candidates,
     "rank_candidates": rank_candidates,
@@ -379,6 +417,8 @@ def _stage_idempotency_key(
 ) -> str:
     """来源、生成语言和发布模板各自参与 worker 阶段复用判断。"""
 
+    from app.generation.profiles import image_profile
+
     payload = json.dumps({
         "product_id": product_id,
         "version": version,
@@ -387,6 +427,8 @@ def _stage_idempotency_key(
         "product_source": ProductSourceKind(product_source).value,
         "image_text_language": ImageTextLanguage(image_text_language).value,
         "template_key": template_key,
+        "image_strategy": image_profile(template_key, image_text_language).version
+        if stage_name == "generate_images" else None,
     }, sort_keys=True).encode()
     return hashlib.sha256(payload).hexdigest()
 
@@ -394,6 +436,10 @@ def _stage_idempotency_key(
 def _generated_role(slot: str) -> AssetRole:
     """把配置化生图槽位映射到前端稳定图片角色。"""
 
+    if slot == "00_product_main_plain":
+        return AssetRole.GENERATED_MAIN_PLAIN
+    if slot == "00_product_main_text":
+        return AssetRole.GENERATED_MAIN_TEXT
     return AssetRole.DETAIL
 
 
@@ -427,21 +473,36 @@ def _apply_stage_data(db, product: ProductRecord, stage_name: str, data: dict) -
         )
         changed = True
     elif stage_name == "generate_images":
-        known_paths = {str(Path(asset.path).resolve()) for asset in draft.assets}
         for item in data.get("images", []):
             if not item.get("ok") or not item.get("output"):
                 continue
-            path = Path(item["output"]).resolve()
-            if str(path) in known_paths:
+            slot = str(item.get("slot") or "").strip()
+            if not slot:
                 continue
+            path = Path(item["output"]).resolve()
             with Image.open(path) as image:
                 width, height = image.size
-            draft.assets.append(InputAsset(
-                role=_generated_role(str(item.get("slot") or "detail")), path=str(path),
-                filename=path.name, mime_type=mimetypes.guess_type(path.name)[0] or "image/jpeg",
-                width=width, height=height, sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
-                position=len(draft.assets),
-            ))
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            existing = next(
+                (asset for asset in draft.assets if asset.origin == "generated" and asset.slot == slot),
+                None,
+            )
+            if existing is None:
+                draft.assets.append(InputAsset(
+                    role=_generated_role(slot), origin="generated", slot=slot, path=str(path),
+                    filename=path.name, mime_type=mimetypes.guess_type(path.name)[0] or "image/jpeg",
+                    width=width, height=height, sha256=digest, position=len(draft.assets),
+                ))
+            else:
+                existing.role = _generated_role(slot)
+                existing.path = str(path)
+                existing.filename = path.name
+                existing.mime_type = mimetypes.guess_type(path.name)[0] or "image/jpeg"
+                existing.width = width
+                existing.height = height
+                existing.sha256 = digest
+                existing.public_url = None
+                existing.public_verified = False
         changed = True
     if changed:
         product.draft = draft.model_dump(mode="json")
@@ -515,13 +576,32 @@ def _verified_asset_urls(records: list[AssetRecord]) -> VerifiedAssetUrls:
         main=main, sku_by_id=sku_by_id,
         spec_images_by_sku=spec_images_by_sku,
         spec_requested_by_sku=spec_requested_by_sku,
+        generated_by_slot=_generated_slot_urls(records),
         carousel=ordered_urls, details=ordered_urls,
         verified=bool(ordered_urls and all(item.public_verified for item in ordered_records)),
     )
 
 
+def _generated_slot_urls(records: list[AssetRecord]) -> dict[str, str]:
+    """只返回已验证的生成槽位，避免源主图回填妙手主图。"""
+
+    generated: dict[str, str] = {}
+    for item in sorted(records, key=lambda record: (getattr(record, "position", 0), str(getattr(record, "id", "")))):
+        if not item.public_verified or not item.public_url:
+            continue
+        storage_path = str(getattr(item, "storage_path", ""))
+        persisted_slot = str(getattr(item, "slot", "") or "").strip()
+        is_generated = getattr(item, "origin", "upload") == "generated"
+        if not is_generated and (not storage_path or Path(storage_path).parent.name != "images"):
+            continue
+        slot = persisted_slot or Path(storage_path).stem
+        if slot:
+            generated[slot] = str(item.public_url)
+    return generated
+
+
 def _export_finished_batch(db, batch: BatchRecord) -> set[str] | None:
-    """所有商品进入终态后幂等生成批次与单商品 Excel 产物。"""
+    """所有商品进入终态后按模板幂等生成发布产物。"""
 
     products = db.scalars(select(ProductRecord).where(ProductRecord.batch_id == batch.id)).all()
     terminal = {
@@ -541,6 +621,7 @@ def _export_finished_batch(db, batch: BatchRecord) -> set[str] | None:
     report = export_batch(
         str(batch.id), drafts, assets_by_product, output_dir,
         platform_template.template_path, platform_template.mapping_path,
+        template_key=batch.template_key,
     )
     # 导出校验报告是商品是否真正可导入的唯一依据；按商品聚合错误，避免
     # worker 仅凭阶段成功就把缺少图片或事实字段的商品标为 completed。
@@ -549,15 +630,29 @@ def _export_finished_batch(db, batch: BatchRecord) -> set[str] | None:
         for issue in report.get("issues", [])
         if issue.get("level") == "error" and issue.get("product_id")
     }
-    artifact_specs = [
-        ("batch_import_ready", Path(report["artifacts"]["ready"]), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
-        ("batch_full_draft", Path(report["artifacts"]["full"]), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
-        ("batch_validation_report", Path(report["artifacts"]["report"]), "application/json"),
-    ]
+    is_miaoshou = batch.template_key == "douyin-miaoshou-v1"
+    artifact_specs = (
+        [("batch_full_draft", Path(report["artifacts"]["full"]), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")]
+        if is_miaoshou else [
+            ("batch_import_ready", Path(report["artifacts"]["ready"]), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+            ("batch_full_draft", Path(report["artifacts"]["full"]), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+            ("batch_validation_report", Path(report["artifacts"]["report"]), "application/json"),
+        ]
+    )
+    if is_miaoshou:
+        # 清理由旧流程生成的校验副本和优化文案，结果中心只保留妙手 XLSX。
+        db.execute(delete(ArtifactRecord).where(
+            ArtifactRecord.batch_id == batch.id,
+            ArtifactRecord.kind.in_({
+                "batch_import_ready", "batch_validation_report", "product_excel", "optimized_copy",
+            }),
+        ))
     for kind, path, mime in artifact_specs:
         exists = db.scalar(select(ArtifactRecord).where(ArtifactRecord.batch_id == batch.id, ArtifactRecord.kind == kind))
         if exists:
             exists.storage_path = str(path.resolve())
+            exists.filename = path.name
+            exists.mime_type = mime
             exists.sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
         else:
             db.add(ArtifactRecord(
@@ -575,12 +670,16 @@ def _export_finished_batch(db, batch: BatchRecord) -> set[str] | None:
             field=issue.get("field"), excel_row=issue.get("excel_row"),
         ))
 
-    # 单商品文件沿用相同校验逻辑，每个文件包含该商品全部 SKU。
+    if is_miaoshou:
+        return blocked_product_ids
+
+    # Amazon 单商品文件沿用相同校验逻辑，每个文件包含该商品全部 SKU。
     for draft in drafts:
         product_dir = output_dir / "products" / str(draft.id)
         single = export_batch(
             str(draft.id), [draft], assets_by_product, product_dir,
             platform_template.template_path, platform_template.mapping_path,
+            template_key=batch.template_key,
         )
         path = Path(single["artifacts"]["full"])
         exists = db.scalar(select(ArtifactRecord).where(
@@ -593,9 +692,16 @@ def _export_finished_batch(db, batch: BatchRecord) -> set[str] | None:
                 mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
             ))
+        else:
+            exists.storage_path = str(path.resolve())
+            exists.filename = "批量导入结果.xlsx"
+            exists.mime_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            exists.sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
         copy_path = product_dir / "优化文案.txt"
+        title_heading = "【英文标题】"
+        title_value = draft.listing.english_title.value
         copy_path.write_text("\n\n".join([
-            "【英文标题】\n" + str(draft.listing.english_title.value or ""),
+            title_heading + "\n" + str(title_value or ""),
             "【五点描述】\n" + "\n".join(
                 f"{index}. {item.value or ''}" for index, item in enumerate(draft.listing.bullet_points, 1)
             ),
@@ -647,7 +753,8 @@ def run_product(product_id: str) -> None:
         step = None
         attempt_record = None
         try:
-            for stage_name, product_status in _STAGES:
+            template_key = batch.template_key if batch else "amazon-us-v1"
+            for stage_name, product_status in _stages_for_template(template_key):
                 step = None
                 attempt_record = None
                 db.refresh(product)
@@ -661,7 +768,6 @@ def run_product(product_id: str) -> None:
                 product_source = ProductSourceKind(
                     getattr(batch, "product_source", ProductSourceKind.AMAZON.value)
                 ) if batch else ProductSourceKind.AMAZON
-                template_key = batch.template_key if batch else "amazon-us-v1"
                 key = _stage_idempotency_key(
                     product_id, product.version, stage_name,
                     config_version, image_text_language, product_source, template_key,

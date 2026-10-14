@@ -549,6 +549,32 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertEqual(request.call_args_list[1].args[0], "https://alternate.example/v1/chat/completions")
         self.assertEqual(request.call_args_list[1].kwargs["api_key"], "alternate-key")
 
+    def test_chinese_copy_prompt_uses_douyin_target_without_amazon_constraints(self) -> None:
+        config = {
+            "AIHUB_BASE_URL": "https://primary.example/v1",
+            "AIHUB_API_KEY": "primary-key",
+            "AIHUB_TEXT_MODEL": "gpt-primary",
+        }
+        response = {
+            "id": "response-zh", "model": "gpt-primary",
+            "choices": [{"message": {"content": json.dumps({
+                "title": "中文商品标题", "bullet_points": ["一", "二", "三", "四", "五"],
+                "description": "中文商品描述", "search_terms": "中文 搜索词",
+            }, ensure_ascii=False)}}],
+        }
+        with patch.object(text_generation, "http_json", return_value=response) as request:
+            listing, meta = text_generation.optimize_listing(
+                config, {"title": "中文商品", "bullets": "", "description": "", "search_terms": ""},
+                "guide", [], target_language="zh-CN",
+            )
+        prompt = request.call_args.kwargs["payload"]["messages"][1]["content"]
+        self.assertIn("Douyin/Miaoshou", prompt)
+        self.assertIn("Simplified Chinese", prompt)
+        self.assertNotIn("Amazon US", prompt)
+        self.assertNotIn("30-150 characters", prompt)
+        self.assertEqual(listing["title"], "中文商品标题")
+        self.assertTrue(meta["ok"])
+
     def test_generation_contract_retries_fixed_component_colors_without_new_sku(self) -> None:
         config = {
             "AIHUB_BASE_URL": "https://primary.example/v1",

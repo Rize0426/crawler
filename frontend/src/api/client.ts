@@ -52,7 +52,7 @@ export type ArtifactPreview =
   | { type: 'table'; sheet: string; rows: unknown[][]; truncated: boolean }
   | { type: 'json'; value: unknown }
   | { type: 'text'; value: string }
-export interface PlatformTemplate { key: string; label: string; platform: string; marketplace: string; language: string; rules_summary: string }
+export type PlatformTemplate = components['schemas']['PlatformTemplateResponse']
 export interface BatchBlocker {
   id: string
   code: string
@@ -71,7 +71,29 @@ export interface GeneratedImage {
   download_url: string
   copy_url: string
   address_type: 'public' | 'local'
+  order?: number
+  usage?: string
+  expected_count?: number
+  strategy_version?: string
+  status?: 'generated' | 'uploaded'
+  label?: string
 }
+export interface GeneratedImageSlot {
+  slot: string
+  order: number
+  label: string
+  usage: string
+  width: number
+  height: number
+}
+export interface GeneratedImageProduct {
+  product_id: string
+  expected_count: number
+  strategy_version: string
+  slots: GeneratedImageSlot[]
+  images: GeneratedImage[]
+}
+export interface GeneratedImagesResponse { products: GeneratedImageProduct[] }
 export interface ManagedFile {
   id: string
   kind: string
@@ -160,7 +182,7 @@ export const api = {
   deleteImport: (batchId: string, importId: string) => request<{ message: string }>(`/api/v1/batches/${batchId}/imports/${importId}`, { method: 'DELETE' }),
   previewArtifact: (id: string) => request<ArtifactPreview>(`/api/v1/artifacts/${id}/preview`),
   listBlockers: (id: string) => request<BatchBlocker[]>(`/api/v1/batches/${id}/blockers`),
-  listGeneratedImages: (id: string) => request<GeneratedImage[]>(`/api/v1/batches/${id}/generated-images`),
+  listGeneratedImages: (id: string) => request<GeneratedImagesResponse>(`/api/v1/batches/${id}/generated-images`),
   uploadFiles: async (id: string, files: File[]) => {
     const body = new FormData()
     files.forEach((file) => body.append('files', file))
