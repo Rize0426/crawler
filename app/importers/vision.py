@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -584,6 +585,7 @@ def analyze_product_images(
         content.append({"type": "input_image", "image_url": data_url(path), "detail": "high"})
     for model in models:
         for retry_index in range(retry_count + 1):
+            attempt_started = time.monotonic()
             try:
                 with vision_request_slot("catalog-analysis"):
                     response = http_json(
@@ -592,7 +594,10 @@ def analyze_product_images(
                         api_key=api_key, timeout=timeout, retries=0,
                     )
                 parsed = _json_object(_response_text(response))
-                attempts.append({"model": model, "retry": retry_index, "ok": True})
+                attempts.append({
+                    "model": model, "retry": retry_index, "ok": True,
+                    "duration_seconds": round(time.monotonic() - attempt_started, 3),
+                })
                 result = _normalize_analysis(
                     parsed, paths, txt_text, model, response, attempts, sku_candidates,
                 )
@@ -601,7 +606,11 @@ def analyze_product_images(
                     result["requires_review"] = True
                 return result
             except HttpRequestError as error:
-                attempts.append({"model": model, "retry": retry_index, "ok": False, "error": str(error)[:500]})
+                attempts.append({
+                    "model": model, "retry": retry_index, "ok": False,
+                    "duration_seconds": round(time.monotonic() - attempt_started, 3),
+                    "error": str(error)[:500],
+                })
                 if error.status_code == 429:
                     rate_limits.append(error.retry_after or 30.0)
                 if retry_index < retry_count:
@@ -610,7 +619,11 @@ def analyze_product_images(
                 raise
             except Exception as error:
                 # 超时、连接错误和 JSON 解析错误均进入有限重试，避免脏响应直接中断导入。
-                attempts.append({"model": model, "retry": retry_index, "ok": False, "error": str(error)[:500]})
+                attempts.append({
+                    "model": model, "retry": retry_index, "ok": False,
+                    "duration_seconds": round(time.monotonic() - attempt_started, 3),
+                    "error": str(error)[:500],
+                })
                 if retry_index < retry_count:
                     continue
     if rate_limits and len(rate_limits) >= len(models) * (retry_count + 1):

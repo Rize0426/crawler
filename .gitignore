@@ -5,6 +5,7 @@ __pycache__/
 .pytest_cache/
 .tmp_rarfile/
 .review-artifacts/
+.VSCodeCounter/
 
 output/
 frontend/node_modules/

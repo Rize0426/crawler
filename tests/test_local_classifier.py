@@ -657,6 +657,7 @@ Image order suggestion:
         self.assertEqual(result["provider"], "local_rules")
         self.assertEqual(len(request.call_args_list), 4)
         self.assertTrue(result["attempts"])
+        self.assertTrue(all(item["duration_seconds"] >= 0 for item in result["attempts"]))
         self.assertTrue(any("视觉 API" in warning for warning in result["warnings"]))
 
 

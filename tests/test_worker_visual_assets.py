@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import unittest
+from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from app.domain.contracts import AssetRole, InputAsset, ProductDraft, SkuDraft
 from app.worker.actors import (
     _apply_visual_asset_classification,
+    _claim_recovery_tick,
     _draft_sku_candidates,
     _generated_slot_urls,
     _matched_sku_id,
     _verified_asset_urls,
+    parse_import,
 )
+from app.worker import actors
 from app.api.service import product_from_record
 
 
@@ -208,6 +213,81 @@ class WorkerVisualAssetTests(unittest.TestCase):
 
         self.assertEqual(restored.assets[0].origin, "generated")
         self.assertEqual(restored.assets[0].slot, "00_product_main_plain")
+
+    def test_recovery_tick_uses_one_redis_claim_per_time_bucket(self) -> None:
+        client = Mock()
+        client.set.side_effect = [True, False]
+        now = datetime(2026, 10, 14, 8, 0, 7, tzinfo=timezone.utc)
+
+        with patch("redis.Redis.from_url", return_value=client):
+            self.assertTrue(_claim_recovery_tick(now))
+            self.assertFalse(_claim_recovery_tick(now))
+
+        first_key = client.set.call_args_list[0].args[0]
+        second_key = client.set.call_args_list[1].args[0]
+        self.assertEqual(first_key, second_key)
+        self.assertEqual(client.set.call_args_list[0].kwargs, {"nx": True, "ex": 60})
+
+    def test_parse_import_ignores_non_pending_duplicate_message(self) -> None:
+        record = SimpleNamespace(status="parsing")
+        database = Mock()
+        database.__enter__ = Mock(return_value=database)
+        database.__exit__ = Mock(return_value=None)
+        database.get.return_value = record
+
+        with patch.object(actors, "SessionLocal", return_value=database), patch.object(
+            actors, "import_content_sha256",
+        ) as content_hash:
+            parse_import.fn(str(uuid4()))
+
+        content_hash.assert_not_called()
+
+    def test_parse_import_exits_when_content_lock_is_held(self) -> None:
+        record = SimpleNamespace(status="pending", storage_path="unused.zip")
+        database = Mock()
+        database.__enter__ = Mock(return_value=database)
+        database.__exit__ = Mock(return_value=None)
+        database.get.return_value = record
+        engine = Mock()
+        engine.dialect = SimpleNamespace(name="postgresql")
+        connection = Mock()
+        connection.scalar.return_value = False
+        engine.connect.return_value = connection
+        database.bind = engine
+
+        with patch.object(actors, "SessionLocal", return_value=database), patch.object(
+            actors, "import_content_sha256", return_value="a" * 64,
+        ):
+            parse_import.fn(str(uuid4()))
+
+        connection.scalar.assert_called_once()
+        connection.commit.assert_called_once()
+        connection.close.assert_called_once()
+        database.refresh.assert_not_called()
+
+    def test_parse_import_rechecks_status_after_acquiring_lock(self) -> None:
+        record = SimpleNamespace(status="pending", storage_path="unused.zip")
+        database = Mock()
+        database.__enter__ = Mock(return_value=database)
+        database.__exit__ = Mock(return_value=None)
+        database.get.return_value = record
+        database.refresh.side_effect = lambda _record: setattr(record, "status", "parsing")
+        engine = Mock()
+        engine.dialect = SimpleNamespace(name="postgresql")
+        connection = Mock()
+        connection.scalar.return_value = True
+        engine.connect.return_value = connection
+        database.bind = engine
+
+        with patch.object(actors, "SessionLocal", return_value=database), patch.object(
+            actors, "import_content_sha256", return_value="b" * 64,
+        ):
+            parse_import.fn(str(uuid4()))
+
+        database.refresh.assert_called_once_with(record)
+        connection.execute.assert_called_once()
+        self.assertEqual(connection.commit.call_count, 2)
+        connection.close.assert_called_once()
 
 
 if __name__ == "__main__":

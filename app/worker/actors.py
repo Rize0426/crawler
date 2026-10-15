@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import mimetypes
 import re
 import socket
 import shutil
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID
@@ -50,6 +52,9 @@ from app.pipeline.stages import collect_candidates, export_product, generate_cop
 from app.settings import get_settings
 from app.worker.broker import broker  # noqa: F401  导入即完成 broker 注册
 from app.vision.contracts import ExternalReferenceUnavailable, VisionRateLimited
+
+
+logger = logging.getLogger(__name__)
 
 
 def _utc_now() -> datetime:
@@ -240,41 +245,62 @@ def parse_import(import_id: str) -> None:
 
     with SessionLocal() as db:
         record = db.get(ImportRecord, UUID(import_id))
-        if not record or record.status == "completed":
+        if not record or record.status != "pending":
             return
         source = Path(record.storage_path)
         content_sha256 = import_content_sha256(source)
+        lock_key: int | None = None
+        lock_acquired = False
+        lock_connection = None
         if db.bind and db.bind.dialect.name == "postgresql":
             lock_key = int.from_bytes(bytes.fromhex(content_sha256[:16]), byteorder="big", signed=True)
-            db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": lock_key})
-        earlier_records = db.scalars(select(ImportRecord).where(
-            ImportRecord.batch_id == record.batch_id,
-            ImportRecord.id != record.id,
-            ImportRecord.created_at <= record.created_at,
-            ImportRecord.status.in_({"pending", "parsing", "completed"}),
-        )).all()
-        duplicate = next((
-            item for item in earlier_records
-            if Path(item.storage_path).exists() and import_content_sha256(Path(item.storage_path)) == content_sha256
-        ), None)
-        summary = dict(record.summary or {})
-        summary["content_sha256"] = content_sha256
-        record.summary = summary
-        if duplicate:
-            record.status = "failed"
-            record.error_code = "DUPLICATE_IMPORT"
-            record.error_message = f"该文件与本批次中的 {duplicate.original_name} 内容相同，未重复生成商品"
-            db.commit()
-            return
-        record.status = "parsing"
-        db.commit()
+            # ORM commit 会归还连接池；锁必须固定在独立 Connection 上才能跨完整导入流程。
+            lock_connection = db.bind.connect()
+            lock_acquired = bool(lock_connection.scalar(
+                text("SELECT pg_try_advisory_lock(:key)"), {"key": lock_key},
+            ))
+            lock_connection.commit()
+            if not lock_acquired:
+                lock_connection.close()
+                return
+        started_at = time.monotonic()
+        timings: dict[str, float] = {}
         try:
+            # 会话锁跨事务提交继续生效；取锁后必须重读状态，避免重复消息使用旧快照。
+            db.refresh(record)
+            if record.status != "pending":
+                return
+            earlier_records = db.scalars(select(ImportRecord).where(
+                ImportRecord.batch_id == record.batch_id,
+                ImportRecord.id != record.id,
+                ImportRecord.created_at <= record.created_at,
+                ImportRecord.status.in_({"pending", "parsing", "completed"}),
+            )).all()
+            duplicate = next((
+                item for item in earlier_records
+                if Path(item.storage_path).exists() and import_content_sha256(Path(item.storage_path)) == content_sha256
+            ), None)
+            summary = dict(record.summary or {})
+            summary["content_sha256"] = content_sha256
+            record.summary = summary
+            if duplicate:
+                timings["total_seconds"] = round(time.monotonic() - started_at, 3)
+                record.summary = {**summary, "timings": timings}
+                record.status = "failed"
+                record.error_code = "DUPLICATE_IMPORT"
+                record.error_message = f"该文件与本批次中的 {duplicate.original_name} 内容相同，未重复生成商品"
+                db.commit()
+                return
+            record.status = "parsing"
+            db.commit()
+
             suffix = source.suffix.lower()
             vision_config = load_dotenv(ROOT / ".env")
             batch = db.get(BatchRecord, record.batch_id)
             template_key = batch.template_key if batch else "amazon-us-v1"
             txt_path_for_vision: Path | None = None
             txt_content_for_vision: str | None = None
+            phase_started = time.monotonic()
             if source.is_dir():
                 loose_files = sorted(path for path in source.iterdir() if path.is_file())
                 txt_candidates = [path for path in loose_files if path.suffix.lower() == ".txt"]
@@ -297,7 +323,9 @@ def parse_import(import_id: str) -> None:
                 draft = import_json(source)
             else:
                 raise ValueError("IMPORT_TYPE_UNSUPPORTED")
+            timings["local_parse_seconds"] = round(time.monotonic() - phase_started, 3)
             # 本地解析后只对仍缺失的事实字段做一次轻量定向补全。
+            phase_started = time.monotonic()
             if txt_content_for_vision:
                 draft, light_model_audit = complete_missing_fields(
                     draft, txt_content_for_vision, vision_config,
@@ -306,8 +334,10 @@ def parse_import(import_id: str) -> None:
                 )
             else:
                 light_model_audit = {"called": False, "requested_fields": []}
+            timings["light_model_seconds"] = round(time.monotonic() - phase_started, 3)
             image_paths = [Path(asset.path) for asset in draft.assets]
             sku_candidates = _draft_sku_candidates(draft)
+            phase_started = time.monotonic()
             vision = analyze_product_images(
                 image_paths, vision_config, txt_path=txt_path_for_vision,
                 txt_content=txt_content_for_vision, sku_candidates=sku_candidates,
@@ -316,16 +346,19 @@ def parse_import(import_id: str) -> None:
                 "requires_review": True, "form_data": {}, "main_image": None,
                 "size_chart_images": [], "detail_images": [], "excluded_style_references": [],
             }
+            timings["vision_seconds"] = round(time.monotonic() - phase_started, 3)
             # 视觉服务只保留原文；发布模板适配器在下一步负责目标语言与平台字段。
             apply_vision_form_data(
                 draft,
                 _preserve_vision_listing_sources(vision.get("form_data"), draft),
                 source_file=txt_path_for_vision.name if txt_path_for_vision else "vision_api",
             )
+            phase_started = time.monotonic()
             draft, publication_copy_adapter = adapt_listing_for_template(
                 draft, template_key, vision_config,
                 source_file=txt_path_for_vision.name if txt_path_for_vision else "publication_copy_adapter",
             )
+            timings["template_adaptation_seconds"] = round(time.monotonic() - phase_started, 3)
             # TXT 是商品事实字段唯一来源，图片分类不得覆盖标题、关键词或规格字段。
             image_results = vision.get("images") if isinstance(vision.get("images"), list) else []
             _apply_visual_asset_classification(draft, image_results, sku_candidates)
@@ -333,11 +366,13 @@ def parse_import(import_id: str) -> None:
                 draft.conflicts.append("视觉识别发现多种商品主体，请拆分或人工确认图片归属")
             product = _save_product(db, record.batch_id, draft)
             required_fields = _import_summary_required_fields(draft, template_key)
+            timings["total_seconds"] = round(time.monotonic() - started_at, 3)
             record.summary = {
                 **(record.summary or {}), "product_ids": [str(product.id)],
                 "image_count": len(draft.assets), "vision": vision,
                 "light_model": light_model_audit,
                 "publication_copy_adapter": publication_copy_adapter,
+                "timings": timings,
                 "detected_fields": [name for name, value in required_fields.items() if value not in (None, "")],
                 "missing_fields": [name for name, value in required_fields.items() if value in (None, "")],
                 "requires_review": bool(vision.get("requires_review") or draft.conflicts or any(value in (None, "") for value in required_fields.values())),
@@ -356,21 +391,38 @@ def parse_import(import_id: str) -> None:
                 record.error_code = None
                 record.error_message = None
             db.commit()
+            logger.info("import completed import_id=%s timings=%s", import_id, json.dumps(timings))
         except VisionRateLimited as error:
             # 首次视觉识别限流是可恢复状态，保留文件和记录，等待维护扫描重新入队。
+            timings["total_seconds"] = round(time.monotonic() - started_at, 3)
+            record.summary = {**(record.summary or {}), "timings": timings}
             record.status = "waiting_rate_limit"
             record.retry_count += 1
             record.next_retry_at = _utc_now() + timedelta(seconds=error.retry_after)
             record.error_code = error.code
             record.error_message = str(error)[:1000]
             db.commit()
+            logger.warning("import rate limited import_id=%s timings=%s", import_id, json.dumps(timings))
             raise
         except Exception as error:
+            timings["total_seconds"] = round(time.monotonic() - started_at, 3)
+            record.summary = {**(record.summary or {}), "timings": timings}
             record.status = "failed"
             record.error_code = str(error).split(":", 1)[0][:100]
             record.error_message = str(error)[:1000]
             db.commit()
+            logger.exception("import failed import_id=%s timings=%s", import_id, json.dumps(timings))
             # 数据或文件校验错误不可恢复，不交给 Dramatiq 自动重试。
+        finally:
+            if lock_acquired and lock_key is not None and lock_connection is not None:
+                try:
+                    lock_connection.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": lock_key})
+                    lock_connection.commit()
+                except Exception:
+                    # 连接关闭时 PostgreSQL 也会自动释放会话级 advisory lock。
+                    lock_connection.rollback()
+                finally:
+                    lock_connection.close()
 
 
 _STAGES: list[tuple[str, ProductStatus]] = [
@@ -993,10 +1045,29 @@ def run_product(product_id: str) -> None:
         release_product_lock()
 
 
+def _claim_recovery_tick(now: datetime | None = None) -> bool:
+    """每个 15 秒时间桶只允许一个恢复扫描，并让旧的重复调度链自然终止。"""
+
+    bucket = int((now or _utc_now()).timestamp()) // 15
+    try:
+        from redis import Redis
+
+        client = Redis.from_url(
+            get_settings().redis_url, socket_connect_timeout=0.4, socket_timeout=0.4,
+            decode_responses=True,
+        )
+        return bool(client.set(f"crawler:recover-stale-jobs:{bucket}", "1", nx=True, ex=60))
+    except Exception:
+        # Redis 不可用时 broker 同样无法继续投递；仍允许本轮数据库恢复执行。
+        return True
+
+
 @dramatiq.actor(queue_name="maintenance", max_retries=2, min_backoff=5000)
-def recover_stale_jobs() -> int:
+def recover_stale_jobs() -> None:
     """依据 PostgreSQL 恢复 Redis 丢失的导入、排队任务和过期租约。"""
 
+    if not _claim_recovery_tick():
+        return
     try:
         recover_stale_jobs.send_with_options(delay=15_000)
     except Exception:
@@ -1021,6 +1092,14 @@ def recover_stale_jobs() -> int:
         single_job_ids.update(item.id for item in queued_single_jobs)
         pending_imports = db.scalars(select(ImportRecord).where(ImportRecord.status == "pending")).all()
         import_ids.update(item.id for item in pending_imports)
+        waiting_imports = db.scalars(select(ImportRecord).where(
+            ImportRecord.status == "waiting_rate_limit",
+            (ImportRecord.next_retry_at.is_(None)) | (ImportRecord.next_retry_at <= now),
+        )).all()
+        for item in waiting_imports:
+            item.status = "pending"
+            item.next_retry_at = None
+            import_ids.add(item.id)
         stale_imports = db.scalars(select(ImportRecord).where(
             ImportRecord.status == "parsing",
             ImportRecord.updated_at < now - timedelta(minutes=15),
@@ -1078,7 +1157,6 @@ def recover_stale_jobs() -> int:
         run_product.send(str(product_id))
     for job_id in single_job_ids:
         run_single_image_job.send(str(job_id))
-    return len(import_ids) + len(product_ids) + len(single_job_ids)
 
 
 # 单图任务包含采集和六张图片生成，必须长于单次 HTTP 超时与图片级重试总和。
