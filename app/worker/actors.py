@@ -136,20 +136,11 @@ def _import_summary_required_fields(draft: ProductDraft, template_key: str) -> d
 
 
 def _preferred_listing_text_path(paths: list[Path]) -> Path | None:
-    """优先把明确 Listing 文案 TXT 传给视觉服务，资产说明只作为合并参考。"""
+    """优先把明确 Listing 文案传给视觉服务，资产说明只作为合并参考。"""
 
     for path in paths:
         try:
-            raw = path.read_bytes()
-            text = ""
-            for encoding in ("utf-8-sig", "gb18030"):
-                try:
-                    text = raw.decode(encoding)
-                    break
-                except UnicodeDecodeError:
-                    continue
-            if not text:
-                continue
+            text = merge_txt_context([path])
         except OSError:
             continue
         parsed = parse_listing_text(text, filename=path.name)
@@ -321,7 +312,7 @@ def parse_import(import_id: str) -> None:
             phase_started = time.monotonic()
             if source.is_dir():
                 loose_files = sorted(path for path in source.iterdir() if path.is_file())
-                txt_candidates = [path for path in loose_files if path.suffix.lower() == ".txt"]
+                txt_candidates = [path for path in loose_files if path.suffix.lower() in {".txt", ".docx"}]
                 txt_path_for_vision = _preferred_listing_text_path(txt_candidates)
                 txt_content_for_vision = merge_txt_context(txt_candidates) if txt_candidates else None
                 draft = import_loose_files(loose_files)
@@ -330,10 +321,10 @@ def parse_import(import_id: str) -> None:
                 if extracted.exists():
                     shutil.rmtree(extracted)
                 draft = import_archive(source, extracted)
-                txt_candidates = sorted(extracted.rglob("*.txt"))
+                txt_candidates = sorted(path for path in extracted.rglob("*") if path.is_file() and path.suffix.lower() in {".txt", ".docx"})
                 txt_path_for_vision = _preferred_listing_text_path(txt_candidates)
                 txt_content_for_vision = merge_txt_context(txt_candidates) if txt_candidates else None
-            elif suffix == ".txt":
+            elif suffix in {".txt", ".docx"}:
                 draft = import_txt(source)
                 txt_path_for_vision = source
                 txt_content_for_vision = merge_txt_context([source])
@@ -963,7 +954,10 @@ def run_product(product_id: str) -> None:
                     break
                 if result.status == StepStatus.FAILED:
                     messages = "; ".join(issue.message for issue in result.issues) or "阶段执行失败"
-                    permanent_codes = {"TOP10_INCOMPLETE", "INPUT_FILE_MISSING", "INVALID_IMAGE", "IMAGE_GENERATION_FAILED"}
+                    permanent_codes = {
+                        "TOP10_INCOMPLETE", "INPUT_FILE_MISSING", "INVALID_IMAGE",
+                        "IMAGE_GENERATION_FAILED", "IMAGE_MODEL_UNAVAILABLE",
+                    }
                     error_type = PermanentPipelineError if any(issue.code in permanent_codes for issue in result.issues) else RuntimeError
                     raise error_type(messages)
                 _apply_stage_data(db, product, stage_name, result.data)

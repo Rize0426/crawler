@@ -114,6 +114,12 @@ const miaoshouAttributes = computed({
     if (localDraft.value) localDraft.value.form_data.attributes = value
   },
 })
+const dimensionDetails = computed({
+  get: () => String(localDraft.value?.form_data.dimension_details ?? ''),
+  set: (value: string) => {
+    if (localDraft.value) localDraft.value.form_data.dimension_details = value
+  },
+})
 const generatedProducts = computed<GeneratedImageProduct[]>(() => generatedImages.data.value?.products ?? [])
 function imageForSlot(productImages: GeneratedImageProduct, slot: string) {
   return productImages.images.find((image) => image.slot === slot)
@@ -586,6 +592,10 @@ onBeforeUnmount(() => eventSource?.close())
               <el-form label-position="top" class="form-grid" :disabled="editingLocked">
                 <el-form-item label="商品ID" required><el-input v-model="localDraft.spu.value" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.spu)" /><small class="field-source">同一商品的多个 SKU 共用该商品ID</small></el-form-item>
                 <el-form-item label="中文商品标题" required><el-input v-model="localDraft.title.value" :minlength="selectedTemplate?.title_min_length ?? 1" :maxlength="selectedTemplate?.title_max_length ?? 150" show-word-limit @update:model-value="markManual(localDraft.title)" /><small class="field-source">1-150 个字符 · {{ sourceLabel[localDraft.title.source] }}</small></el-form-item>
+                <el-form-item label="商品长度（mm）"><el-input-number v-model="localDraft.product_length.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.product_length)" /></el-form-item>
+                <el-form-item label="商品宽度（mm）"><el-input-number v-model="localDraft.product_width.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.product_width)" /></el-form-item>
+                <el-form-item label="商品高度（mm）"><el-input-number v-model="localDraft.product_height.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.product_height)" /></el-form-item>
+                <el-form-item label="尺寸明细（04 图）" class="form-field-wide"><el-input v-model="dimensionDetails" type="textarea" :rows="5" /></el-form-item>
                 <el-form-item label="商品属性" class="form-field-wide"><el-input v-model="miaoshouAttributes" type="textarea" :rows="3" maxlength="1000" show-word-limit placeholder="可填写材质、功能、适用场景等已确认事实；选填" /><small class="field-source">写入模板 Q 列；请勿填写未经确认的品牌、材质或认证</small></el-form-item>
               </el-form>
             </section>
@@ -668,7 +678,7 @@ onBeforeUnmount(() => eventSource?.close())
             </section>
           </main>
         </div>
-        <el-empty v-else description="导入 TXT、JSON 或 ZIP/RAR，或手工添加商品"><el-button type="primary" :icon="Upload" @click="uploadDialog = true">导入文件</el-button></el-empty>
+        <el-empty v-else description="导入 DOCX、TXT、JSON 或 ZIP/RAR，或手工添加商品"><el-button type="primary" :icon="Upload" @click="uploadDialog = true">导入文件</el-button></el-empty>
       </el-tab-pane>
 
       <el-tab-pane label="执行进度" name="progress">
@@ -730,10 +740,10 @@ onBeforeUnmount(() => eventSource?.close())
     </el-tabs>
 
     <el-dialog v-model="uploadDialog" title="导入商品" width="620px" @close="clearUploadSelection">
-      <el-upload ref="uploadRef" drag multiple :auto-upload="false" accept=".zip,.rar,.txt,.json,.jpg,.jpeg,.png,.webp" :on-change="onFileChange" :on-remove="onFileRemove">
+      <el-upload ref="uploadRef" drag multiple :auto-upload="false" accept=".zip,.rar,.docx,.txt,.json,.jpg,.jpeg,.png,.webp" :on-change="onFileChange" :on-remove="onFileRemove">
         <el-icon class="el-icon--upload"><Upload /></el-icon>
-        <div class="el-upload__text">拖入图片、TXT、JSON、单 ZIP/RAR 或多个压缩包</div>
-        <template #tip><div class="el-upload__tip">同次散装图片/TXT/JSON 合并为一个商品并识别主体；每个 ZIP/RAR 独立形成一个商品</div></template>
+        <div class="el-upload__text">拖入图片、DOCX、TXT、JSON、单 ZIP/RAR 或多个压缩包</div>
+        <template #tip><div class="el-upload__tip">同次散装图片/DOCX/TXT/JSON 合并为一个商品并识别主体；每个 ZIP/RAR 独立形成一个商品</div></template>
       </el-upload>
       <template #footer>
         <el-button @click="uploadDialog = false">取消</el-button>

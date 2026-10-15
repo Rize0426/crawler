@@ -645,8 +645,8 @@ class PipelineLogicTests(unittest.TestCase):
         edits.assert_not_called()
         json_request.assert_not_called()
 
-    def test_failed_edits_retry_once_without_prompt_only_route(self) -> None:
-        """编辑接口总调用不超过两次，并且失败不回退 generations/Responses。"""
+    def test_non_transient_edits_failure_stops_without_fallback(self) -> None:
+        """无法识别为瞬态的错误不重复请求，也不回退 generations/Responses。"""
         config = {
             "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
             "AIHUB_IMAGE_API_KEY": "test-key",
@@ -664,9 +664,35 @@ class PipelineLogicTests(unittest.TestCase):
                     external_reference_paths=[reference],
                 )
         self.assertFalse(result["ok"])
-        self.assertEqual(result["attempts"], 2)
-        self.assertEqual(edits.call_count, 2)
+        self.assertEqual(result["attempts"], 1)
+        self.assertEqual(edits.call_count, 1)
         json_request.assert_not_called()
+
+    def test_image_model_404_has_actionable_message_and_is_not_retried(self) -> None:
+        config = {
+            "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
+            "AIHUB_IMAGE_API_KEY": "test-key",
+            "AIHUB_TEXT_MODEL": "gpt-main",
+            "AIHUB_IMAGE_MODEL": "gpt-image-test",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            input_image = root / "input.jpg"
+            Image.new("RGB", (32, 32), "blue").save(input_image)
+            with patch.object(
+                image_generation, "http_multipart_json",
+                side_effect=HttpRequestError("resource not found", status_code=404),
+            ) as edits:
+                result = image_generation.generate_product_main_image(
+                    config, "prompt", root / "product-main.jpg", input_image,
+                )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["attempts"], 1)
+        self.assertEqual(result["error_code"], "IMAGE_MODEL_UNAVAILABLE")
+        self.assertIn("模型 gpt-image-test 的可用渠道", result["error"])
+        self.assertIn("稍后人工重试", result["error"])
+        edits.assert_called_once()
 
     def test_local_input_image_does_not_satisfy_external_reference_gate(self) -> None:
         """本地输入主图不能因未声明来源而被当作外部商品参考图。"""

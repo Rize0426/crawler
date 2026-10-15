@@ -325,21 +325,21 @@ class BatchFormRunTests(unittest.TestCase):
         self.assertEqual(product_query.column_descriptions[0]["entity"], api_routes.ProductRecord)
         self.assertIsNotNone(product_query._for_update_arg)
 
-    def test_retry_exhaustion_does_not_freeze_or_dispatch(self) -> None:
-        """原有耗尽重试限制保留，拒绝后不能改变状态或输入。"""
+    def test_manual_retry_starts_new_round_after_image_failure(self) -> None:
+        """历史自动尝试次数不能锁死用户在模型渠道恢复后的人工重试。"""
 
         _, record, _, db = self.make_state(batch_status="completed_with_blockers", product_status="failed")
         db.failed_step = SimpleNamespace(error_code="IMAGE_GENERATION_FAILED", attempt=1)
         with patch.object(api_routes, "context_from_product") as freeze, patch.object(
             api_routes.run_product, "send",
-        ) as send, self.assertRaises(HTTPException) as raised:
-            api_routes.retry_product(record.id, db, "test-user")
-        self.assertEqual(raised.exception.status_code, 409)
-        self.assertEqual(record.status, "failed")
+        ) as send:
+            response = api_routes.retry_product(record.id, db, "test-user")
+        self.assertEqual(response.message, "商品已重新入队")
+        self.assertEqual(record.status, "queued")
         self.assertEqual(record.version, 1)
-        self.assertFalse(db.committed)
-        freeze.assert_not_called()
-        send.assert_not_called()
+        self.assertTrue(db.committed)
+        freeze.assert_called_once()
+        send.assert_called_once_with(str(record.id))
 
     def test_repeated_product_retry_is_idempotent_while_already_queued(self) -> None:
         """首个重试响应丢失后的重放不能再次投递，也不能把状态机 ValueError 暴露为 500。"""

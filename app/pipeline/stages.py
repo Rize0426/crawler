@@ -481,6 +481,7 @@ def generate_images(context: PipelineContext) -> StageResult:
         if "generation_product_copy" in facts:
             product_copy = str(facts["generation_product_copy"] or "").strip()
         specification_copy = str(facts.get("specification_copy") or "").strip()
+        detail_facts = facts.get("detail_facts") or {}
         product_source = getattr(current, "product_source", None)
         route = (
             source_route_for_source(product_source)
@@ -575,7 +576,8 @@ def generate_images(context: PipelineContext) -> StageResult:
                 save_json(current.output_dir / f"{slot}.response.json", result)
                 if not result.get("ok") and not result.get("skipped"):
                     issues.append(ValidationIssue(
-                        level=IssueLevel.ERROR, code="IMAGE_GENERATION_FAILED",
+                        level=IssueLevel.ERROR,
+                        code=str(result.get("error_code") or "IMAGE_GENERATION_FAILED"),
                         message=f"图片槽位 {slot} 生成失败：{result.get('error', '未知错误')}",
                         product_id=current.product_id, field="assets",
                     ))
@@ -592,12 +594,17 @@ def generate_images(context: PipelineContext) -> StageResult:
                 {"specification_copy": specification_copy}
                 if slot == "04_dimensions_specs" else {}
             )
+            detail_options_for_slot = (
+                {"detail_fact_copy": str(detail_facts.get(slot) or "")}
+                if slot in {"02_detail_closeup", "03_features_function"} else {}
+            )
             prompt = image_prompt(
                 module, product_copy, template, current.image_text_language,
                 external_reference_count=len(reference_paths),
                 component_colors=facts.get("component_colors"),
                 sku_count=facts.get("sku_count"),
                 **specification_options,
+                **detail_options_for_slot,
             )
             (prompt_dir / f"{module['slot']}.txt").write_text(prompt, encoding="utf-8")
             if current.service_options.skip_images or current.service_options.offline:
@@ -614,7 +621,8 @@ def generate_images(context: PipelineContext) -> StageResult:
             save_json(current.output_dir / f"{slot}.response.json", result)
             if not result.get("ok") and not result.get("skipped"):
                 issues.append(ValidationIssue(
-                    level=IssueLevel.ERROR, code="IMAGE_GENERATION_FAILED",
+                    level=IssueLevel.ERROR,
+                    code=str(result.get("error_code") or "IMAGE_GENERATION_FAILED"),
                     message=f"图片槽位 {slot} 生成失败：{result.get('error', '未知错误')}",
                     product_id=current.product_id, field="assets",
                 ))

@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.domain.contracts import ImageTextLanguage, ProductDraft
 from app.io_utils import atomic_write_text, save_json
+from app.importers.product_document import parse_product_sections
 from app.product_sources.contracts import ProductSourceKind
 
 
@@ -207,6 +208,20 @@ def context_from_product(
         ),
     )))
     generation_product_copy = "\n".join(filter(None, (seed_text, color_copy)))
+    dimension_details = source_text("dimension_details")
+    if "attributes" in form_data:
+        attributes = "\n".join(source_lines("attributes"))
+        detail_sections = parse_product_sections(attributes)
+        # 已清空的属性不从导入时的隐藏字段补回；无分区的手工属性供两张细节图使用。
+        detail_facts = {
+            slot: detail_sections.get(field, "") if detail_sections else attributes
+            for slot, field in (("02_detail_closeup", "design_inspiration"), ("03_features_function", "function"))
+        }
+    else:
+        detail_facts = {
+            "02_detail_closeup": source_text("design_inspiration"),
+            "03_features_function": source_text("function"),
+        }
     seed_path = input_dir / "seed_listing.txt"
     facts_path = input_dir / "product_facts.json"
     draft_path = input_dir / "product_draft.json"
@@ -219,6 +234,8 @@ def context_from_product(
         and previous_facts.get("template_key") == template_key
         and previous_facts.get("component_colors") == draft.component_colors
         and previous_facts.get("sku_count") == len(draft.skus)
+        and previous_facts.get("dimension_details", "") == dimension_details
+        and previous_facts.get("detail_facts") == detail_facts
         and isinstance(previous_facts.get("generation_product_copy"), str)
         and isinstance(previous_facts.get("specification_copy"), str)
     )
@@ -237,6 +254,13 @@ def context_from_product(
             )
             if value not in (None, "")
         )
+        if dimension_details:
+            specification_copy = "\n".join(filter(None, (
+                specification_copy,
+                "整体尺寸以当前表单长宽高为准；原文明细中的整体尺寸如有不同，不重复标注，也不据此重算部件尺寸。"
+                if specification_copy else "",
+                f"尺寸明细原文：\n{dimension_details}",
+            )))
     # 用户保存新版本或切换语言时刷新整条流水线输入，同版本保留确认时的 seed。
     if not seed_path.exists() or not reuse_generation_input:
         atomic_write_text(seed_path, generation_product_copy)
@@ -253,6 +277,8 @@ def context_from_product(
         "generation_product_copy": generation_product_copy,
         "generation_contract": generation_contract,
         "specification_copy": specification_copy,
+        "dimension_details": dimension_details,
+        "detail_facts": detail_facts,
         "component_colors": draft.component_colors,
         "sku_count": len(draft.skus),
         "weight_kg": draft.weight.value,

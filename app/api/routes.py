@@ -574,7 +574,7 @@ def upload_import(
     if len(files) > settings.max_batch_products:
         raise HTTPException(status_code=422, detail="一次最多上传 20 个文件")
     archive_suffixes = {".zip", ".rar"}
-    allowed = archive_suffixes | {".txt", ".json", ".jpg", ".jpeg", ".png", ".webp"}
+    allowed = archive_suffixes | {".txt", ".docx", ".json", ".jpg", ".jpeg", ".png", ".webp"}
     suffixes = [Path(upload.filename or "upload").suffix.lower() for upload in files]
     unsupported = [upload.filename for upload, suffix in zip(files, suffixes) if suffix not in allowed]
     if unsupported:
@@ -858,21 +858,8 @@ def retry_product(product_id: UUID, db: Db, user_id: User) -> MessageResponse:
     if record.status == ProductStatus.QUEUED.value:
         # 首个请求已提交但客户端未收到响应时，重放同一命令不再投递第二条消息。
         return MessageResponse(message="商品已在队列中")
-    failed_image_step = db.scalar(select(PipelineStepRecord).where(
-        PipelineStepRecord.product_id == record.id,
-        PipelineStepRecord.name == "generate_images",
-        PipelineStepRecord.status == "failed",
-    ).order_by(PipelineStepRecord.attempt.desc()))
-    exhausted = bool(
-        failed_image_step
-        and (
-            (failed_image_step.error_code == "EXTERNAL_REFERENCE_UNAVAILABLE" and failed_image_step.attempt >= 2)
-            or (failed_image_step.error_code in {"PermanentPipelineError", "IMAGE_GENERATION_FAILED"}
-                and failed_image_step.attempt >= 1)
-        )
-    )
-    if exhausted:
-        raise HTTPException(status_code=409, detail="生图阶段已完成一次重试并终止，不能再次发起")
+    # 自动重试必须有上限，但用户点击重试代表新一轮请求。旧阶段的 attempt
+    # 只用于审计，不能永久锁死模型渠道恢复后的人工重试。
     try:
         ensure_product_transition(ProductStatus(record.status), ProductStatus.QUEUED)
     except ValueError as error:

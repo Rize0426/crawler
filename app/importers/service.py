@@ -9,6 +9,7 @@ import re
 import shutil
 import stat
 import zipfile
+from xml.etree import ElementTree
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Protocol
 
@@ -22,6 +23,10 @@ from app.importers.listing import (
     extract_bullet_lines,
     looks_like_english,
     parse_listing_text,
+)
+from app.importers.product_document import (
+    document_label, format_product_attributes, overall_dimensions,
+    parse_product_sections, without_print_configuration,
 )
 
 
@@ -182,14 +187,14 @@ def _parse_txt_skus(lines: list[str], source_file: str) -> list[SkuDraft]:
         current = {}
 
     for raw_line in lines:
-        match = sku_header.match(raw_line.strip())
+        match = sku_header.match(document_label(raw_line))
         if not match:
             continue
         label, raw_value = match.group(1).strip(), match.group(2).strip()
         normalized = _normalize_label(label)
         value = raw_value.strip().strip('"“”')
         if normalized in {
-            "商品sk编号", "商品sku编号", "商品sku编码", "sk编号", "sku编号", "sku编码", "sku",
+            "商品sk编号", "商品sku", "商品sku编号", "商品sku编码", "sk编号", "sku编号", "sku编码", "sku",
         } or (
             normalized.startswith("商品sku") and normalized.endswith(("编号", "编码"))
         ):
@@ -386,9 +391,11 @@ def complete_missing_fields(
         match = re.match(r"^([^:：]{1,60})\s*[:：]\s*(.+)$", raw_line.strip())
         if not match:
             continue
-        field_name = _alias_field(match.group(1))
+        field_name = _alias_field(document_label(match.group(1)))
         if field_name:
             local_values[field_name] = match.group(2).strip()
+    if "dimension_details" in draft.form_data:
+        local_values.pop("product_dimensions", None)
     apply_fact_fields(draft, local_values, source_file=source_file, source=FieldSource.TXT)
     attributes = parse_miaoshou_attributes(str(text or "").splitlines())
     if attributes and "attributes" not in draft.form_data:
@@ -468,6 +475,26 @@ def complete_missing_fields(
 
 
 def _read_text(path: Path) -> str:
+    if path.suffix.lower() == ".docx":
+        namespace = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+        try:
+            with zipfile.ZipFile(path) as archive:
+                member = archive.getinfo("word/document.xml")
+                if member.file_size > 10 * 1024 * 1024:
+                    raise ValueError(f"DOCX_TEXT_TOO_LARGE: {path.name}")
+                root = ElementTree.fromstring(archive.read(member))
+            paragraphs = []
+            for paragraph in root.iter(f"{namespace}p"):
+                text = "".join(
+                    node.text or "" if node.tag == f"{namespace}t" else
+                    "\t" if node.tag == f"{namespace}tab" else "\n"
+                    for node in paragraph.iter()
+                    if node.tag in {f"{namespace}t", f"{namespace}tab", f"{namespace}br", f"{namespace}cr"}
+                )
+                paragraphs.append(text)
+            return without_print_configuration("\n".join(paragraphs))
+        except (zipfile.BadZipFile, KeyError, ElementTree.ParseError) as error:
+            raise ValueError(f"DOCX_INVALID: {path.name}") from error
     raw = path.read_bytes()
     for encoding in ("utf-8-sig", "gb18030"):
         try:
@@ -478,7 +505,7 @@ def _read_text(path: Path) -> str:
 
 
 def merge_txt_context(paths: list[Path]) -> str:
-    """按稳定顺序合并多个 TXT，保留文件边界供视觉解析和审计使用。"""
+    """按稳定顺序合并 TXT/DOCX，保留文件边界供视觉解析和审计使用。"""
 
     sections: list[str] = []
     for path in sorted(paths):
@@ -516,21 +543,37 @@ def _merge_field(current: SourceField[Any], incoming: SourceField[Any], field_na
 
 
 def import_txt(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
-    """解析双语 Listing、基础事实和任意数量的 SKU 变体。"""
+    """解析 TXT/DOCX 的 Listing、基础事实和任意数量的 SKU 变体。"""
 
     result = draft or ProductDraft()
     text = _read_text(path)
     lines = [line.strip() for line in text.splitlines()]
+    document_sections = parse_product_sections(text) if path.suffix.lower() == ".docx" else {}
     # 先解析显式键值事实；标题/卖点仍由下方兼容解析器处理。
     fact_values: dict[str, Any] = {}
     for raw_line in lines:
         match = re.match(r"^([^:：]{1,60})\s*[:：]\s*(.+)$", raw_line)
         if not match:
             continue
-        field_name = _alias_field(match.group(1))
-        if field_name:
+        field_name = _alias_field(document_label(match.group(1)))
+        if field_name and not (path.suffix.lower() == ".docx" and field_name == "product_dimensions"):
             fact_values[field_name] = match.group(2).strip()
     apply_fact_fields(result, fact_values, source_file=path.name, source=FieldSource.TXT)
+    if document_sections:
+        for field, value in document_sections.items():
+            if value:
+                result.form_data.setdefault(field, value)
+        product_name = document_sections.get("product_name", "")
+        if product_name:
+            result.form_data.setdefault("title_zh", product_name)
+        dimensions = overall_dimensions(document_sections.get("dimension_details", ""))
+        if dimensions:
+            apply_fact_fields(result, dict(zip(
+                ("product_length", "product_width", "product_height"), dimensions,
+            )), source_file=path.name, source=FieldSource.TXT)
+        attributes = format_product_attributes(document_sections)
+        if attributes:
+            result.form_data.setdefault("attributes", attributes)
 
     # 精确绑定双语区块，并兼容“English title (suggested)”等无方括号写法。
     # 英文栏位只接受英文内容；中文正文先留在 form_data，交给后续翻译链路处理。
@@ -684,6 +727,12 @@ def import_txt(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
     if parsed_skus:
         result.skus = parsed_skus
     return result
+
+
+def import_docx(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
+    """Word 商品简介与 TXT 共用字段和 SKU 合并规则。"""
+
+    return import_txt(path, draft)
 
 
 def apply_vision_form_data(
@@ -899,7 +948,7 @@ def import_archive(archive_path: Path, destination: Path, limits: ImportLimits |
     _extract_archive(archive_path, destination, rules)
 
     draft = ProductDraft()
-    text_files = sorted(destination.rglob("*.txt"))
+    text_files = sorted(path for path in destination.rglob("*") if path.is_file() and path.suffix.lower() in {".txt", ".docx"})
     # 所有 TXT 按稳定路径顺序合并，不能只取第一个文件；每个文件仍保留来源审计。
     for text_path in text_files:
         draft = import_txt(text_path, draft)
@@ -928,7 +977,7 @@ def import_loose_files(paths: list[Path]) -> ProductDraft:
     """把同次上传的散装资料合并为一个商品，后续视觉阶段再确认主体一致性。"""
 
     draft = ProductDraft()
-    text_files = sorted(path for path in paths if path.suffix.lower() == ".txt")
+    text_files = sorted(path for path in paths if path.suffix.lower() in {".txt", ".docx"})
     json_files = sorted(path for path in paths if path.suffix.lower() == ".json")
     image_files = sorted(
         path for path in paths if path.suffix.lower() in ImportLimits().allowed_image_suffixes
