@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.domain.contracts import ImageTextLanguage, ProductDraft
+from app.io_utils import atomic_write_text, save_json
 from app.product_sources.contracts import ProductSourceKind
 
 
@@ -238,7 +239,7 @@ def context_from_product(
         )
     # 用户保存新版本或切换语言时刷新整条流水线输入，同版本保留确认时的 seed。
     if not seed_path.exists() or not reuse_generation_input:
-        seed_path.write_text(generation_product_copy, encoding="utf-8")
+        atomic_write_text(seed_path, generation_product_copy)
     facts = {
         "spu": draft.spu.value, "category_id": draft.category_id.value,
         "title": draft_title or title_en,
@@ -276,8 +277,8 @@ def context_from_product(
         ],
     }
     # 导出业务事实每次刷新，生图输入按确认版本保留独立快照。
-    facts_path.write_text(json.dumps(facts, ensure_ascii=False, indent=2), encoding="utf-8")
-    draft_path.write_text(draft.model_dump_json(indent=2), encoding="utf-8")
+    save_json(facts_path, facts)
+    atomic_write_text(draft_path, draft.model_dump_json(indent=2))
     main_assets = [asset for asset in draft.assets if asset.valid and asset.role.value == "main"]
     seed_images = [Path(main_assets[0].path)] if main_assets else []
     reference_images = [

@@ -19,6 +19,7 @@ from typing import Any
 from openpyxl import load_workbook
 
 from app.domain.contracts import IssueLevel, ProductDraft, ValidationIssue
+from app.io_utils import atomic_output_path, save_json
 
 
 @dataclass(frozen=True)
@@ -311,23 +312,27 @@ def miaoshou_product_rows(
 
 
 def _write_rows(template: Path, mapping: dict[str, Any], destination: Path, rows: list[dict[str, Any]]) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(template, destination)
-    workbook = load_workbook(destination)
-    sheet = workbook[str(mapping.get("sheet", "0"))]
-    start_row = int(mapping.get("data_start_row", 3))
-    columns = {key: int(value) for key, value in mapping["columns"].items()}
-    max_column = max(columns.values())
-    for row in sheet.iter_rows(min_row=start_row, max_row=max(sheet.max_row, start_row), min_col=1, max_col=max_column):
-        for cell in row:
-            cell.value = None
-    for offset, values in enumerate(rows):
-        row_number = start_row + offset
-        _copy_style(sheet, start_row, row_number, max_column)
-        for field, column in columns.items():
-            sheet.cell(row_number, column, values.get(field, ""))
-    workbook.save(destination)
-    workbook.close()
+    with atomic_output_path(destination) as temporary:
+        shutil.copy2(template, temporary)
+        workbook = load_workbook(temporary)
+        try:
+            sheet = workbook[str(mapping.get("sheet", "0"))]
+            start_row = int(mapping.get("data_start_row", 3))
+            columns = {key: int(value) for key, value in mapping["columns"].items()}
+            max_column = max(columns.values())
+            for row in sheet.iter_rows(
+                min_row=start_row, max_row=max(sheet.max_row, start_row), min_col=1, max_col=max_column,
+            ):
+                for cell in row:
+                    cell.value = None
+            for offset, values in enumerate(rows):
+                row_number = start_row + offset
+                _copy_style(sheet, start_row, row_number, max_column)
+                for field, column in columns.items():
+                    sheet.cell(row_number, column, values.get(field, ""))
+            workbook.save(temporary)
+        finally:
+            workbook.close()
 
 
 def export_batch(
@@ -391,5 +396,5 @@ def export_batch(
         "issues": [item.model_dump(mode="json") for item in issues],
         "artifacts": artifacts,
     }
-    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    save_json(report_path, report)
     return report

@@ -37,6 +37,7 @@ from app.io_utils import save_json
 from app.paths import IMAGE_MODULES_CONFIG, ROOT, image_prompt_path
 from app.product_sources import ProductSourceKind, source_route_for_language, source_route_for_source
 from app.product_utils import normalize_product
+from app.settings import get_settings
 from app.single_image_generation.workflow import (
     REFERENCE_COUNT,
     _select_diverse_reference_indices,
@@ -53,6 +54,7 @@ def _utc_now() -> datetime:
 def _set_stage(db, job: SingleImageJobRecord, status: str, **snapshot: Any) -> None:
     """在外部调用前提交阶段状态，使刷新和进程重启都可观察。"""
 
+    _check_cancelled(db, job, for_update=True)
     job.status = status
     job.stage_snapshot = {
         **(job.stage_snapshot or {}), **snapshot, "stage": status,
@@ -63,10 +65,33 @@ def _set_stage(db, job: SingleImageJobRecord, status: str, **snapshot: Any) -> N
     db.commit()
 
 
-def _check_cancelled(db, job: SingleImageJobRecord) -> None:
-    db.refresh(job)
+def _check_cancelled(db, job: SingleImageJobRecord, *, for_update: bool = False) -> None:
+    """刷新任务状态；副作用回写前在 PostgreSQL 中锁行以关闭取消竞态窗口。"""
+
+    if for_update and db.bind and db.bind.dialect.name == "postgresql":
+        current = db.scalar(
+            select(SingleImageJobRecord)
+            .where(SingleImageJobRecord.id == job.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if current is None:
+            raise InterruptedError("任务已删除")
+    else:
+        db.refresh(job)
     if job.status == "cancelled":
         raise InterruptedError("任务已取消")
+
+
+def _cancelled_after_error(db, job: SingleImageJobRecord) -> bool:
+    """异常分支中保留已经提交的取消状态，并释放本次行锁事务。"""
+
+    try:
+        _check_cancelled(db, job, for_update=True)
+    except InterruptedError:
+        db.rollback()
+        return True
+    return False
 
 
 def _resolved_product_copy(
@@ -109,8 +134,7 @@ def _record_job_failure(
     """持久化异常中断，并为正在生成的槽位补齐可重试失败结果。"""
 
     db.rollback()
-    db.refresh(job)
-    if job.status == "cancelled":
+    if _cancelled_after_error(db, job):
         return
     snapshot = dict(job.stage_snapshot or {})
     slot = str(snapshot.get("current_image_slot") or "").strip()
@@ -183,10 +207,15 @@ def execute_single_image_job(job_id: UUID) -> None:
         if not job or job.status != "queued":
             return
         advisory_lock_key = None
+        lock_connection = None
         if db.bind and db.bind.dialect.name == "postgresql":
             lock_key = int.from_bytes(job.id.bytes[:8], byteorder="big", signed=True)
-            if not db.scalar(text("SELECT pg_try_advisory_lock(:key)"), {"key": lock_key}):
+            # 任务会多次 commit；锁必须由固定 Connection 持有，不能依赖 ORM Session 当前连接。
+            lock_connection = db.bind.connect()
+            if not lock_connection.scalar(text("SELECT pg_try_advisory_lock(:key)"), {"key": lock_key}):
+                lock_connection.close()
                 return
+            lock_connection.commit()
             advisory_lock_key = lock_key
         output_dir: Path | None = None
         try:
@@ -216,7 +245,7 @@ def execute_single_image_job(job_id: UUID) -> None:
                     product_name=getattr(job, "input_product_name", None) or "",
                     product_info=getattr(job, "input_product_info", None) or "",
                 )
-                _check_cancelled(db, job)
+                _check_cancelled(db, job, for_update=True)
 
             if not selected_paths:
                 saved_pool = snapshot.get("reference_candidate_pool")
@@ -246,6 +275,7 @@ def execute_single_image_job(job_id: UUID) -> None:
                 candidates = download_reference_candidates(
                     raw_top, output_dir / "reference_candidates", source=route.source, input_images=[input_path],
                 )
+                _check_cancelled(db, job, for_update=True)
                 # 下载验证可能切换候选，保证运行目录中的 Top1 与任务快照一致。
                 save_json(output_dir / "top1.json", {
                     **asdict(normalize_product(raw_top)), "source": source,
@@ -264,6 +294,7 @@ def execute_single_image_job(job_id: UUID) -> None:
                         "selection_mode": "local_visual_diversity_fallback",
                         "warnings": [f"视觉筛选不可用，已本地降级：{str(error)[:300]}"],
                     }
+                _check_cancelled(db, job, for_update=True)
                 selected_paths = [candidates[index - 1] for index in selection["selected_indices"]]
                 if not selected_paths:
                     raise ExternalReferenceUnavailable("没有选择到有效外部商品参考图")
@@ -306,7 +337,7 @@ def execute_single_image_job(job_id: UUID) -> None:
                 }
                 db.commit()
 
-            _check_cancelled(db, job)
+            _check_cancelled(db, job, for_update=True)
             _set_stage(db, job, "generating", progress=65)
             template = image_prompt_path(job.image_text_language, product_source).read_text(encoding="utf-8-sig")
             modules = [
@@ -382,6 +413,7 @@ def execute_single_image_job(job_id: UUID) -> None:
                         **detail_options,
                     )
                 )
+                _check_cancelled(db, job, for_update=True)
                 response["slot"] = slot
                 used_attempts = max(1, int(response.get("attempts") or 1))
                 if response.get("ok") and response.get("output"):
@@ -437,10 +469,13 @@ def execute_single_image_job(job_id: UUID) -> None:
                         Path(file_record.storage_path), product_id=str(job.id),
                         role=file_record.slot or "detail",
                     )
+                    _check_cancelled(db, job, for_update=True)
                     file_record.public_url = uploaded.get("public_url")
                     file_record.public_verified = bool(uploaded.get("public_reachable"))
-                db.commit()
+                    # 每个对象单独提交，避免等待后续网络调用期间长期持有任务行锁。
+                    db.commit()
 
+            _check_cancelled(db, job, for_update=True)
             images = list(previous.values())
             success_count = sum(bool(item.get("ok")) for item in images)
             expected_count = len(load_image_modules(IMAGE_MODULES_CONFIG)) + len(PRODUCT_MAIN_SLOTS)
@@ -455,13 +490,23 @@ def execute_single_image_job(job_id: UUID) -> None:
             job.stage_snapshot = {**(job.stage_snapshot or {}), "progress": 100, "stage": job.status}
             db.commit()
         except VisionRateLimited as error:
-            job.status = "waiting_rate_limit"
+            if _cancelled_after_error(db, job):
+                return
             job.retry_count += 1
-            job.next_retry_at = _utc_now() + timedelta(seconds=error.retry_after)
-            job.error_code = error.code
-            job.error_message = str(error)
+            if job.retry_count >= max(1, get_settings().max_rate_limit_retries):
+                job.status = "failed"
+                job.next_retry_at = None
+                job.error_code = "VISION_RATE_LIMIT_EXHAUSTED"
+                job.error_message = "视觉服务限流重试次数已耗尽"
+            else:
+                job.status = "waiting_rate_limit"
+                job.next_retry_at = _utc_now() + timedelta(seconds=error.retry_after)
+                job.error_code = error.code
+                job.error_message = str(error)
             db.commit()
         except ExternalReferenceUnavailable as error:
+            if _cancelled_after_error(db, job):
+                return
             retries = int((job.stage_snapshot or {}).get("external_reference_retry_count") or 0)
             if retries < 1:
                 delay = min(60 * (2 ** retries), 3600)
@@ -493,6 +538,8 @@ def execute_single_image_job(job_id: UUID) -> None:
                 output_dir=output_dir,
             )
         except TaobaoCollectionError as error:
+            if _cancelled_after_error(db, job):
+                return
             job.status = "failed"
             job.error_code = error.code
             job.error_message = str(error)[:1000]
@@ -506,5 +553,11 @@ def execute_single_image_job(job_id: UUID) -> None:
                 output_dir=output_dir,
             )
         finally:
-            if advisory_lock_key is not None:
-                db.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": advisory_lock_key})
+            if advisory_lock_key is not None and lock_connection is not None:
+                try:
+                    lock_connection.execute(
+                        text("SELECT pg_advisory_unlock(:key)"), {"key": advisory_lock_key},
+                    )
+                    lock_connection.commit()
+                finally:
+                    lock_connection.close()

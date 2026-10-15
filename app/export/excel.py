@@ -16,6 +16,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 
 from app.models import Product
 from app.paths import IMPORT_MAPPING, IMPORT_TEMPLATE, PRODUCT_FACTS, REFERENCE_IMAGES, SEED_IMAGE
+from app.io_utils import atomic_output_path
 
 def load_json_object(path: Path) -> dict[str, Any]:
     """读取 UTF-8 JSON 对象，格式错误时返回带路径的异常。"""
@@ -51,14 +52,15 @@ def write_top_csv(products: list[Product], destination: Path) -> None:
     """导出规范化排名记录，供审计或后续处理。"""
 
     fields = list(asdict(products[0]).keys()) if products else []
-    with destination.open("w", encoding="utf-8-sig", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fields)
-        writer.writeheader()
-        for product in products:
-            row = asdict(product)
-            row["categories"] = json.dumps(row["categories"], ensure_ascii=False)
-            row["image_urls"] = json.dumps(row["image_urls"], ensure_ascii=False)
-            writer.writerow(row)
+    with atomic_output_path(destination) as temporary:
+        with temporary.open("w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fields)
+            writer.writeheader()
+            for product in products:
+                row = asdict(product)
+                row["categories"] = json.dumps(row["categories"], ensure_ascii=False)
+                row["image_urls"] = json.dumps(row["image_urls"], ensure_ascii=False)
+                writer.writerow(row)
 
 
 def write_review_excel(
@@ -115,7 +117,9 @@ def write_review_excel(
             sheet.column_dimensions[letter].width = max(width, 12)
             for cell in column:
                 cell.alignment = Alignment(vertical="top", wrap_text=True)
-    workbook.save(destination)
+    with atomic_output_path(destination) as temporary:
+        workbook.save(temporary)
+    workbook.close()
 
 
 def _asset_values(image_results: list[dict[str, Any]], asset_bundle: dict[str, Any] | None) -> dict[str, Any]:
@@ -218,7 +222,7 @@ def _copy_row_style(sheet, source_row: int, target_row: int, max_column: int) ->
             target.alignment = copy(source.alignment)
 
 
-def write_import_draft(
+def _write_import_draft_file(
     destination: Path,
     listing: dict[str, Any],
     image_results: list[dict[str, Any]],
@@ -320,3 +324,21 @@ def write_import_draft(
         "blockers": all_blockers,
         "output": str(destination.resolve()),
     }
+
+
+def write_import_draft(
+    destination: Path,
+    listing: dict[str, Any],
+    image_results: list[dict[str, Any]],
+    *,
+    facts: dict[str, Any] | None = None,
+    asset_bundle: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """原子发布平台导入草稿，失败时继续保留上一份完整文件。"""
+
+    with atomic_output_path(destination) as temporary:
+        result = _write_import_draft_file(
+            temporary, listing, image_results, facts=facts, asset_bundle=asset_bundle,
+        )
+    result["output"] = str(destination.resolve())
+    return result

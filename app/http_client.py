@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 import mimetypes
 import time
 import uuid
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -23,6 +26,26 @@ class HttpRequestError(RuntimeError):
         self.retry_after = retry_after
 
 
+def _retry_delay(value: str, fallback: float, *, maximum: float = 60.0) -> float:
+    """解析 Retry-After 秒数或 HTTP 日期，并把异常上游值限制在有限范围内。"""
+
+    raw = value.strip()
+    if raw:
+        try:
+            numeric = float(raw)
+            if math.isfinite(numeric):
+                return max(0.0, min(numeric, maximum))
+        except ValueError:
+            try:
+                target = parsedate_to_datetime(raw)
+                if target.tzinfo is None:
+                    target = target.replace(tzinfo=timezone.utc)
+                return max(0.0, min((target - datetime.now(timezone.utc)).total_seconds(), maximum))
+            except (TypeError, ValueError, OverflowError):
+                pass
+    return min(max(0.0, fallback), maximum)
+
+
 def http_json(
     url: str,
     *,
@@ -30,6 +53,7 @@ def http_json(
     api_key: str = "",
     timeout: int = 60,
     retries: int = 2,
+    idempotency_key: str | None = None,
 ) -> dict[str, Any]:
     """发送 JSON 请求，并对瞬时 HTTP 或连接故障进行有限重试。"""
 
@@ -39,6 +63,8 @@ def http_json(
     if payload is not None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json; charset=utf-8"
+        # 同一次逻辑 POST 的连接重试复用该键；新的用户请求会获得新键。
+        headers["Idempotency-Key"] = idempotency_key or uuid.uuid4().hex
         method = "POST"
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -49,19 +75,12 @@ def http_json(
         except HTTPError as error:
             excerpt = error.read().decode("utf-8", errors="replace")[:1200]
             if (error.code == 429 or 500 <= error.code < 600) and attempt < retries:
-                retry_after = error.headers.get("Retry-After", "")
-                try:
-                    # 限流通常需要比普通 5xx 更长的冷却时间，并优先遵守服务端建议。
-                    delay = min(float(retry_after), 60.0) if retry_after else min(5 * (2 ** attempt), 60)
-                except ValueError:
-                    delay = min(5 * (2 ** attempt), 60)
+                # 限流通常需要比普通 5xx 更长的冷却时间，并优先遵守服务端建议。
+                delay = _retry_delay(error.headers.get("Retry-After", ""), 5 * (2 ** attempt))
                 time.sleep(delay)
                 continue
             retry_after_value = error.headers.get("Retry-After", "")
-            try:
-                parsed_retry_after = float(retry_after_value) if retry_after_value else None
-            except ValueError:
-                parsed_retry_after = None
+            parsed_retry_after = _retry_delay(retry_after_value, 0) if retry_after_value else None
             raise HttpRequestError(
                 f"HTTP {error.code} after {attempt + 1} attempt(s): {excerpt}",
                 status_code=error.code, retry_after=parsed_retry_after,
@@ -83,6 +102,7 @@ def http_multipart_json(
     api_key: str,
     timeout: int = 600,
     retries: int = 2,
+    idempotency_key: str | None = None,
 ) -> dict[str, Any]:
     """上传 Multipart 字段和文件，错误信息中不记录鉴权值。"""
 
@@ -106,6 +126,7 @@ def http_multipart_json(
         "Accept": "application/json",
         "Authorization": f"Bearer {api_key}",
         "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "Idempotency-Key": idempotency_key or uuid.uuid4().hex,
         "User-Agent": USER_AGENT,
     }
     for attempt in range(retries + 1):
@@ -116,13 +137,10 @@ def http_multipart_json(
         except HTTPError as error:
             excerpt = error.read().decode("utf-8", errors="replace")[:1200]
             if (error.code == 429 or 500 <= error.code < 600) and attempt < retries:
-                time.sleep(min(2 ** (attempt + 1), 10))
+                time.sleep(_retry_delay(error.headers.get("Retry-After", ""), 2 ** (attempt + 1)))
                 continue
             retry_after_value = error.headers.get("Retry-After", "")
-            try:
-                parsed_retry_after = float(retry_after_value) if retry_after_value else None
-            except ValueError:
-                parsed_retry_after = None
+            parsed_retry_after = _retry_delay(retry_after_value, 0) if retry_after_value else None
             raise HttpRequestError(
                 f"HTTP {error.code} after {attempt + 1} attempt(s): {excerpt}",
                 status_code=error.code, retry_after=parsed_retry_after,

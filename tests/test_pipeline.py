@@ -807,6 +807,9 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["attempts"], 2)
         self.assertEqual(edits.call_count, 2)
+        self.assertEqual(
+            len({call.kwargs["idempotency_key"] for call in edits.call_args_list}), 1,
+        )
         sleep.assert_called_once_with(7)
 
     def test_transient_image_503_uses_bounded_default_delay(self) -> None:

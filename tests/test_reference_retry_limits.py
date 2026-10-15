@@ -12,7 +12,7 @@ from uuid import uuid4
 from dramatiq.middleware.time_limit import TimeLimitExceeded
 
 from app.single_image_generation import service
-from app.vision.contracts import ExternalReferenceUnavailable
+from app.vision.contracts import ExternalReferenceUnavailable, VisionRateLimited
 
 
 class _Session:
@@ -80,6 +80,29 @@ class ReferenceRetryLimitTests(unittest.TestCase):
             self.assertEqual(download.call_count, 2)
             collect.assert_called_once()
             generate.assert_not_called()
+
+    def test_vision_rate_limit_stops_at_configured_total(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            job = SimpleNamespace(
+                id=uuid4(), status="queued", input_path=str(root / "inputs" / "input.jpg"),
+                stage_snapshot={}, retry_count=1, retry_slot=None, next_retry_at=None,
+                error_code=None, error_message=None, image_text_language="en",
+                result={}, upload_to_oss=False,
+            )
+            with patch.object(service, "SessionLocal", side_effect=lambda: _Session(job)), patch.object(
+                service, "load_dotenv", return_value={},
+            ), patch.object(
+                service, "get_settings", return_value=SimpleNamespace(max_rate_limit_retries=2),
+            ), patch.object(
+                service, "describe_single_product_image", side_effect=VisionRateLimited("busy", retry_after=5),
+            ):
+                service.execute_single_image_job(job.id)
+
+            self.assertEqual(job.status, "failed")
+            self.assertEqual(job.retry_count, 2)
+            self.assertEqual(job.error_code, "VISION_RATE_LIMIT_EXHAUSTED")
+            self.assertIsNone(job.next_retry_at)
 
 
 class ImageManualRetryTests(unittest.TestCase):
@@ -233,6 +256,41 @@ class ImageWorkerTimeoutTests(unittest.TestCase):
             self.assertNotIn("04_dimensions_specs", results)
             self.assertEqual(job.stage_snapshot["failed_image_slot"], "02_detail_closeup")
             self.assertEqual(generate_detail.call_count, 2)
+
+    def test_cancel_during_image_request_cannot_be_overwritten_by_completion(self) -> None:
+        """外部生图返回后必须重读取消状态，不能登记结果或写 completed。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            job = SimpleNamespace(
+                id=uuid4(), status="queued", input_path=str(root / "input" / "input.jpg"),
+                stage_snapshot={
+                    "description": {"product_title_en": "Desk Organizer"},
+                    "selected_reference_paths": [str(root / "reference.jpg")],
+                    "source": "amazon", "top1": {"title": "Reference product"},
+                },
+                retry_count=0, retry_slot=None, next_retry_at=None,
+                error_code=None, error_message=None, image_text_language="en",
+                result={"images": []}, upload_to_oss=False,
+            )
+
+            def cancel_while_generating(*_args, **_kwargs):
+                job.status = "cancelled"
+                return {"ok": True, "output": str(root / "images" / "ignored.jpg"), "attempts": 1}
+
+            with patch.object(service, "SessionLocal", side_effect=lambda: _Session(job)), patch.object(
+                service, "load_dotenv", return_value={},
+            ), patch.object(
+                service, "generate_product_main_image", side_effect=cancel_while_generating,
+            ), patch.object(service, "generate_detail_image") as generate_detail, patch.object(
+                service, "_register_file",
+            ) as register_file:
+                service.execute_single_image_job(job.id)
+
+            self.assertEqual(job.status, "cancelled")
+            self.assertEqual(job.result["images"], [])
+            register_file.assert_not_called()
+            generate_detail.assert_not_called()
 
 
 if __name__ == "__main__":

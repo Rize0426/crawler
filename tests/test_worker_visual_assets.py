@@ -15,6 +15,7 @@ from app.worker.actors import (
     _draft_sku_candidates,
     _generated_slot_urls,
     _matched_sku_id,
+    _save_product,
     _verified_asset_urls,
     parse_import,
 )
@@ -266,12 +267,17 @@ class WorkerVisualAssetTests(unittest.TestCase):
         database.refresh.assert_not_called()
 
     def test_parse_import_rechecks_status_after_acquiring_lock(self) -> None:
-        record = SimpleNamespace(status="pending", storage_path="unused.zip")
+        import_id = uuid4()
+        record = SimpleNamespace(id=import_id, status="pending", storage_path="unused.zip")
         database = Mock()
         database.__enter__ = Mock(return_value=database)
         database.__exit__ = Mock(return_value=None)
         database.get.return_value = record
-        database.refresh.side_effect = lambda _record: setattr(record, "status", "parsing")
+        def locked_record(_statement):
+            record.status = "parsing"
+            return record
+
+        database.scalar.side_effect = locked_record
         engine = Mock()
         engine.dialect = SimpleNamespace(name="postgresql")
         connection = Mock()
@@ -282,12 +288,43 @@ class WorkerVisualAssetTests(unittest.TestCase):
         with patch.object(actors, "SessionLocal", return_value=database), patch.object(
             actors, "import_content_sha256", return_value="b" * 64,
         ):
-            parse_import.fn(str(uuid4()))
+            parse_import.fn(str(import_id))
 
-        database.refresh.assert_called_once_with(record)
+        database.scalar.assert_called_once()
+        self.assertIsNotNone(database.scalar.call_args.args[0]._for_update_arg)
+        database.refresh.assert_not_called()
         connection.execute.assert_called_once()
         self.assertEqual(connection.commit.call_count, 2)
         connection.close.assert_called_once()
+
+    def test_save_product_reuses_existing_import_content(self) -> None:
+        batch_id = uuid4()
+        existing = SimpleNamespace(id=uuid4())
+        database = Mock()
+        database.scalar.return_value = existing
+
+        with patch("app.api.service.sync_product_children") as sync_children:
+            result = _save_product(
+                database, batch_id, ProductDraft(), input_hash="c" * 64,
+            )
+
+        self.assertIs(result, existing)
+        database.add.assert_not_called()
+        database.flush.assert_not_called()
+        sync_children.assert_not_called()
+
+    def test_save_product_records_import_content_hash(self) -> None:
+        database = Mock()
+        database.scalar.return_value = None
+        input_hash = "d" * 64
+
+        with patch("app.api.service.sync_product_children"):
+            product = _save_product(
+                database, uuid4(), ProductDraft(), input_hash=input_hash,
+            )
+
+        self.assertEqual(product.input_hash, input_hash)
+        database.add.assert_called_once_with(product)
 
 
 if __name__ == "__main__":

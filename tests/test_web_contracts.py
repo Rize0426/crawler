@@ -153,6 +153,34 @@ class BatchFormRunTests(unittest.TestCase):
                 else:
                     self.assert_batch_then_product_locked(db)
 
+    def test_create_product_rejects_active_batch_before_insert(self) -> None:
+        batch, _, _, db = self.make_state(batch_status="queued", product_status="queued")
+        draft = ProductDraft(batch_id=batch.id)
+        with self.assertRaises(HTTPException) as raised:
+            api_routes.create_product(batch.id, draft, db, "test-user")
+
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertIsNotNone(db.statements[0]._for_update_arg)
+        self.assertFalse(db.committed)
+
+    def test_create_product_replay_returns_existing_record(self) -> None:
+        batch, record, draft, db = self.make_state()
+        response = api_routes.create_product(batch.id, draft, db, "test-user")
+
+        self.assertEqual(response.id, record.id)
+        self.assertEqual(response.version, record.version)
+        self.assertIsNotNone(db.statements[0]._for_update_arg)
+        self.assertFalse(db.committed)
+
+    def test_repeated_confirm_is_idempotent_under_version_lock(self) -> None:
+        _, record, _, db = self.make_state(batch_status="ready", product_status="ready")
+        response = api_routes.confirm_product(record.id, db, "test-user")
+
+        self.assertEqual(response.status, ProductStatus.READY)
+        self.assertEqual(record.version, 1)
+        self.assert_batch_then_product_locked(db)
+        self.assertFalse(db.committed)
+
     def test_bulk_update_rejects_all_rows_before_any_mutation(self) -> None:
         """存在一个运行商品时，批量修改不能先写入其他商品。"""
 
@@ -312,6 +340,44 @@ class BatchFormRunTests(unittest.TestCase):
         self.assertFalse(db.committed)
         freeze.assert_not_called()
         send.assert_not_called()
+
+    def test_repeated_product_retry_is_idempotent_while_already_queued(self) -> None:
+        """首个重试响应丢失后的重放不能再次投递，也不能把状态机 ValueError 暴露为 500。"""
+
+        _, record, _, db = self.make_state(batch_status="queued", product_status="queued")
+        with patch.object(api_routes, "context_from_product") as freeze, patch.object(
+            api_routes.run_product, "send",
+        ) as send:
+            response = api_routes.retry_product(record.id, db, "test-user")
+
+        self.assertEqual(response.message, "商品已在队列中")
+        self.assertFalse(db.committed)
+        freeze.assert_not_called()
+        send.assert_not_called()
+
+    def test_cancel_batch_locks_batch_then_products_and_preserves_terminal_rows(self) -> None:
+        """取消与 worker 回写使用相同锁顺序，且不改写已经结束的商品。"""
+
+        batch, active, _, db = self.make_state(batch_status="running", product_status="generating_images")
+        completed_draft = ProductDraft(batch_id=batch.id, status="completed")
+        completed = SimpleNamespace(
+            id=completed_draft.id, batch_id=batch.id, version=1, status="completed",
+            draft=completed_draft.model_dump(mode="json"), assets=[], skus=[],
+        )
+        db.records.append(completed)
+
+        def aggregate(_db, _batch_id):
+            batch.status = "completed_with_blockers"
+
+        with patch.object(api_routes, "refresh_batch_status", side_effect=aggregate):
+            api_routes.cancel_batch(batch.id, db, "test-user")
+
+        self.assert_batch_then_product_locked(db)
+        self.assertEqual(active.status, "cancelled")
+        self.assertEqual(ProductDraft.model_validate(active.draft).status, ProductStatus.CANCELLED)
+        self.assertEqual(completed.status, "completed")
+        self.assertEqual(batch.status, "completed_with_blockers")
+        self.assertTrue(db.committed)
 
 
 class ContractTests(unittest.TestCase):

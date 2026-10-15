@@ -6,6 +6,7 @@ import base64
 import json
 import math
 import time
+import uuid
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from PIL import Image, ImageFilter, ImageOps
 
 from app.domain.contracts import ImageTextLanguage
 from app.http_client import HttpRequestError, http_json, http_multipart_json
+from app.io_utils import atomic_output_path
 from app.product_sources.contracts import ProductSourceKind
 
 OUTPUT_SIZE = (1536, 864)
@@ -356,21 +358,23 @@ def _generate_image_from_references(
             top = (output_size[1] - foreground.height) // 2
             background.paste(foreground, (left, top))
             image = background
-        output.parent.mkdir(parents=True, exist_ok=True)
-        if max_output_bytes is None:
-            image.save(output, quality=95)
-        else:
-            for quality in (95, 90, 85, 80, 75, 70):
-                buffer = BytesIO()
-                image.save(buffer, format="JPEG", quality=quality, optimize=True)
-                if buffer.tell() < max_output_bytes:
-                    output.write_bytes(buffer.getvalue())
-                    break
+        with atomic_output_path(output) as temporary:
+            if max_output_bytes is None:
+                image.save(temporary, quality=95)
             else:
-                raise RuntimeError(f"Generated image cannot be compressed below {max_output_bytes} bytes")
+                for quality in (95, 90, 85, 80, 75, 70):
+                    buffer = BytesIO()
+                    image.save(buffer, format="JPEG", quality=quality, optimize=True)
+                    if buffer.tell() < max_output_bytes:
+                        temporary.write_bytes(buffer.getvalue())
+                        break
+                else:
+                    raise RuntimeError(f"Generated image cannot be compressed below {max_output_bytes} bytes")
         return image.width, image.height, output.stat().st_size
 
     endpoint = "/images/edits" if config.get("AIHUB_IMAGE_BASE_URL") else "/responses"
+    # 本轮自动重试必须复用同一幂等键；人工重试会重新进入函数并获得新键。
+    idempotency_key = uuid.uuid4().hex
     last_error = ""
     for attempt in range(1, retries + 2):
         try:
@@ -383,6 +387,7 @@ def _generate_image_from_references(
                     },
                     files=[("image[]", path) for path in reference_paths],
                     api_key=api_key, timeout=IMAGE_EDIT_TIMEOUT_SECONDS, retries=0,
+                    idempotency_key=idempotency_key,
                 )
                 data = response.get("data") or []
                 encoded = data[0].get("b64_json", "") if data and isinstance(data[0], dict) else ""
@@ -393,6 +398,7 @@ def _generate_image_from_references(
                     f"{base_url}/responses",
                     payload=build_image_payload(config, prompt, reference_paths, request_size),
                     api_key=api_key, timeout=300, retries=0,
+                    idempotency_key=idempotency_key,
                 )
                 call = next((item for item in response.get("output", []) if item.get("type") == "image_generation_call"), None)
                 encoded = call.get("result", "") if isinstance(call, dict) else ""

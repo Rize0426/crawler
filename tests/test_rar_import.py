@@ -32,6 +32,9 @@ class _FakeDb:
     def scalars(self, _statement: object) -> _FakeScalars:
         return _FakeScalars()
 
+    def scalar(self, _statement: object) -> int:
+        return 0
+
     def add(self, record: object) -> None:
         self.records.append(record)
 
@@ -83,7 +86,7 @@ class RarImportTests(unittest.TestCase):
             settings = SimpleNamespace(
                 storage_root=Path(directory), max_batch_products=20, max_upload_bytes=1024,
             )
-            batch = SimpleNamespace(products=[])
+            batch = SimpleNamespace(products=[], status="draft")
             with (
                 patch.object(routes, "_owned_batch", return_value=batch),
                 patch.object(routes, "get_settings", return_value=settings),

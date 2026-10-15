@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     max_image_pixels: int = 40_000_000
     vision_concurrency: int = 2
     vision_slot_ttl_seconds: int = 300
+    max_rate_limit_retries: int = 12
 
     @property
     def cors_origin_list(self) -> list[str]:

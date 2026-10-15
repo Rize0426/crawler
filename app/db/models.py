@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -46,6 +46,9 @@ class BatchRecord(TimestampMixin, Base):
 
 class ProductRecord(TimestampMixin, Base):
     __tablename__ = "products"
+    __table_args__ = (
+        UniqueConstraint("batch_id", "input_hash", name="uq_products_batch_input_hash"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     batch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("batches.id", ondelete="CASCADE"), index=True)
@@ -135,6 +138,7 @@ class PipelineStepRecord(TimestampMixin, Base):
 
 class JobAttemptRecord(TimestampMixin, Base):
     __tablename__ = "job_attempts"
+    __table_args__ = (UniqueConstraint("step_id", "attempt", name="uq_job_attempts_step_attempt"),)
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     step_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("pipeline_steps.id", ondelete="CASCADE"), index=True)
@@ -147,6 +151,16 @@ class JobAttemptRecord(TimestampMixin, Base):
 
 class ArtifactRecord(TimestampMixin, Base):
     __tablename__ = "artifacts"
+    __table_args__ = (
+        Index(
+            "uq_artifacts_batch_kind", "batch_id", "kind", unique=True,
+            postgresql_where=text("product_id IS NULL"),
+        ),
+        Index(
+            "uq_artifacts_product_kind", "product_id", "kind", unique=True,
+            postgresql_where=text("product_id IS NOT NULL"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     batch_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("batches.id", ondelete="CASCADE"), nullable=True, index=True)
@@ -204,6 +218,16 @@ class ManagedFileRecord(TimestampMixin, Base):
     """通过所有权校验访问的单图输入、参考图和生成结果。"""
 
     __tablename__ = "managed_files"
+    __table_args__ = (
+        Index(
+            "uq_managed_files_job_kind_without_slot", "single_image_job_id", "kind", unique=True,
+            postgresql_where=text("slot IS NULL"),
+        ),
+        Index(
+            "uq_managed_files_job_kind_slot", "single_image_job_id", "kind", "slot", unique=True,
+            postgresql_where=text("slot IS NOT NULL"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     owner_id: Mapped[str] = mapped_column(String(120), index=True)

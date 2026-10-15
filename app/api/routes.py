@@ -15,7 +15,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from PIL import Image, UnidentifiedImageError
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.dependencies import current_user_id
@@ -246,8 +246,8 @@ def list_batches(db: Db, user_id: User) -> list[BatchSummary]:
     return [item for item in batch_summaries(db) if item.id in allowed]
 
 
-def _remove_storage_path(path: Path) -> None:
-    """仅删除存储根目录中的文件，数据库提交后再调用。"""
+def _managed_storage_target(path: Path) -> Path | None:
+    """解析实际存在的受管文件或目录；缺失路径绝不能降级为删除父目录。"""
 
     storage_root = get_settings().storage_root.resolve()
     resolved = path.resolve()
@@ -255,33 +255,110 @@ def _remove_storage_path(path: Path) -> None:
         resolved.relative_to(storage_root)
     except ValueError as error:
         raise HTTPException(status_code=500, detail="存储路径不在受管目录中") from error
+    if not resolved.exists():
+        return None
     target = resolved if resolved.is_dir() else resolved.parent
-    if target.exists():
+    try:
+        target.relative_to(storage_root)
+    except ValueError as error:
+        raise HTTPException(status_code=500, detail="存储目标不在受管目录中") from error
+    if target == storage_root:
+        raise HTTPException(status_code=500, detail="拒绝删除存储根目录")
+    return target
+
+
+def _remove_storage_path(path: Path) -> None:
+    """仅删除实际存在的受管文件目录。"""
+
+    target = _managed_storage_target(path)
+    if target is not None:
         shutil.rmtree(target)
+
+
+def _try_lock_product_workers(db: Session, product_ids: list[UUID]) -> None:
+    """删除前确认没有商品 worker 仍持有同一会话锁。"""
+
+    if db.get_bind().dialect.name != "postgresql":
+        return
+    for product_id in product_ids:
+        lock_key = int.from_bytes(product_id.bytes[:8], byteorder="big", signed=True)
+        if not db.scalar(text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": lock_key}):
+            raise HTTPException(status_code=409, detail="任务仍在停止中，请稍后再删除")
+
+
+def _try_lock_import_worker(db: Session, record: ImportRecord) -> None:
+    """待处理导入删除前取得与 parse_import 相同的内容锁。"""
+
+    if db.get_bind().dialect.name != "postgresql" or record.status not in {
+        "pending", "waiting_rate_limit",
+    }:
+        return
+    source = Path(record.storage_path)
+    if not source.exists():
+        return
+    digest = import_content_sha256(source)
+    lock_key = int.from_bytes(bytes.fromhex(digest[:16]), byteorder="big", signed=True)
+    if not db.scalar(text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": lock_key}):
+        raise HTTPException(status_code=409, detail="导入任务仍在停止中，请稍后再删除")
+
+
+def _move_to_tombstone(target: Path | None, deleted_root: Path, name: str) -> Path | None:
+    """在同一文件系统中隐藏待删除目录，数据库失败时可原路恢复。"""
+
+    if target is None:
+        return None
+    deleted_root.mkdir(parents=True, exist_ok=True)
+    tombstone = deleted_root / name
+    if tombstone.exists():
+        raise HTTPException(status_code=409, detail="任务文件正在清理，请稍后再试")
+    target.replace(tombstone)
+    return tombstone
 
 
 @router.delete("/batches/{batch_id}", response_model=MessageResponse)
 def delete_batch(batch_id: UUID, db: Db, user_id: User) -> MessageResponse:
     """删除非运行批次及其数据库明细和受管文件。"""
 
-    batch = _owned_batch(db, batch_id, user_id)
+    batch = _owned_batch(db, batch_id, user_id, for_update=True)
+    products = db.scalars(
+        select(ProductRecord)
+        .where(ProductRecord.batch_id == batch_id)
+        .order_by(ProductRecord.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).all()
+    imports = db.scalars(
+        select(ImportRecord)
+        .where(ImportRecord.batch_id == batch_id)
+        .order_by(ImportRecord.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).all()
     active_product_statuses = {
         ProductStatus.QUEUED.value, ProductStatus.COLLECTING.value, ProductStatus.RANKING.value,
         ProductStatus.GENERATING_COPY.value, ProductStatus.GENERATING_IMAGES.value,
         ProductStatus.UPLOADING_ASSETS.value, ProductStatus.EXPORTING.value,
     }
-    active_product = db.scalar(select(ProductRecord.id).where(
-        ProductRecord.batch_id == batch_id, ProductRecord.status.in_(active_product_statuses)
-    ))
-    parsing_import = db.scalar(select(ImportRecord.id).where(
-        ImportRecord.batch_id == batch_id, ImportRecord.status == "parsing"
-    ))
-    if active_product or parsing_import:
+    if any(item.status in active_product_statuses for item in products) or any(
+        item.status == "parsing" for item in imports
+    ):
         raise HTTPException(status_code=409, detail="批次正在解析或执行，请先取消并等待当前步骤结束")
+    _try_lock_product_workers(db, [item.id for item in products])
+    for item in imports:
+        _try_lock_import_worker(db, item)
     batch_folder = get_settings().storage_root / "batches" / str(batch_id)
-    db.delete(batch)
-    db.commit()
-    _remove_storage_path(batch_folder)
+    target = _managed_storage_target(batch_folder)
+    tombstone = _move_to_tombstone(target, batch_folder.parent / ".deleted", str(batch_id))
+    try:
+        db.delete(batch)
+        db.commit()
+    except Exception:
+        db.rollback()
+        if tombstone and tombstone.exists() and target is not None and not target.exists():
+            tombstone.replace(target)
+        raise
+    if tombstone:
+        shutil.rmtree(tombstone, ignore_errors=True)
     return MessageResponse(message="批次及其文件已删除")
 
 
@@ -293,8 +370,16 @@ def get_batch(batch_id: UUID, db: Db, user_id: User) -> BatchDetail:
 
 @router.post("/batches/{batch_id}/products", response_model=ProductDraft, status_code=201)
 def create_product(batch_id: UUID, draft: ProductDraft, db: Db, user_id: User) -> ProductDraft:
-    batch = _owned_batch(db, batch_id, user_id)
-    count = len(batch.products)
+    batch = _owned_batch(db, batch_id, user_id, for_update=True)
+    _require_editable_products(batch, [])
+    existing = db.get(ProductRecord, draft.id)
+    if existing is not None:
+        if existing.batch_id != batch_id:
+            raise HTTPException(status_code=409, detail="商品 ID 已被其他批次使用")
+        return product_from_record(existing)
+    count = db.scalar(
+        select(func.count()).select_from(ProductRecord).where(ProductRecord.batch_id == batch_id)
+    ) or 0
     if count >= get_settings().max_batch_products:
         raise HTTPException(status_code=422, detail="单批最多 20 个商品")
     draft.batch_id = batch_id
@@ -450,15 +535,21 @@ def delete_product_asset(
 
 @router.post("/products/{product_id}/confirm", response_model=ProductDraft)
 def confirm_product(product_id: UUID, db: Db, user_id: User) -> ProductDraft:
-    record = db.get(ProductRecord, product_id)
-    if not record:
+    reference = db.get(ProductRecord, product_id)
+    if not reference:
         raise HTTPException(status_code=404, detail="商品不存在")
+    record = _editable_product(db, product_id, user_id, reference.version)
     batch = _owned_batch(db, record.batch_id, user_id)
     draft = product_from_record(record)
+    if draft.status == ProductStatus.READY:
+        return draft
     issues = validate_product(draft, batch.template_key)
     if issues:
         raise HTTPException(status_code=422, detail=[issue.model_dump(mode="json") for issue in issues])
-    ensure_product_transition(draft.status, ProductStatus.READY)
+    try:
+        ensure_product_transition(draft.status, ProductStatus.READY)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     draft.status = ProductStatus.READY
     draft.version += 1
     record.status = draft.status.value
@@ -477,7 +568,8 @@ def upload_import(
     files: list[UploadFile] = File(...),
     kind: str = Form(default="auto"),
 ) -> dict[str, object]:
-    batch = _owned_batch(db, batch_id, user_id)
+    batch = _owned_batch(db, batch_id, user_id, for_update=True)
+    _require_editable_products(batch, [])
     settings = get_settings()
     if len(files) > settings.max_batch_products:
         raise HTTPException(status_code=422, detail="一次最多上传 20 个文件")
@@ -489,8 +581,14 @@ def upload_import(
         raise HTTPException(status_code=422, detail=f"不支持的文件类型: {', '.join(str(item) for item in unsupported)}")
     archive_count = sum(suffix in archive_suffixes for suffix in suffixes)
     loose_count = int(any(suffix not in archive_suffixes for suffix in suffixes))
-    existing_count = len(_owned_batch(db, batch_id, user_id).products)
-    if existing_count + archive_count + loose_count > settings.max_batch_products:
+    existing_count = db.scalar(
+        select(func.count()).select_from(ProductRecord).where(ProductRecord.batch_id == batch_id)
+    ) or 0
+    reserved_count = db.scalar(select(func.count()).select_from(ImportRecord).where(
+        ImportRecord.batch_id == batch_id,
+        ImportRecord.status.in_({"pending", "parsing", "waiting_rate_limit"}),
+    )) or 0
+    if existing_count + reserved_count + archive_count + loose_count > settings.max_batch_products:
         raise HTTPException(status_code=422, detail="导入后将超过单批 20 个商品的限制")
 
     created: list[str] = []
@@ -621,8 +719,13 @@ def get_import(batch_id: UUID, import_id: UUID, db: Db, user_id: User) -> dict[s
 def delete_import(batch_id: UUID, import_id: UUID, db: Db, user_id: User) -> MessageResponse:
     """删除导入记录，并撤销该导入尚未执行的商品草稿。"""
 
-    _owned_batch(db, batch_id, user_id)
-    record = db.scalar(select(ImportRecord).where(ImportRecord.id == import_id, ImportRecord.batch_id == batch_id))
+    _owned_batch(db, batch_id, user_id, for_update=True)
+    record = db.scalar(
+        select(ImportRecord)
+        .where(ImportRecord.id == import_id, ImportRecord.batch_id == batch_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     if not record:
         raise HTTPException(status_code=404, detail="导入记录不存在")
     if record.status == "parsing":
@@ -633,20 +736,35 @@ def delete_import(batch_id: UUID, import_id: UUID, db: Db, user_id: User) -> Mes
             product_ids.append(UUID(str(value)))
         except ValueError:
             continue
-    products = db.scalars(select(ProductRecord).where(
-        ProductRecord.batch_id == batch_id, ProductRecord.id.in_(product_ids)
-    )).all() if product_ids else []
+    products = db.scalars(
+        select(ProductRecord)
+        .where(ProductRecord.batch_id == batch_id, ProductRecord.id.in_(product_ids))
+        .order_by(ProductRecord.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).all() if product_ids else []
     removable = {ProductStatus.DRAFT.value, ProductStatus.READY.value, ProductStatus.FAILED.value, ProductStatus.CANCELLED.value}
     if any(product.status not in removable for product in products):
         raise HTTPException(status_code=409, detail="该导入生成的商品已进入执行流程，不能直接删除")
-    storage_path = Path(record.storage_path)
-    for product in products:
-        db.delete(product)
-    db.delete(record)
-    db.flush()
-    refresh_batch_status(db, batch_id)
-    db.commit()
-    _remove_storage_path(storage_path)
+    _try_lock_product_workers(db, [item.id for item in products])
+    _try_lock_import_worker(db, record)
+    target = _managed_storage_target(Path(record.storage_path))
+    deleted_root = get_settings().storage_root / "batches" / str(batch_id) / "imports" / ".deleted"
+    tombstone = _move_to_tombstone(target, deleted_root, str(record.id))
+    try:
+        for product in products:
+            db.delete(product)
+        db.delete(record)
+        db.flush()
+        refresh_batch_status(db, batch_id)
+        db.commit()
+    except Exception:
+        db.rollback()
+        if tombstone and tombstone.exists() and target is not None and not target.exists():
+            tombstone.replace(target)
+        raise
+    if tombstone:
+        shutil.rmtree(tombstone, ignore_errors=True)
     return MessageResponse(message="导入文件及其未执行商品草稿已删除")
 
 
@@ -737,6 +855,9 @@ def retry_product(product_id: UUID, db: Db, user_id: User) -> MessageResponse:
     ).with_for_update().execution_options(populate_existing=True))
     if not record:
         raise HTTPException(status_code=404, detail="商品不存在")
+    if record.status == ProductStatus.QUEUED.value:
+        # 首个请求已提交但客户端未收到响应时，重放同一命令不再投递第二条消息。
+        return MessageResponse(message="商品已在队列中")
     failed_image_step = db.scalar(select(PipelineStepRecord).where(
         PipelineStepRecord.product_id == record.id,
         PipelineStepRecord.name == "generate_images",
@@ -752,7 +873,10 @@ def retry_product(product_id: UUID, db: Db, user_id: User) -> MessageResponse:
     )
     if exhausted:
         raise HTTPException(status_code=409, detail="生图阶段已完成一次重试并终止，不能再次发起")
-    ensure_product_transition(ProductStatus(record.status), ProductStatus.QUEUED)
+    try:
+        ensure_product_transition(ProductStatus(record.status), ProductStatus.QUEUED)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     draft = product_from_record(record)
     _snapshot_generation_inputs(batch, draft)
     record.status = ProductStatus.QUEUED.value
@@ -766,15 +890,31 @@ def retry_product(product_id: UUID, db: Db, user_id: User) -> MessageResponse:
 
 @router.post("/batches/{batch_id}/cancel", response_model=MessageResponse)
 def cancel_batch(batch_id: UUID, db: Db, user_id: User) -> MessageResponse:
-    batch = _owned_batch(db, batch_id, user_id)
-    records = db.scalars(select(ProductRecord).where(ProductRecord.batch_id == batch_id)).all()
+    """按运行/编辑相同的锁顺序记录取消，避免 worker 旧快照覆盖取消状态。"""
+
+    batch = _owned_batch(db, batch_id, user_id, for_update=True)
+    records = db.scalars(
+        select(ProductRecord)
+        .where(ProductRecord.batch_id == batch_id)
+        .order_by(ProductRecord.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).all()
+    terminal = {
+        ProductStatus.COMPLETED.value, ProductStatus.COMPLETED_WITH_BLOCKERS.value,
+        ProductStatus.FAILED.value, ProductStatus.CANCELLED.value,
+    }
+    if records and all(record.status == ProductStatus.CANCELLED.value for record in records):
+        return MessageResponse(message="批次已取消")
+    if records and all(record.status in terminal for record in records):
+        raise HTTPException(status_code=409, detail="批次已结束，不能取消")
     for record in records:
-        if record.status not in {ProductStatus.COMPLETED.value, ProductStatus.CANCELLED.value}:
+        if record.status not in terminal:
             record.status = ProductStatus.CANCELLED.value
             draft = product_from_record(record)
             draft.status = ProductStatus.CANCELLED
             record.draft = draft.model_dump(mode="json")
-    batch.status = BatchStatus.CANCELLED.value
+    refresh_batch_status(db, batch.id)
     db.commit()
     return MessageResponse(message="批次取消请求已记录")
 
@@ -1242,7 +1382,9 @@ def retry_single_image_job(
 
 @router.post("/single-image-jobs/{job_id}/cancel", response_model=MessageResponse)
 def cancel_single_image_job(job_id: UUID, db: Db, user_id: User) -> MessageResponse:
-    job = _owned_single_job(db, job_id, user_id)
+    job = _owned_single_job(db, job_id, user_id, for_update=True)
+    if job.status == "cancelled":
+        return MessageResponse(message="任务已取消")
     if job.status in {"completed", "partial", "failed", "cancelled"}:
         raise HTTPException(status_code=409, detail="任务已结束")
     job.status = "cancelled"

@@ -14,6 +14,7 @@ import re
 import socket
 import shutil
 import time
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID
@@ -44,6 +45,7 @@ from app.importers import (
 from app.importers.service import import_content_sha256
 from app.importers.listing import parse_listing_text
 from app.importers.vision import analyze_product_images
+from app.io_utils import atomic_write_text
 from app.paths import ROOT
 from app.export.copy_adapter import adapt_listing_for_template
 from app.export.templates import get_platform_template
@@ -156,13 +158,24 @@ def _preferred_listing_text_path(paths: list[Path]) -> Path | None:
     return paths[0] if paths else None
 
 
-def _save_product(db, batch_id: UUID, draft: ProductDraft) -> ProductRecord:
+def _save_product(
+    db, batch_id: UUID, draft: ProductDraft, *, input_hash: str | None = None,
+) -> ProductRecord:
+    """Persist one product per batch/import content, including on message replay."""
+
     from app.api.service import sync_product_children
 
+    if input_hash:
+        existing = db.scalar(select(ProductRecord).where(
+            ProductRecord.batch_id == batch_id,
+            ProductRecord.input_hash == input_hash,
+        ))
+        if existing is not None:
+            return existing
     draft.batch_id = batch_id
     record = ProductRecord(
         id=draft.id, batch_id=batch_id, version=draft.version, status=draft.status.value,
-        spu=draft.spu.value, draft=draft.model_dump(mode="json"),
+        spu=draft.spu.value, draft=draft.model_dump(mode="json"), input_hash=input_hash,
     )
     db.add(record)
     db.flush()
@@ -267,8 +280,13 @@ def parse_import(import_id: str) -> None:
         timings: dict[str, float] = {}
         try:
             # 会话锁跨事务提交继续生效；取锁后必须重读状态，避免重复消息使用旧快照。
-            db.refresh(record)
-            if record.status != "pending":
+            record = db.scalar(
+                select(ImportRecord)
+                .where(ImportRecord.id == record.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if record is None or record.status != "pending":
                 return
             earlier_records = db.scalars(select(ImportRecord).where(
                 ImportRecord.batch_id == record.batch_id,
@@ -364,7 +382,7 @@ def parse_import(import_id: str) -> None:
             _apply_visual_asset_classification(draft, image_results, sku_candidates)
             if vision.get("same_subject") is False:
                 draft.conflicts.append("视觉识别发现多种商品主体，请拆分或人工确认图片归属")
-            product = _save_product(db, record.batch_id, draft)
+            product = _save_product(db, record.batch_id, draft, input_hash=content_sha256)
             required_fields = _import_summary_required_fields(draft, template_key)
             timings["total_seconds"] = round(time.monotonic() - started_at, 3)
             record.summary = {
@@ -396,14 +414,21 @@ def parse_import(import_id: str) -> None:
             # 首次视觉识别限流是可恢复状态，保留文件和记录，等待维护扫描重新入队。
             timings["total_seconds"] = round(time.monotonic() - started_at, 3)
             record.summary = {**(record.summary or {}), "timings": timings}
-            record.status = "waiting_rate_limit"
             record.retry_count += 1
-            record.next_retry_at = _utc_now() + timedelta(seconds=error.retry_after)
-            record.error_code = error.code
-            record.error_message = str(error)[:1000]
+            if record.retry_count >= max(1, get_settings().max_rate_limit_retries):
+                record.status = "failed"
+                record.next_retry_at = None
+                record.error_code = "VISION_RATE_LIMIT_EXHAUSTED"
+                record.error_message = "视觉服务限流重试次数已耗尽"
+            else:
+                record.status = "waiting_rate_limit"
+                record.next_retry_at = _utc_now() + timedelta(seconds=error.retry_after)
+                record.error_code = error.code
+                record.error_message = str(error)[:1000]
             db.commit()
             logger.warning("import rate limited import_id=%s timings=%s", import_id, json.dumps(timings))
-            raise
+            if record.status == "waiting_rate_limit":
+                raise
         except Exception as error:
             timings["total_seconds"] = round(time.monotonic() - started_at, 3)
             record.summary = {**(record.summary or {}), "timings": timings}
@@ -653,6 +678,40 @@ def _generated_slot_urls(records: list[AssetRecord]) -> dict[str, str]:
     return generated
 
 
+def _lock_pipeline_records(db, product_id: UUID, batch_id: UUID) -> tuple[ProductRecord | None, BatchRecord | None]:
+    """按 API 相同顺序锁定批次和商品，并丢弃跨外部调用保留的旧快照。"""
+
+    batch = db.scalar(
+        select(BatchRecord)
+        .where(BatchRecord.id == batch_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    product = db.scalar(
+        select(ProductRecord)
+        .where(ProductRecord.id == product_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return product, batch
+
+
+def _finish_cancelled_stage(db, step, attempt_record) -> None:
+    """结束取消时仍在途的阶段审计，禁止恢复扫描把它再次投递。"""
+
+    now = _utc_now()
+    if step is not None and step.status in {"pending", "running"}:
+        step.status = "cancelled"
+        step.finished_at = now
+        step.error_code = "TASK_CANCELLED"
+        step.error_message = "任务在阶段执行期间被取消"
+    if attempt_record is not None and attempt_record.status in {"running", "waiting_rate_limit"}:
+        attempt_record.status = "cancelled"
+        attempt_record.lease_expires_at = None
+        attempt_record.error = {"type": "TASK_CANCELLED", "message": "任务在阶段执行期间被取消"}
+    db.commit()
+
+
 def _export_finished_batch(db, batch: BatchRecord) -> set[str] | None:
     """所有商品进入终态后按模板幂等生成发布产物。"""
 
@@ -753,14 +812,14 @@ def _export_finished_batch(db, batch: BatchRecord) -> set[str] | None:
         copy_path = product_dir / "优化文案.txt"
         title_heading = "【英文标题】"
         title_value = draft.listing.english_title.value
-        copy_path.write_text("\n\n".join([
+        atomic_write_text(copy_path, "\n\n".join([
             title_heading + "\n" + str(title_value or ""),
             "【五点描述】\n" + "\n".join(
                 f"{index}. {item.value or ''}" for index, item in enumerate(draft.listing.bullet_points, 1)
             ),
             "【产品描述】\n" + str(draft.listing.description.value or ""),
             "【搜索词】\n" + str(draft.listing.search_terms.value or ""),
-        ]), encoding="utf-8")
+        ]))
         copy_artifact = db.scalar(select(ArtifactRecord).where(
             ArtifactRecord.product_id == draft.id, ArtifactRecord.kind == "optimized_copy",
         ))
@@ -785,24 +844,41 @@ def _export_finished_batch(db, batch: BatchRecord) -> set[str] | None:
 def run_product(product_id: str) -> None:
     """按阶段推进单个商品；成功记录存在时直接复用。"""
 
-    with SessionLocal() as db:
+    with SessionLocal() as db, ExitStack() as lock_stack:
         product = db.get(ProductRecord, UUID(product_id))
         if not product or product.status in {ProductStatus.COMPLETED.value, ProductStatus.CANCELLED.value}:
             return
         batch = db.get(BatchRecord, product.batch_id)
+        batch_id = product.batch_id
         lock_key = None
         lock_held = False
+        lock_connection = None
         if db.bind and db.bind.dialect.name == "postgresql":
             lock_key = int.from_bytes(product.id.bytes[:8], byteorder="big", signed=True)
-            if not db.scalar(text("SELECT pg_try_advisory_lock(:key)"), {"key": lock_key}):
+            # Session.commit() 会归还连接池连接；会话锁必须固定在独立 Connection 上。
+            lock_connection = db.bind.connect()
+            lock_stack.callback(lock_connection.close)
+            if not lock_connection.scalar(text("SELECT pg_try_advisory_lock(:key)"), {"key": lock_key}):
                 return
+            lock_connection.commit()
             lock_held = True
 
         def release_product_lock() -> None:
             nonlocal lock_held
-            if lock_held and lock_key is not None:
-                db.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": lock_key})
-                lock_held = False
+            if lock_held and lock_key is not None and lock_connection is not None:
+                try:
+                    lock_connection.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": lock_key})
+                    lock_connection.commit()
+                finally:
+                    lock_held = False
+
+        # 显式返回/异常分支会提前释放；兜底回调覆盖提交或状态回写本身失败的情况。
+        lock_stack.callback(release_product_lock)
+
+        def refresh_locked_records() -> bool:
+            nonlocal product, batch
+            product, batch = _lock_pipeline_records(db, product.id, batch_id)
+            return product is None or product.status == ProductStatus.CANCELLED.value
 
         step = None
         attempt_record = None
@@ -811,8 +887,7 @@ def run_product(product_id: str) -> None:
             for stage_name, product_status in _stages_for_template(template_key):
                 step = None
                 attempt_record = None
-                db.refresh(product)
-                if product.status == ProductStatus.CANCELLED.value:
+                if refresh_locked_records():
                     break
                 config_version = batch.config_version if batch else "v1"
                 image_text_language = (
@@ -881,6 +956,11 @@ def run_product(product_id: str) -> None:
                     template_key=template_key,
                 )
                 result = _STAGE_HANDLERS[stage_name](context)
+                # 外部调用期间可能收到取消。重新按固定顺序加行锁后再写阶段结果，
+                # 保证取消快照不会被进入外部调用前的旧 draft 覆盖。
+                if refresh_locked_records():
+                    _finish_cancelled_stage(db, step, attempt_record)
+                    break
                 if result.status == StepStatus.FAILED:
                     messages = "; ".join(issue.message for issue in result.issues) or "阶段执行失败"
                     permanent_codes = {"TOP10_INCOMPLETE", "INPUT_FILE_MISSING", "INVALID_IMAGE", "IMAGE_GENERATION_FAILED"}
@@ -896,6 +976,10 @@ def run_product(product_id: str) -> None:
         except TimeLimitExceeded:
             # Dramatiq 的时限异常继承 BaseException，不会进入普通异常分支。显式
             # 回写并释放 advisory lock，确保中断后的消息能够从当前阶段重试。
+            if refresh_locked_records():
+                _finish_cancelled_stage(db, step, attempt_record)
+                release_product_lock()
+                return
             message = "商品流水线超过 worker 执行时限，已从当前阶段重新排队"
             if step is not None and step.status == "running":
                 step.status = "failed"
@@ -921,6 +1005,35 @@ def run_product(product_id: str) -> None:
             raise
         except VisionRateLimited as error:
             # 限流不能让商品变成永久失败；下次 worker 扫描会从当前阶段恢复。
+            if refresh_locked_records():
+                _finish_cancelled_stage(db, step, attempt_record)
+                release_product_lock()
+                return
+            if step is not None and step.attempt >= max(1, get_settings().max_rate_limit_retries):
+                step.status = "failed"
+                step.error_code = "VISION_RATE_LIMIT_EXHAUSTED"
+                step.error_message = "视觉服务限流重试次数已耗尽"
+                step.finished_at = _utc_now()
+                if attempt_record is not None:
+                    attempt_record.status = "failed"
+                    attempt_record.lease_expires_at = None
+                    attempt_record.error = {
+                        "type": "VISION_RATE_LIMIT_EXHAUSTED",
+                        "message": "视觉服务限流重试次数已耗尽",
+                    }
+                product.status = ProductStatus.FAILED.value
+                draft = ProductDraft.model_validate(product.draft)
+                draft.status = ProductStatus.FAILED
+                draft.last_error = "视觉服务限流重试次数已耗尽"
+                product.draft = draft.model_dump(mode="json")
+                if batch:
+                    statuses = [ProductStatus(value) for value in db.scalars(
+                        select(ProductRecord.status).where(ProductRecord.batch_id == batch.id)
+                    ).all()]
+                    batch.status = aggregate_batch_status(statuses).value
+                db.commit()
+                release_product_lock()
+                return
             if step is not None:
                 step.status = "pending"
                 step.error_code = error.code
@@ -944,6 +1057,10 @@ def run_product(product_id: str) -> None:
             release_product_lock()
             return
         except ExternalReferenceUnavailable as error:
+            if refresh_locked_records():
+                _finish_cancelled_stage(db, step, attempt_record)
+                release_product_lock()
+                return
             if step is not None and attempt_record is not None and step.name == "generate_images" and step.attempt < 2:
                 retry_at = _utc_now() + timedelta(seconds=60)
                 step.status = "pending"
@@ -991,6 +1108,10 @@ def run_product(product_id: str) -> None:
             return
         except Exception as error:
             # 失败阶段保留错误信息，重试时可从该阶段重新执行，而不是留下 running 孤儿记录。
+            if refresh_locked_records():
+                _finish_cancelled_stage(db, step, attempt_record)
+                release_product_lock()
+                return
             if step is not None:
                 step.status = "failed"
                 step.error_code = type(error).__name__[:100]
@@ -1015,7 +1136,10 @@ def run_product(product_id: str) -> None:
             release_product_lock()
             raise
 
-        db.refresh(product)
+        # 最终状态与批次导出也在批次锁内串行，避免最后两个商品同时导出和重复登记产物。
+        if refresh_locked_records():
+            release_product_lock()
+            return
         if product.status != ProductStatus.CANCELLED.value and product.status != ProductStatus.FAILED.value:
             # 先进入 completed，批次导出完成后再依据报告回写 blockers。
             product.status = ProductStatus.COMPLETED.value
@@ -1089,6 +1213,23 @@ def recover_stale_jobs() -> None:
             job.status = "queued"
             job.next_retry_at = None
         queued_single_jobs.extend(waiting_single_jobs)
+        stale_single_jobs = db.scalars(select(SingleImageJobRecord).where(
+            SingleImageJobRecord.status.in_({
+                "recognizing", "collecting", "selecting_references", "generating", "uploading",
+            }),
+            SingleImageJobRecord.updated_at < now - timedelta(minutes=100),
+        )).all()
+        for job in stale_single_jobs:
+            job.status = "queued"
+            job.next_retry_at = None
+            job.error_code = "WORKER_LEASE_EXPIRED"
+            job.error_message = "worker 长时间无心跳，任务已自动重新入队"
+            job.stage_snapshot = {
+                **(job.stage_snapshot or {}),
+                "stage": "queued_recovery",
+                "recovered_at": now.isoformat(),
+            }
+        queued_single_jobs.extend(stale_single_jobs)
         single_job_ids.update(item.id for item in queued_single_jobs)
         pending_imports = db.scalars(select(ImportRecord).where(ImportRecord.status == "pending")).all()
         import_ids.update(item.id for item in pending_imports)
