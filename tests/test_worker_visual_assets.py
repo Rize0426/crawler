@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import unittest
+import tempfile
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from uuid import uuid4
+
+from PIL import Image
 
 from app.domain.contracts import AssetRole, InputAsset, ProductDraft, SkuDraft
 from app.worker.actors import (
@@ -242,6 +246,78 @@ class WorkerVisualAssetTests(unittest.TestCase):
             parse_import.fn(str(uuid4()))
 
         content_hash.assert_not_called()
+
+    def test_import_only_enables_main_detail_classification_for_miaoshou(self) -> None:
+        for template_key, expected_roles in (
+            ("douyin-miaoshou-v1", [AssetRole.MAIN, AssetRole.DETAIL]),
+            ("amazon-us-v1", [AssetRole.MAIN, AssetRole.SPEC_1_IMAGE]),
+        ):
+            with self.subTest(template=template_key), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                draft = ProductDraft()
+                draft.title.value = "商品标题"
+                draft.form_data["attributes"] = "设计灵感：\n- 壁画纹样\n功能：\n- 首饰收纳"
+                attributes = draft.form_data["attributes"]
+                for index, name in enumerate(("商品主图.png", "尺寸图.png")):
+                    path = root / name
+                    Image.new("RGB", (32, 32), "white").save(path)
+                    draft.assets.append(InputAsset(
+                        path=str(path), filename=name, mime_type="image/png",
+                        width=32, height=32, sha256=str(index) * 64, position=index,
+                    ))
+                record = SimpleNamespace(
+                    id=uuid4(), batch_id=uuid4(), status="pending", storage_path=str(root),
+                    original_name="product", created_at=datetime.now(timezone.utc), summary={},
+                )
+                database = Mock()
+                database.__enter__ = Mock(return_value=database)
+                database.__exit__ = Mock(return_value=None)
+                database.bind = None
+                database.get.side_effect = [record, SimpleNamespace(template_key=template_key)]
+                database.scalar.return_value = record
+                database.scalars.return_value.all.return_value = []
+                with patch.object(actors, "SessionLocal", return_value=database), patch.object(
+                    actors, "import_content_sha256", return_value="a" * 64,
+                ), patch.object(actors, "load_dotenv", return_value={}), patch.object(
+                    actors, "import_loose_files", return_value=draft,
+                ), patch.object(actors, "adapt_listing_for_template", return_value=(draft, {})), patch.object(
+                    actors, "_save_product", return_value=SimpleNamespace(id=draft.id),
+                ), patch.object(actors, "analyze_product_images", wraps=actors.analyze_product_images) as analyze:
+                    parse_import.fn(str(record.id))
+                self.assertEqual(record.status, "completed", getattr(record, "error_message", None))
+                self.assertEqual(analyze.call_args.kwargs["main_detail_only"], template_key == "douyin-miaoshou-v1")
+                self.assertEqual([asset.role for asset in draft.assets], expected_roles)
+                self.assertEqual(draft.form_data["attributes"], attributes)
+
+    def test_import_restores_upload_names_for_main_filename_rule(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("source-001.png", "source-003.png"):
+                Image.new("RGB", (32, 32), "white").save(root / name)
+            (root / "source-002.txt").write_text("商品标题：测试商品", encoding="utf-8")
+            record = SimpleNamespace(
+                id=uuid4(), batch_id=uuid4(), status="pending", storage_path=str(root),
+                original_name="product", created_at=datetime.now(timezone.utc),
+                summary={"filenames": ["细节.png", "商品.txt", "九色鹿主图.png"]},
+            )
+            database = Mock()
+            database.__enter__ = Mock(return_value=database)
+            database.__exit__ = Mock(return_value=None)
+            database.bind = None
+            database.get.side_effect = [record, SimpleNamespace(template_key="douyin-miaoshou-v1")]
+            database.scalar.return_value = record
+            database.scalars.return_value.all.return_value = []
+            with patch.object(actors, "SessionLocal", return_value=database), patch.object(
+                actors, "load_dotenv", return_value={},
+            ), patch.object(actors, "adapt_listing_for_template", side_effect=lambda draft, *_args, **_kwargs: (draft, {})), patch.object(
+                actors, "_save_product", return_value=SimpleNamespace(id=uuid4()),
+            ) as save, patch("app.importers.vision.http_json") as request:
+                parse_import.fn(str(record.id))
+            self.assertEqual(record.status, "completed", getattr(record, "error_message", None))
+            request.assert_not_called()
+            self.assertEqual(record.summary["vision"]["provider"], "filename_rules")
+            saved_draft = save.call_args.args[2]
+            self.assertEqual([asset.role for asset in saved_draft.assets], [AssetRole.DETAIL, AssetRole.MAIN])
 
     def test_parse_import_exits_when_content_lock_is_held(self) -> None:
         record = SimpleNamespace(status="pending", storage_path="unused.zip")

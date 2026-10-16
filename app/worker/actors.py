@@ -345,11 +345,22 @@ def parse_import(import_id: str) -> None:
                 light_model_audit = {"called": False, "requested_fields": []}
             timings["light_model_seconds"] = round(time.monotonic() - phase_started, 3)
             image_paths = [Path(asset.path) for asset in draft.assets]
+            # 散装上传使用 source-xxx 内部文件名；分类提示必须读取用户原始文件名。
+            original_names = (record.summary or {}).get("filenames") if source.is_dir() else None
+            original_by_stored = {
+                f"source-{index:03d}{Path(name).suffix.lower()}": Path(name).name
+                for index, name in enumerate(original_names or [], 1) if isinstance(name, str)
+            } if isinstance(original_names, list) else {}
+            image_filenames = [
+                original_by_stored.get(Path(asset.path).name, asset.filename) for asset in draft.assets
+            ]
             sku_candidates = _draft_sku_candidates(draft)
             phase_started = time.monotonic()
             vision = analyze_product_images(
                 image_paths, vision_config, txt_path=txt_path_for_vision,
                 txt_content=txt_content_for_vision, sku_candidates=sku_candidates,
+                main_detail_only=get_platform_template(template_key).form_profile == "miaoshou-v1",
+                image_filenames=image_filenames,
             ) if image_paths else {
                 "available": False, "same_subject": None, "warnings": ["未上传图片，无法执行视觉分类"],
                 "requires_review": True, "form_data": {}, "main_image": None,
