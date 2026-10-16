@@ -134,6 +134,7 @@ SKU库存：100
 
         self.assertEqual(draft.spu.value, "SPU-199")
         self.assertEqual(draft.title.value, "3D打印风车小屋拼装模型 / 创意桌面建筑摆件")
+        self.assertEqual(draft.skus[0].sku_spec_name.value, "白色")
         self.assertEqual(draft.skus[0].spec_1.value, "白色")
         self.assertEqual(draft.skus[0].sku.value, "SKU-199")
         self.assertEqual(draft.skus[0].price.value, 14.99)
@@ -198,6 +199,20 @@ SKU库存：100
         self.assertTrue(audit["ok"])
         self.assertFalse(validate_product(adapted, "douyin-miaoshou-v1"))
 
+    def test_miaoshou_requires_exactly_one_valid_main_image(self) -> None:
+        product = make_product()
+        product.assets[0].valid = False
+        self.assertIn("MAIN_IMAGE_REQUIRED", {
+            issue.code for issue in validate_product(product, "douyin-miaoshou-v1")
+        })
+        product.assets[0].valid = True
+        duplicate = product.assets[0].model_copy(deep=True)
+        duplicate.id = uuid4()
+        product.assets.append(duplicate)
+        self.assertIn("MULTIPLE_MAIN_IMAGES", {
+            issue.code for issue in validate_product(product, "douyin-miaoshou-v1")
+        })
+
     def test_miaoshou_export_does_not_use_generated_listing_title(self) -> None:
         product = make_product()
         product.title = SourceField(
@@ -239,9 +254,11 @@ SKU库存：100
                 template.mapping_path, template_key=template.key,
             )
             self.assertEqual(report["import_ready_row_count"], 2)
-            self.assertNotIn("ready", report["artifacts"])
+            self.assertIn("ready", report["artifacts"])
             self.assertNotIn("csv", report["artifacts"])
             self.assertEqual(Path(report["artifacts"]["full"]).name, "妙手批量导入.xlsx")
+            self.assertEqual(Path(report["artifacts"]["ready"]).name, "妙手批量导入_仅通过校验.xlsx")
+            self.assertEqual(workbook_rows(report["artifacts"]["ready"]), workbook_rows(report["artifacts"]["full"]))
             rows = workbook_rows(report["artifacts"]["full"])
             self.assertEqual(len(rows[1]), 17)
             self.assertEqual(rows[1][0:3], ("商品ID", "商品标题", "SKU规格名称"))
@@ -257,6 +274,27 @@ SKU库存：100
             self.assertEqual(rows[3][3], "蓝")
             self.assertIsNone(rows[2][11])
             self.assertEqual(rows[2][7:9], (12.5, 10))
+
+    def test_export_fills_both_first_spec_columns_when_only_one_has_a_value(self) -> None:
+        product = make_product()
+        product.skus[0].sku_spec_name = source("颜色")
+        product.skus[0].spec_1 = SourceField()
+        product.skus[1].sku_spec_name = SourceField()
+        product.skus[1].spec_1 = source("蓝色")
+        profile = image_profile("douyin-miaoshou-v1", "zh-CN")
+        generated = {item.slot: f"https://cdn.example/{item.slot}.jpg" for item in profile.slots}
+        template = get_platform_template("douyin-miaoshou-v1")
+        with tempfile.TemporaryDirectory() as directory:
+            report = export_batch(
+                "batch-spec-fallback", [product],
+                {str(product.id): VerifiedAssetUrls(generated_by_slot=generated, verified=True)},
+                Path(directory), template.template_path, template.mapping_path,
+                template_key=template.key,
+            )
+            rows = workbook_rows(report["artifacts"]["full"])
+
+        self.assertEqual(rows[2][2:4], ("颜色", "颜色"))
+        self.assertEqual(rows[3][2:4], ("蓝色", "蓝色"))
 
     def test_explicit_empty_attributes_do_not_fall_back_to_selling_points(self) -> None:
         product = make_product()
@@ -281,7 +319,7 @@ SKU库存：100
         self.assertIn("generate_copy", amazon_stages)
         self.assertEqual(miaoshou_stages[-1], "export_product")
 
-    def test_miaoshou_rejects_validated_excel_and_copy_downloads(self) -> None:
+    def test_miaoshou_rejects_copy_downloads(self) -> None:
         batch_id = uuid4()
         product_id = uuid4()
         artifact_id = uuid4()
@@ -302,7 +340,6 @@ SKU库存：100
 
         with patch.object(api_routes, "_owned_batch", return_value=batch):
             for action in (
-                lambda: api_routes.download_validated_batch_result(batch_id, Db(), "owner"),
                 lambda: api_routes.download_optimized_copy(product_id, Db(), "owner"),
                 lambda: api_routes.download_artifact(artifact_id, Db(), "owner"),
                 lambda: api_routes.preview_artifact(artifact_id, Db(), "owner"),

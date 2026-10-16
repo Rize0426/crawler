@@ -295,6 +295,7 @@ def context_from_product(
         "skus": [
             {
                 "id": str(item.id), "sku": item.sku.value,
+                "sku_spec_name": item.sku_spec_name.value,
                 "spec_1": item.spec_1.value, "spec_2": item.spec_2.value,
                 "spec_3": item.spec_3.value, "price": item.price.value, "inventory": item.stock.value,
                 "upload_sku_image": item.upload_sku_image,

@@ -165,6 +165,8 @@ class SkuDraft(BaseModel):
 
     id: UUID = Field(default_factory=uuid4)
     sku: SourceField[str] = Field(default_factory=SourceField[str])
+    # 妙手模板中的“SKU规格名称”和“规格1”是两个独立列；旧模板可忽略此字段。
+    sku_spec_name: SourceField[str] = Field(default_factory=SourceField[str])
     spec_1: SourceField[str] = Field(default_factory=SourceField[str])
     spec_2: SourceField[str] = Field(default_factory=SourceField[str])
     spec_3: SourceField[str] = Field(default_factory=SourceField[str])

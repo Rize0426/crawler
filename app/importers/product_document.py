@@ -13,7 +13,7 @@ _SECTION_NAMES = {
     "设计灵感": "design_inspiration", "功能": "function",
 }
 _METADATA_LABEL = re.compile(
-    r"^(?:商品\s*id|spu(?:编码)?|(?:商品)?sku(?:编码|编号|价格|库存)?|规格[123]|价格|库存)$", re.I,
+    r"^(?:商品\s*id|spu(?:编码)?|(?:商品)?sku(?:编码|编号|价格|库存|规格名称)?|规格[123](?:名称)?|价格|库存)$", re.I,
 )
 
 

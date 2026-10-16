@@ -1272,6 +1272,7 @@ export interface components {
              */
             id?: string;
             sku?: components["schemas"]["SourceField_str_"];
+            sku_spec_name?: components["schemas"]["SourceField_str_"];
             spec_1?: components["schemas"]["SourceField_str_"];
             spec_2?: components["schemas"]["SourceField_str_"];
             spec_3?: components["schemas"]["SourceField_str_"];
@@ -1296,6 +1297,7 @@ export interface components {
              */
             id?: string;
             sku?: components["schemas"]["SourceField_str_"];
+            sku_spec_name?: components["schemas"]["SourceField_str_"];
             spec_1?: components["schemas"]["SourceField_str_"];
             spec_2?: components["schemas"]["SourceField_str_"];
             spec_3?: components["schemas"]["SourceField_str_"];

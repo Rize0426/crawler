@@ -3728,6 +3728,9 @@
           "sku": {
             "$ref": "#/components/schemas/SourceField_str_"
           },
+          "sku_spec_name": {
+            "$ref": "#/components/schemas/SourceField_str_"
+          },
           "spec_1": {
             "$ref": "#/components/schemas/SourceField_str_"
           },
@@ -3767,6 +3770,9 @@
             "title": "Id"
           },
           "sku": {
+            "$ref": "#/components/schemas/SourceField_str_"
+          },
+          "sku_spec_name": {
             "$ref": "#/components/schemas/SourceField_str_"
           },
           "spec_1": {

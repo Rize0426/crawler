@@ -177,43 +177,62 @@ def _parse_txt_skus(lines: list[str], source_file: str) -> list[SkuDraft]:
     current: dict[str, Any] = {}
     # 标签归一化后匹配，兼容“商品SKU编号/商品 SKU 编号”等写法。
     sku_header = re.compile(r"^([^:：]{1,100})\s*[:：]\s*(.+)$")
+    sku_spec_name_labels = {"sku规格名称", "规格名称", "skuspecname"}
+    spec_1_labels = {"规格1", "规格1名称", "spec1", "spec1name", "specification1"}
+    spec_2_labels = {"规格2", "规格2名称", "spec2", "spec2name", "specification2"}
+    spec_3_labels = {"规格3", "规格3名称", "spec3", "spec3name", "specification3"}
+
+    def is_sku_code_label(normalized: str) -> bool:
+        return normalized in {
+            "商品sk编号", "商品sku", "商品sku编号", "商品sku编码", "sk编号", "sku编号", "sku编码", "sku",
+        } or (
+            normalized.startswith("商品sku") and normalized.endswith(("编号", "编码"))
+        )
+
+    parsed_lines: list[tuple[str, str, str]] = []
+    for raw_line in lines:
+        match = sku_header.match(document_label(raw_line))
+        if match:
+            label, raw_value = match.group(1).strip(), match.group(2).strip()
+            parsed_lines.append((_normalize_label(label), label, raw_value))
+    first_record_label = next((
+        normalized for normalized, _label, _value in parsed_lines
+        if is_sku_code_label(normalized)
+        or normalized in sku_spec_name_labels | spec_1_labels
+    ), "")
+    # 两种供应商文档都存在：有些以 SKU 编码开头，有些把规格列放在编码之前。
+    sku_starts_record = is_sku_code_label(first_record_label)
 
     def finish_current() -> None:
         nonlocal current
         if current.get("sku"):
-            if not current.get("spec_1") and current.get("spec_name"):
-                current["spec_1"] = current["spec_name"]
+            # 妙手的两列相互独立；源文件只给出其中一项时，另一项按需求回填同值。
+            if not current.get("spec_1") and current.get("sku_spec_name"):
+                current["spec_1"] = current["sku_spec_name"]
+            elif not current.get("sku_spec_name") and current.get("spec_1"):
+                current["sku_spec_name"] = current["spec_1"]
             records.append(current)
         current = {}
 
-    for raw_line in lines:
-        match = sku_header.match(document_label(raw_line))
-        if not match:
-            continue
-        label, raw_value = match.group(1).strip(), match.group(2).strip()
-        normalized = _normalize_label(label)
+    for normalized, label, raw_value in parsed_lines:
         value = raw_value.strip().strip('"“”')
-        if normalized in {
-            "商品sk编号", "商品sku", "商品sku编号", "商品sku编码", "sk编号", "sku编号", "sku编码", "sku",
-        } or (
-            normalized.startswith("商品sku") and normalized.endswith(("编号", "编码"))
-        ):
+        if is_sku_code_label(normalized):
             if current.get("sku"):
                 finish_current()
             current["sku"] = value
             continue
-        if normalized in {"sku规格名称", "规格名称", "skuspecname"}:
-            if current.get("sku"):
+        if normalized in sku_spec_name_labels:
+            if current.get("sku_spec_name") or (not sku_starts_record and current.get("sku")):
                 finish_current()
-            current["spec_name"] = value
+            current["sku_spec_name"] = value
             continue
-        if normalized in {"规格1", "spec1", "specification1"}:
-            if current.get("sku") and ("price" in current or "stock" in current):
+        if normalized in spec_1_labels:
+            if current.get("spec_1") or (not sku_starts_record and current.get("sku")):
                 finish_current()
             current["spec_1"] = value
-        elif normalized in {"规格2", "spec2", "specification2"}:
+        elif normalized in spec_2_labels:
             current["spec_2"] = value
-        elif normalized in {"规格3", "spec3", "specification3"}:
+        elif normalized in spec_3_labels:
             current["spec_3"] = value
         elif normalized.endswith("价格") or normalized in {"价格", "售价", "price"}:
             current["price"] = _sku_value_from_line(label, raw_value, "price")
@@ -229,7 +248,7 @@ def _parse_txt_skus(lines: list[str], source_file: str) -> list[SkuDraft]:
             continue
         seen.add(sku_value)
         sku = SkuDraft()
-        for field_name in ("sku", "spec_1", "spec_2", "spec_3", "price", "stock"):
+        for field_name in ("sku", "sku_spec_name", "spec_1", "spec_2", "spec_3", "price", "stock"):
             if record.get(field_name) not in (None, ""):
                 setattr(sku, field_name, _source(record[field_name], source_file))
         result.append(sku)
@@ -846,7 +865,7 @@ def import_json(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
             if not isinstance(item, dict):
                 continue
             sku = SkuDraft()
-            for name in ("sku", "spec_1", "spec_2", "spec_3", "spec_image", "price", "stock", "image"):
+            for name in ("sku", "sku_spec_name", "spec_1", "spec_2", "spec_3", "spec_image", "price", "stock", "image"):
                 if name in item:
                     setattr(sku, name, _source(item[name], path.name, FieldSource.STRUCTURED_FILE))
             if "upload_sku_image" in item:

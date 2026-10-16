@@ -531,14 +531,20 @@ def generate_images(context: PipelineContext) -> StageResult:
         results: list[dict[str, Any]] = []
         issues: list[ValidationIssue] = []
         previous_results: dict[str, dict[str, Any]] = {}
+        stage_key = idempotency_key(current, StepName.GENERATE_IMAGES)
         manifest_path = current.output_dir / "manifests" / "generate_images.json"
-        if manifest_path.is_file():
+        checkpoint_path = current.output_dir / "manifests" / "generate_images.checkpoint.json"
+        saved_path = checkpoint_path if checkpoint_path.is_file() else manifest_path
+        if saved_path.is_file():
             try:
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                if manifest.get("idempotency_key") == idempotency_key(current, StepName.GENERATE_IMAGES):
+                manifest = json.loads(saved_path.read_text(encoding="utf-8"))
+                if manifest.get("idempotency_key") == stage_key:
                     previous_results = {
                         str(item.get("slot")): item
-                        for item in (manifest.get("data") or {}).get("images", [])
+                        for item in (
+                            (manifest.get("data") or {}).get("images", [])
+                            if "data" in manifest else manifest.get("images", [])
+                        )
                         if isinstance(item, dict) and item.get("slot")
                     }
             except (OSError, ValueError, TypeError):
@@ -547,8 +553,13 @@ def generate_images(context: PipelineContext) -> StageResult:
         title = str(facts.get("title_zh") or facts.get("product_name") or facts.get("title") or "").strip()
         product_name = str(facts.get("product_name") or title).strip()
         product_info = str(facts.get("product_info") or product_copy).strip()
+
+        def checkpoint() -> None:
+            save_json(checkpoint_path, {"idempotency_key": stage_key, "images": results})
+
         for slot_spec in profile.slots:
             slot = slot_spec.slot
+            request_key = hashlib.sha256(f"{stage_key}:{slot}".encode("utf-8")).hexdigest()
             previous = previous_results.get(slot)
             if previous and previous.get("ok") and previous.get("output") and Path(str(previous["output"])).is_file():
                 results.append(previous)
@@ -570,10 +581,12 @@ def generate_images(context: PipelineContext) -> StageResult:
                     result = generate_product_main_image(
                         config, prompt, current.output_dir / "images" / f"{slot}.jpg",
                         current.seed_images[0],
+                        request_idempotency_key=request_key,
                     )
                 result["slot"] = slot
                 results.append(result)
                 save_json(current.output_dir / f"{slot}.response.json", result)
+                checkpoint()
                 if not result.get("ok") and not result.get("skipped"):
                     issues.append(ValidationIssue(
                         level=IssueLevel.ERROR,
@@ -614,11 +627,13 @@ def generate_images(context: PipelineContext) -> StageResult:
                     config, prompt, current.output_dir / "images" / f"{module['slot']}.jpg",
                     references,
                     external_reference_paths=external_reference_paths,
+                    request_idempotency_key=request_key,
                     **detail_options,
                 )
             result["slot"] = slot
             results.append(result)
             save_json(current.output_dir / f"{slot}.response.json", result)
+            checkpoint()
             if not result.get("ok") and not result.get("skipped"):
                 issues.append(ValidationIssue(
                     level=IssueLevel.ERROR,

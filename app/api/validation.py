@@ -192,6 +192,55 @@ def validate_product(product: ProductDraft, template_key: str = "amazon-us-v1") 
     return issues
 
 
+def validate_products(products: list[ProductDraft], template_key: str = "amazon-us-v1") -> list[ValidationIssue]:
+    """校验整批商品，并阻止跨商品 SPU/SKU 冲突进入同一导出表。"""
+
+    issues = [
+        issue
+        for product in products
+        for issue in validate_product(product, template_key)
+    ]
+    spu_owners: dict[str, list[ProductDraft]] = {}
+    sku_owners: dict[str, list[tuple[ProductDraft, int, str]]] = {}
+    for product in products:
+        spu = str(product.spu.value or "").strip()
+        if spu:
+            spu_owners.setdefault(spu, []).append(product)
+        for index, sku in enumerate(product.skus):
+            value = str(sku.sku.value or "").strip()
+            if value:
+                sku_owners.setdefault(value, []).append((product, index, value))
+
+    for owners in spu_owners.values():
+        if len(owners) < 2:
+            continue
+        value = str(owners[0].spu.value or "").strip()
+        for product in owners:
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR,
+                code="DUPLICATE_BATCH_SPU",
+                message=f"同一批次内商品 ID/SPU 重复：{value}",
+                product_id=product.id,
+                spu=str(product.spu.value or ""),
+                field="spu",
+            ))
+    for owners in sku_owners.values():
+        if len(owners) < 2:
+            continue
+        value = owners[0][2]
+        for product, index, _ in owners:
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR,
+                code="DUPLICATE_BATCH_SKU",
+                message=f"同一批次内 SKU 编码重复：{value}",
+                product_id=product.id,
+                spu=str(product.spu.value or ""),
+                sku=value,
+                field=f"skus.{index}.sku",
+            ))
+    return issues
+
+
 def _validate_douyin_miaoshou(product: ProductDraft) -> list[ValidationIssue]:
     """妙手 v1 的本地合同；不套用 Amazon 类目、品牌、重量和英文规则。"""
 
@@ -208,9 +257,18 @@ def _validate_douyin_miaoshou(product: ProductDraft) -> list[ValidationIssue]:
             level=IssueLevel.ERROR, code="TITLE_TOO_LONG", message="商品标题最多 150 个字符",
             product_id=product.id, field="title",
         ))
-    if not product.assets:
+    valid_main_assets = [
+        asset for asset in product.assets
+        if asset.valid and asset.role == AssetRole.MAIN
+    ]
+    if not valid_main_assets:
         issues.append(ValidationIssue(
-            level=IssueLevel.ERROR, code="IMAGE_REQUIRED", message="至少需要一张可识别的商品图片",
+            level=IssueLevel.ERROR, code="MAIN_IMAGE_REQUIRED", message="必须指定一张有效商品主图",
+            product_id=product.id, field="assets",
+        ))
+    elif len(valid_main_assets) > 1:
+        issues.append(ValidationIssue(
+            level=IssueLevel.ERROR, code="MULTIPLE_MAIN_IMAGES", message="只能指定一张有效商品主图",
             product_id=product.id, field="assets",
         ))
     sku_values: set[str] = set()

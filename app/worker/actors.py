@@ -31,7 +31,7 @@ from app.db.session import SessionLocal
 from PIL import Image
 
 from app.domain.contracts import (
-    AssetRole, FieldSource, ImageTextLanguage, InputAsset, ProductDraft,
+    AssetRole, BatchStatus, FieldSource, ImageTextLanguage, InputAsset, ProductDraft,
     ProductStatus, SourceField, StepStatus,
 )
 from app.product_sources.contracts import ProductSourceKind
@@ -384,6 +384,22 @@ def parse_import(import_id: str) -> None:
             _apply_visual_asset_classification(draft, image_results, sku_candidates)
             if vision.get("same_subject") is False:
                 draft.conflicts.append("视觉识别发现多种商品主体，请拆分或人工确认图片归属")
+            # 解析包含外部调用，结束时必须重新锁批次。运行请求使用同一行锁，
+            # 因此不可能一边固化执行输入、一边向批次追加迟到商品。
+            batch = db.scalar(
+                select(BatchRecord)
+                .where(BatchRecord.id == record.batch_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if batch is None or batch.status in {BatchStatus.QUEUED.value, BatchStatus.RUNNING.value}:
+                timings["total_seconds"] = round(time.monotonic() - started_at, 3)
+                record.summary = {**(record.summary or {}), "timings": timings}
+                record.status = "failed"
+                record.error_code = "BATCH_ALREADY_RUNNING"
+                record.error_message = "批次已进入执行流程，本次解析结果未追加；请在新批次中重新导入"
+                db.commit()
+                return
             product = _save_product(db, record.batch_id, draft, input_hash=content_sha256)
             required_fields = _import_summary_required_fields(draft, template_key)
             timings["total_seconds"] = round(time.monotonic() - started_at, 3)
@@ -717,7 +733,11 @@ def _finish_cancelled_stage(db, step, attempt_record) -> None:
 def _export_finished_batch(db, batch: BatchRecord) -> set[str] | None:
     """所有商品进入终态后按模板幂等生成发布产物。"""
 
-    products = db.scalars(select(ProductRecord).where(ProductRecord.batch_id == batch.id)).all()
+    products = db.scalars(
+        select(ProductRecord)
+        .where(ProductRecord.batch_id == batch.id)
+        .order_by(ProductRecord.created_at, ProductRecord.id)
+    ).all()
     terminal = {
         ProductStatus.COMPLETED.value, ProductStatus.COMPLETED_WITH_BLOCKERS.value,
         ProductStatus.FAILED.value, ProductStatus.CANCELLED.value,
@@ -745,20 +765,17 @@ def _export_finished_batch(db, batch: BatchRecord) -> set[str] | None:
         if issue.get("level") == "error" and issue.get("product_id")
     }
     is_miaoshou = batch.template_key == "douyin-miaoshou-v1"
-    artifact_specs = (
-        [("batch_full_draft", Path(report["artifacts"]["full"]), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")]
-        if is_miaoshou else [
-            ("batch_import_ready", Path(report["artifacts"]["ready"]), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
-            ("batch_full_draft", Path(report["artifacts"]["full"]), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
-            ("batch_validation_report", Path(report["artifacts"]["report"]), "application/json"),
-        ]
-    )
+    artifact_specs = [
+        ("batch_import_ready", Path(report["artifacts"]["ready"]), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        ("batch_full_draft", Path(report["artifacts"]["full"]), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        ("batch_validation_report", Path(report["artifacts"]["report"]), "application/json"),
+    ]
     if is_miaoshou:
-        # 清理由旧流程生成的校验副本和优化文案，结果中心只保留妙手 XLSX。
+        # 妙手不生成单商品 Amazon 文件与优化文案。
         db.execute(delete(ArtifactRecord).where(
             ArtifactRecord.batch_id == batch.id,
             ArtifactRecord.kind.in_({
-                "batch_import_ready", "batch_validation_report", "product_excel", "optimized_copy",
+                "product_excel", "optimized_copy",
             }),
         ))
     for kind, path, mime in artifact_specs:
@@ -838,6 +855,47 @@ def _export_finished_batch(db, batch: BatchRecord) -> set[str] | None:
     return blocked_product_ids
 
 
+def finalize_batch_if_terminal(db, batch_id: UUID) -> bool:
+    """在批次锁内收口所有终态商品；可由任意终态分支重复调用。"""
+
+    batch = db.scalar(
+        select(BatchRecord)
+        .where(BatchRecord.id == batch_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if batch is None:
+        return False
+    products = db.scalars(
+        select(ProductRecord)
+        .where(ProductRecord.batch_id == batch_id)
+        .order_by(ProductRecord.created_at, ProductRecord.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).all()
+    terminal = {
+        ProductStatus.COMPLETED.value, ProductStatus.COMPLETED_WITH_BLOCKERS.value,
+        ProductStatus.FAILED.value, ProductStatus.CANCELLED.value,
+    }
+    product_statuses = [ProductStatus(item.status) for item in products]
+    if not products or any(item.status not in terminal for item in products):
+        if products:
+            batch.status = aggregate_batch_status(product_statuses).value
+        return False
+    blocked_ids = _export_finished_batch(db, batch)
+    if blocked_ids is None:
+        return False
+    blocked_uuid_ids = {UUID(value) for value in blocked_ids}
+    for item in products:
+        if item.status == ProductStatus.COMPLETED.value and item.id in blocked_uuid_ids:
+            item.status = ProductStatus.COMPLETED_WITH_BLOCKERS.value
+            draft = ProductDraft.model_validate(item.draft)
+            draft.status = ProductStatus.COMPLETED_WITH_BLOCKERS
+            item.draft = draft.model_dump(mode="json")
+    batch.status = aggregate_batch_status([ProductStatus(item.status) for item in products]).value
+    return True
+
+
 @dramatiq.actor(
     queue_name="pipeline", max_retries=3, min_backoff=5000, max_backoff=60000,
     throws=(PermanentPipelineError,),
@@ -849,6 +907,9 @@ def run_product(product_id: str) -> None:
     with SessionLocal() as db, ExitStack() as lock_stack:
         product = db.get(ProductRecord, UUID(product_id))
         if not product or product.status in {ProductStatus.COMPLETED.value, ProductStatus.CANCELLED.value}:
+            if product is not None:
+                finalize_batch_if_terminal(db, product.batch_id)
+                db.commit()
             return
         batch = db.get(BatchRecord, product.batch_id)
         batch_id = product.batch_id
@@ -881,6 +942,13 @@ def run_product(product_id: str) -> None:
             nonlocal product, batch
             product, batch = _lock_pipeline_records(db, product.id, batch_id)
             return product is None or product.status == ProductStatus.CANCELLED.value
+
+        def commit_terminal_state() -> None:
+            """先持久化商品终态，再在新事务中竞争批次最终导出锁。"""
+
+            db.commit()
+            finalize_batch_if_terminal(db, batch_id)
+            db.commit()
 
         step = None
         attempt_record = None
@@ -962,6 +1030,8 @@ def run_product(product_id: str) -> None:
                 # 保证取消快照不会被进入外部调用前的旧 draft 覆盖。
                 if refresh_locked_records():
                     _finish_cancelled_stage(db, step, attempt_record)
+                    finalize_batch_if_terminal(db, batch_id)
+                    db.commit()
                     break
                 if result.status == StepStatus.FAILED:
                     messages = "; ".join(issue.message for issue in result.issues) or "阶段执行失败"
@@ -983,6 +1053,8 @@ def run_product(product_id: str) -> None:
             # 回写并释放 advisory lock，确保中断后的消息能够从当前阶段重试。
             if refresh_locked_records():
                 _finish_cancelled_stage(db, step, attempt_record)
+                finalize_batch_if_terminal(db, batch_id)
+                db.commit()
                 release_product_lock()
                 return
             message = "商品流水线超过 worker 执行时限，已从当前阶段重新排队"
@@ -1012,6 +1084,8 @@ def run_product(product_id: str) -> None:
             # 限流不能让商品变成永久失败；下次 worker 扫描会从当前阶段恢复。
             if refresh_locked_records():
                 _finish_cancelled_stage(db, step, attempt_record)
+                finalize_batch_if_terminal(db, batch_id)
+                db.commit()
                 release_product_lock()
                 return
             if step is not None and step.attempt >= max(1, get_settings().max_rate_limit_retries):
@@ -1036,7 +1110,7 @@ def run_product(product_id: str) -> None:
                         select(ProductRecord.status).where(ProductRecord.batch_id == batch.id)
                     ).all()]
                     batch.status = aggregate_batch_status(statuses).value
-                db.commit()
+                commit_terminal_state()
                 release_product_lock()
                 return
             if step is not None:
@@ -1064,6 +1138,8 @@ def run_product(product_id: str) -> None:
         except ExternalReferenceUnavailable as error:
             if refresh_locked_records():
                 _finish_cancelled_stage(db, step, attempt_record)
+                finalize_batch_if_terminal(db, batch_id)
+                db.commit()
                 release_product_lock()
                 return
             if step is not None and attempt_record is not None and step.name == "generate_images" and step.attempt < 2:
@@ -1108,13 +1184,15 @@ def run_product(product_id: str) -> None:
                     select(ProductRecord.status).where(ProductRecord.batch_id == batch.id)
                 ).all()]
                 batch.status = aggregate_batch_status(statuses).value
-            db.commit()
+            commit_terminal_state()
             release_product_lock()
             return
         except Exception as error:
             # 失败阶段保留错误信息，重试时可从该阶段重新执行，而不是留下 running 孤儿记录。
             if refresh_locked_records():
                 _finish_cancelled_stage(db, step, attempt_record)
+                finalize_batch_if_terminal(db, batch_id)
+                db.commit()
                 release_product_lock()
                 return
             if step is not None:
@@ -1137,7 +1215,7 @@ def run_product(product_id: str) -> None:
                     select(ProductRecord.status).where(ProductRecord.batch_id == batch.id)
                 ).all()]
                 batch.status = aggregate_batch_status(statuses).value
-            db.commit()
+            commit_terminal_state()
             release_product_lock()
             raise
 
@@ -1152,25 +1230,7 @@ def run_product(product_id: str) -> None:
             draft.status = ProductStatus.COMPLETED
             draft.last_error = None
             product.draft = draft.model_dump(mode="json")
-        if batch:
-            # 最后一个终态商品触发批次导出，导出报告再决定每个商品是否阻塞。
-            blocked_ids = _export_finished_batch(db, batch)
-            if blocked_ids is not None:
-                blocked_uuid_ids = {UUID(value) for value in blocked_ids}
-                batch_products = db.scalars(select(ProductRecord).where(ProductRecord.batch_id == batch.id)).all()
-                for item in batch_products:
-                    # 失败/取消是独立终态，不能被导出阻塞结果覆盖；只有阶段成功
-                    # 但缺少导入条件的商品才转换为 completed_with_blockers。
-                    if item.status == ProductStatus.COMPLETED.value and item.id in blocked_uuid_ids:
-                        item.status = ProductStatus.COMPLETED_WITH_BLOCKERS.value
-                        item_draft = ProductDraft.model_validate(item.draft)
-                        item_draft.status = ProductStatus.COMPLETED_WITH_BLOCKERS
-                        item.draft = item_draft.model_dump(mode="json")
-            statuses = [ProductStatus(value) for value in db.scalars(
-                select(ProductRecord.status).where(ProductRecord.batch_id == batch.id)
-            ).all()]
-            batch.status = aggregate_batch_status(statuses).value
-        db.commit()
+        commit_terminal_state()
         release_product_lock()
 
 

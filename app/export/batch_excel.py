@@ -230,6 +230,10 @@ def _miaoshou_spec_value(field: Any) -> str:
 
 
 def _miaoshou_sku_spec_name(sku: Any) -> str:
+    explicit = _miaoshou_spec_value(getattr(sku, "sku_spec_name", None))
+    if explicit:
+        return explicit
+    # 兼容新增独立字段之前保存的草稿：没有明确值时仍按原规则从规格列推导。
     values = [_miaoshou_spec_value(getattr(sku, name)) for name in ("spec_1", "spec_2", "spec_3")]
     return " / ".join(value for value in values if value)
 
@@ -281,10 +285,15 @@ def miaoshou_product_rows(
         sku_value = _field_value(sku.sku)
         price = _field_value(sku.price)
         stock = _field_value(sku.stock)
+        sku_spec_name = _miaoshou_sku_spec_name(sku)
+        spec_1 = _miaoshou_spec_value(sku.spec_1)
+        explicit_sku_spec_name = _miaoshou_spec_value(getattr(sku, "sku_spec_name", None))
+        if not spec_1 and explicit_sku_spec_name:
+            spec_1 = explicit_sku_spec_name
         values = {
             "spu": _field_value(product.spu), "title": title,
-            "sku_spec_name": _miaoshou_sku_spec_name(sku),
-            "spec_1": _miaoshou_spec_value(sku.spec_1),
+            "sku_spec_name": sku_spec_name,
+            "spec_1": spec_1,
             "spec_2": _miaoshou_spec_value(sku.spec_2),
             "spec_3": _miaoshou_spec_value(sku.spec_3),
             "sku": sku_value, "price": price, "inventory": stock,
@@ -376,8 +385,10 @@ def export_batch(
     report_path = output_dir / f"批次校验报告_{batch_id}.json"
     if template_key == "douyin-miaoshou-v1":
         full_path = output_dir / "妙手批量导入.xlsx"
+        ready_path = output_dir / "妙手批量导入_仅通过校验.xlsx"
         _write_rows(template, mapping, full_path, all_rows)
-        artifacts = {"full": str(full_path), "report": str(report_path)}
+        _write_rows(template, mapping, ready_path, ready_rows)
+        artifacts = {"full": str(full_path), "ready": str(ready_path), "report": str(report_path)}
     else:
         full_path = output_dir / "批量导入结果.xlsx"
         ready_path = output_dir / "批量导入_仅通过校验.xlsx"

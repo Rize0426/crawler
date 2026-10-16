@@ -17,7 +17,7 @@ from PIL import Image
 from pydantic import ValidationError
 
 from app.api.main import app
-from app.api.validation import validate_product
+from app.api.validation import validate_product, validate_products
 from app.domain.contracts import AssetRole, Batch, InputAsset, ProductDraft, ProductStatus, SkuDraft, ValidationIssue
 from app.domain.state_machine import ensure_product_transition
 from app.export.copy_adapter import adapt_listing_for_template
@@ -31,6 +31,7 @@ from app.importers.vision import _analysis_prompt
 from app.pipeline.context import PipelineContext, context_from_product
 from app.pipeline.stages import validate_input
 from app.api import routes as api_routes
+from app.worker import actors as worker_actors
 from app.api.schemas import BatchRunRequest, BulkUpdateRequest, ProductPatch, SingleImageRetryRequest
 
 
@@ -43,9 +44,10 @@ class BatchFormRunTests(unittest.TestCase):
     class RouteDb:
         """隔离路由状态与查询锁，不访问实际批次数据库或消息队列。"""
 
-        def __init__(self, batch, records):
+        def __init__(self, batch, records, imports=None):
             self.batch = batch
             self.records = records
+            self.imports = imports or []
             self.statements = []
             self.committed = False
             self.failed_step = None
@@ -64,7 +66,9 @@ class BatchFormRunTests(unittest.TestCase):
 
         def scalars(self, statement):
             self.statements.append(statement)
-            return SimpleNamespace(all=lambda: self.records)
+            model = statement.column_descriptions[0]["entity"]
+            values = self.imports if model is api_routes.ImportRecord else self.records
+            return SimpleNamespace(all=lambda: values)
 
         def commit(self):
             self.committed = True
@@ -79,10 +83,22 @@ class BatchFormRunTests(unittest.TestCase):
         )
         draft = ProductDraft(batch_id=batch.id, status=product_status, version=version)
         draft.title.value = "Current Form Product"
-        draft.listing.english_title.value = "Current Form Listing"
+        draft.listing.english_title.value = "Current Form Listing With Enough English Characters"
+        draft.spu.value = "CURRENT-SPU"
+        draft.category_id.value = "100"
+        draft.brand_id.value = "10"
+        draft.weight.value = 100
         draft.product_length.value = 125
         draft.product_width.value = 80
         draft.product_height.value = 40
+        draft.skus[0].sku.value = "CURRENT-SKU"
+        draft.skus[0].price.value = 10
+        draft.skus[0].stock.value = 20
+        draft.skus[0].spec_1.value = "color:Black"
+        draft.assets = [InputAsset(
+            role=AssetRole.MAIN, path="main.jpg", filename="main.jpg", mime_type="image/jpeg",
+            width=1000, height=1000, sha256="a" * 64,
+        )]
         record = SimpleNamespace(
             id=draft.id, batch_id=batch.id, version=version, status=product_status,
             draft=draft.model_dump(mode="json"), assets=[], skus=[], spu=None,
@@ -92,7 +108,10 @@ class BatchFormRunTests(unittest.TestCase):
     def assert_batch_then_product_locked(self, db):
         """加锁查询顺序一致，防止保存与入队之间互相等待。"""
 
-        queries = db.statements[:2]
+        queries = [
+            query for query in db.statements
+            if query.column_descriptions[0]["entity"] in {api_routes.BatchRecord, api_routes.ProductRecord}
+        ][:2]
         self.assertEqual(
             [query.column_descriptions[0]["entity"] for query in queries],
             [api_routes.BatchRecord, api_routes.ProductRecord],
@@ -180,6 +199,32 @@ class BatchFormRunTests(unittest.TestCase):
         self.assertEqual(record.version, 1)
         self.assert_batch_then_product_locked(db)
         self.assertFalse(db.committed)
+
+    def test_confirm_ignores_unrelated_draft_errors_but_keeps_batch_conflicts(self) -> None:
+        """逐商品确认不等待其他草稿填完；目标商品自身的跨商品冲突仍会返回。"""
+
+        batch, record, _, db = self.make_state(batch_status="draft", product_status="draft")
+        other = ProductDraft(batch_id=batch.id)
+        other_record = SimpleNamespace(
+            id=other.id, batch_id=batch.id, version=1, status="draft",
+            draft=other.model_dump(mode="json"), assets=[], skus=[], spu=None,
+        )
+        db.records.append(other_record)
+        with patch.object(api_routes, "refresh_batch_status"):
+            response = api_routes.confirm_product(record.id, db, "test-user")
+        self.assertEqual(response.status, ProductStatus.READY)
+
+        record.status = "draft"
+        confirmed = ProductDraft.model_validate(record.draft)
+        confirmed.status = ProductStatus.DRAFT
+        confirmed.spu.value = "DUPLICATE"
+        record.draft = confirmed.model_dump(mode="json")
+        other.spu.value = "DUPLICATE"
+        other_record.draft = other.model_dump(mode="json")
+        with self.assertRaises(HTTPException) as raised:
+            api_routes.confirm_product(record.id, db, "test-user")
+        self.assertEqual(raised.exception.status_code, 422)
+        self.assertIn("DUPLICATE_BATCH_SPU", str(raised.exception.detail))
 
     def test_bulk_update_rejects_all_rows_before_any_mutation(self) -> None:
         """存在一个运行商品时，批量修改不能先写入其他商品。"""
@@ -295,6 +340,35 @@ class BatchFormRunTests(unittest.TestCase):
         self.assertFalse(db.committed)
         send.assert_not_called()
 
+    def test_run_rejects_pending_or_failed_imports_before_snapshot(self) -> None:
+        """批次包含未收口导入时，即使已有商品 ready 也不能提前启动。"""
+
+        for status in ("pending", "parsing", "waiting_rate_limit", "failed"):
+            with self.subTest(status=status):
+                batch, record, _, db = self.make_state()
+                db.imports = [SimpleNamespace(id=uuid4(), status=status, created_at=datetime.now(timezone.utc))]
+                with patch.object(api_routes, "_snapshot_generation_inputs") as freeze, patch.object(
+                    api_routes.run_product, "send",
+                ) as send, self.assertRaises(HTTPException) as raised:
+                    api_routes.run_batch(batch.id, BatchRunRequest(), db, "test-user")
+                self.assertEqual(raised.exception.status_code, 409)
+                self.assertEqual(record.status, "ready")
+                freeze.assert_not_called()
+                send.assert_not_called()
+
+    def test_batch_validation_rejects_cross_product_spu_and_sku_duplicates(self) -> None:
+        first = ProductDraft()
+        second = ProductDraft()
+        first.spu.value = "Shared-SPU"
+        second.spu.value = "Shared-SPU"
+        first.skus[0].sku.value = "Shared-SKU"
+        second.skus[0].sku.value = "Shared-SKU"
+
+        issues = validate_products([first, second], "amazon-us-v1")
+        codes = [issue.code for issue in issues]
+        self.assertEqual(codes.count("DUPLICATE_BATCH_SPU"), 2)
+        self.assertEqual(codes.count("DUPLICATE_BATCH_SKU"), 2)
+
     def test_retry_freezes_new_saved_version_before_dispatch(self) -> None:
         """允许重试的商品只锁商品行并刷新保存的新版本，沿用批次语言。"""
 
@@ -369,7 +443,9 @@ class BatchFormRunTests(unittest.TestCase):
         def aggregate(_db, _batch_id):
             batch.status = "completed_with_blockers"
 
-        with patch.object(api_routes, "refresh_batch_status", side_effect=aggregate):
+        with patch.object(api_routes, "refresh_batch_status", side_effect=aggregate), patch.object(
+            api_routes, "finalize_batch_if_terminal", return_value=True,
+        ) as finalize:
             api_routes.cancel_batch(batch.id, db, "test-user")
 
         self.assert_batch_then_product_locked(db)
@@ -377,10 +453,44 @@ class BatchFormRunTests(unittest.TestCase):
         self.assertEqual(ProductDraft.model_validate(active.draft).status, ProductStatus.CANCELLED)
         self.assertEqual(completed.status, "completed")
         self.assertEqual(batch.status, "completed_with_blockers")
+        finalize.assert_called_once_with(db, batch.id)
         self.assertTrue(db.committed)
 
 
 class ContractTests(unittest.TestCase):
+    def test_terminal_finalizer_exports_after_last_failure_or_cancellation(self) -> None:
+        """任意最后终态都触发一次幂等批次导出，而不是只依赖成功路径。"""
+
+        for last_status, expected_batch_status in (
+            (ProductStatus.FAILED, "completed_with_blockers"),
+            (ProductStatus.CANCELLED, "cancelled"),
+        ):
+            with self.subTest(last_status=last_status):
+                batch = SimpleNamespace(id=uuid4(), status="running")
+                statuses = (
+                    [ProductStatus.COMPLETED, last_status]
+                    if last_status == ProductStatus.FAILED else [last_status, last_status]
+                )
+                products = []
+                for status in statuses:
+                    draft = ProductDraft(batch_id=batch.id, status=status)
+                    products.append(SimpleNamespace(
+                        id=draft.id, batch_id=batch.id, status=status.value,
+                        draft=draft.model_dump(mode="json"), created_at=datetime.now(timezone.utc),
+                    ))
+
+                class Db:
+                    def scalar(self, _statement):
+                        return batch
+
+                    def scalars(self, _statement):
+                        return SimpleNamespace(all=lambda: products)
+
+                with patch.object(worker_actors, "_export_finished_batch", return_value=set()) as export:
+                    self.assertTrue(worker_actors.finalize_batch_if_terminal(Db(), batch.id))
+                export.assert_called_once()
+                self.assertEqual(batch.status, expected_batch_status)
+
     def test_vision_prompt_preserves_source_language_for_template_adapter(self) -> None:
         prompt = _analysis_prompt(["product.jpg"], "五点描述：保温防漏", [])
         self.assertIn("中文保持中文、英文保持英文", prompt)

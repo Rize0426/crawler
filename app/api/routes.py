@@ -25,7 +25,7 @@ from app.api.schemas import (
     ProductPatch, SingleImageJobResponse, SingleImageRetryRequest, ValidationResponse,
 )
 from app.api.service import batch_detail, batch_summaries, product_from_record, refresh_batch_status, sync_product_children
-from app.api.validation import validate_product
+from app.api.validation import validate_products
 from app.db.models import (
     ArtifactRecord, AssetRecord, BatchRecord, ImportRecord, ManagedFileRecord,
     PipelineStepRecord, ProductRecord, SingleImageJobRecord, ValidationIssueRecord,
@@ -39,7 +39,9 @@ from app.pipeline.context import context_from_product
 from app.product_sources.contracts import ProductSourceKind
 from app.product_sources.routing import source_route_for_language, source_route_for_source
 from app.settings import get_settings
-from app.worker.actors import parse_import, recover_stale_jobs, run_product, run_single_image_job
+from app.worker.actors import (
+    finalize_batch_if_terminal, parse_import, recover_stale_jobs, run_product, run_single_image_job,
+)
 
 
 router = APIRouter(prefix="/api/v1")
@@ -543,7 +545,18 @@ def confirm_product(product_id: UUID, db: Db, user_id: User) -> ProductDraft:
     draft = product_from_record(record)
     if draft.status == ProductStatus.READY:
         return draft
-    issues = validate_product(draft, batch.template_key)
+    batch_drafts = [
+        product_from_record(item)
+        for item in db.scalars(
+            select(ProductRecord)
+            .where(ProductRecord.batch_id == batch.id)
+            .order_by(ProductRecord.created_at, ProductRecord.id)
+        ).all()
+    ]
+    issues = [
+        issue for issue in validate_products(batch_drafts, batch.template_key)
+        if issue.product_id == draft.id
+    ]
     if issues:
         raise HTTPException(status_code=422, detail=[issue.model_dump(mode="json") for issue in issues])
     try:
@@ -794,13 +807,18 @@ def bulk_update(batch_id: UUID, payload: BulkUpdateRequest, db: Db, user_id: Use
 
 @router.post("/batches/{batch_id}/validate", response_model=ValidationResponse)
 def validate_batch(batch_id: UUID, db: Db, user_id: User) -> ValidationResponse:
-    batch = _owned_batch(db, batch_id, user_id)
+    batch = _owned_batch(db, batch_id, user_id, for_update=True)
+    _require_editable_products(batch, [])
     db.execute(delete(ValidationIssueRecord).where(ValidationIssueRecord.batch_id == batch_id))
-    records = db.scalars(select(ProductRecord).where(ProductRecord.batch_id == batch_id)).all()
-    issues = [
-        issue for record in records
-        for issue in validate_product(product_from_record(record), batch.template_key)
-    ]
+    records = db.scalars(
+        select(ProductRecord)
+        .where(ProductRecord.batch_id == batch_id)
+        .order_by(ProductRecord.created_at, ProductRecord.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).all()
+    drafts = [product_from_record(record) for record in records]
+    issues = validate_products(drafts, batch.template_key)
     for issue in issues:
         db.add(ValidationIssueRecord(
             batch_id=batch_id,
@@ -810,7 +828,7 @@ def validate_batch(batch_id: UUID, db: Db, user_id: User) -> ValidationResponse:
     blocked = {issue.product_id for issue in issues if issue.level.value == "error"}
     return ValidationResponse(
         valid=not blocked, product_count=len(records),
-        sku_count=sum(len(product_from_record(record).skus) for record in records),
+        sku_count=sum(len(draft.skus) for draft in drafts),
         import_ready_count=len(records) - len(blocked), issues=issues,
     )
 
@@ -821,11 +839,32 @@ def run_batch(batch_id: UUID, payload: BatchRunRequest, db: Db, user_id: User) -
 
     batch = _owned_batch(db, batch_id, user_id, for_update=True)
     _require_editable_products(batch, [])
+    imports = db.scalars(
+        select(ImportRecord)
+        .where(ImportRecord.batch_id == batch_id)
+        .order_by(ImportRecord.created_at, ImportRecord.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).all()
+    incomplete_imports = [item for item in imports if item.status != "completed"]
+    if incomplete_imports:
+        failed_count = sum(item.status == "failed" for item in incomplete_imports)
+        detail = (
+            f"仍有 {failed_count} 个导入失败，请删除失败记录或重新上传后再运行"
+            if failed_count else "仍有导入文件正在解析或等待重试，请等待全部完成后再运行"
+        )
+        raise HTTPException(status_code=409, detail=detail)
     records = db.scalars(select(ProductRecord).where(
         ProductRecord.batch_id == batch_id,
-    ).order_by(ProductRecord.id).with_for_update().execution_options(populate_existing=True)).all()
+    ).order_by(ProductRecord.created_at, ProductRecord.id).with_for_update().execution_options(populate_existing=True)).all()
     if not records or any(record.status != ProductStatus.READY.value for record in records):
         raise HTTPException(status_code=422, detail="所有商品必须先通过校验并确认")
+    run_issues = validate_products([product_from_record(record) for record in records], batch.template_key)
+    if any(issue.level.value == "error" for issue in run_issues):
+        raise HTTPException(
+            status_code=422,
+            detail=[issue.model_dump(mode="json") for issue in run_issues],
+        )
     for record in records:
         _snapshot_generation_inputs(batch, product_from_record(record))
     for record in records:
@@ -892,6 +931,8 @@ def cancel_batch(batch_id: UUID, db: Db, user_id: User) -> MessageResponse:
         ProductStatus.FAILED.value, ProductStatus.CANCELLED.value,
     }
     if records and all(record.status == ProductStatus.CANCELLED.value for record in records):
+        finalize_batch_if_terminal(db, batch.id)
+        db.commit()
         return MessageResponse(message="批次已取消")
     if records and all(record.status in terminal for record in records):
         raise HTTPException(status_code=409, detail="批次已结束，不能取消")
@@ -902,6 +943,8 @@ def cancel_batch(batch_id: UUID, db: Db, user_id: User) -> MessageResponse:
             draft.status = ProductStatus.CANCELLED
             record.draft = draft.model_dump(mode="json")
     refresh_batch_status(db, batch.id)
+    db.commit()
+    finalize_batch_if_terminal(db, batch.id)
     db.commit()
     return MessageResponse(message="批次取消请求已记录")
 
@@ -942,7 +985,7 @@ async def batch_events(batch_id: UUID, db: Db, user_id: User) -> StreamingRespon
 def _artifact_matches_template(record: ArtifactRecord, template_key: str) -> bool:
     if template_key == "douyin-miaoshou-v1":
         return (
-            record.kind == "batch_full_draft"
+            record.kind in {"batch_full_draft", "batch_import_ready"}
             and Path(record.filename).suffix.lower() == ".xlsx"
             and Path(record.storage_path).suffix.lower() == ".xlsx"
         )
@@ -960,7 +1003,7 @@ def _artifact_matches_template(record: ArtifactRecord, template_key: str) -> boo
 def list_artifacts(batch_id: UUID, db: Db, user_id: User) -> list[dict[str, object]]:
     batch = _owned_batch(db, batch_id, user_id)
     kinds = (
-        {"batch_full_draft"}
+        {"batch_full_draft", "batch_import_ready"}
         if batch.template_key == "douyin-miaoshou-v1"
         else {"batch_full_draft", "optimized_copy"}
     )
@@ -1174,7 +1217,7 @@ def download_batch_result(batch_id: UUID, db: Db, user_id: User) -> FileResponse
 @router.get("/batches/{batch_id}/validated-result.xlsx")
 def download_validated_batch_result(batch_id: UUID, db: Db, user_id: User) -> FileResponse:
     batch = _owned_batch(db, batch_id, user_id)
-    if batch.template_key != "amazon-us-v1":
+    if batch.template_key not in {"amazon-us-v1", "douyin-miaoshou-v1"}:
         raise HTTPException(status_code=404, detail="当前模板不生成 Excel")
     return _batch_artifact_response(db, batch_id, "batch_import_ready", user_id)
 

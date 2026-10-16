@@ -13,6 +13,13 @@ describe('批次 SKU 与规格图片交互', () => {
     expect(source).toContain('上传 SKU 图片')
   })
 
+  it('妙手 SKU 表单独立编辑 SKU 规格名称和规格 1', () => {
+    expect(source).toContain('label="SKU规格名称"')
+    expect(source).toContain('v-model="sku.sku_spec_name.value"')
+    expect(source).toContain('markManual(sku.sku_spec_name)')
+    expect(source).toContain('v-model="sku.spec_1.value"')
+  })
+
   it('规格图片按三个 SKU 槽位管理', () => {
     for (const role of ['spec_1_image', 'spec_2_image', 'spec_3_image']) {
       expect(source).toContain(role)
@@ -54,12 +61,21 @@ describe('批次 SKU 与规格图片交互', () => {
     expect(source).toContain('浏览器加载失败，可下载原图后检查')
     expect(styles).toContain('object-fit: contain')
     expect(styles).not.toContain('.batch-image-item img { width: 160px; aspect-ratio: 16 / 9; object-fit: cover;')
+    expect(source).toContain('<el-collapse v-model="expandedResultProducts">')
+    expect(source).toContain('v-if="expandedResultProducts.includes(productImages.product_id)"')
+    expect(source).toContain('productBlockerCount(productImages.product_id)')
   })
 
   it('妙手结果提供六图和独立命名的 XLSX 下载入口', () => {
     expect(source).toContain("isMiaoshouForm ? '下载妙手 XLSX' : '下载 Amazon 批量导入 XLSX'")
-    expect(source).toContain('v-if="isAmazonForm"')
+    expect(source).toContain('v-if="isMiaoshouForm || isAmazonForm"')
     expect(source).not.toContain('result.csv')
     expect(source).toContain('productImages.expected_count')
+  })
+
+  it('导入未全部完成时前后两层阻止启动', () => {
+    expect(source).toContain("item.status !== 'completed'")
+    expect(source).toContain('if (importsBlockRun.value)')
+    expect(source).toContain('|| importsBlockRun')
   })
 })

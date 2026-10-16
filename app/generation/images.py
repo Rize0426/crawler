@@ -339,6 +339,7 @@ def _generate_image_from_references(
     output_size: tuple[int, int] = OUTPUT_SIZE,
     request_size: str = REQUEST_SIZE,
     max_output_bytes: int | None = None,
+    request_idempotency_key: str | None = None,
 ) -> dict[str, Any]:
     """执行一次带图生图轮次；每轮失败后最多自动重试一次。"""
 
@@ -382,8 +383,8 @@ def _generate_image_from_references(
         return image.width, image.height, output.stat().st_size
 
     endpoint = "/images/edits" if config.get("AIHUB_IMAGE_BASE_URL") else "/responses"
-    # 本轮自动重试必须复用同一幂等键；人工重试会重新进入函数并获得新键。
-    idempotency_key = uuid.uuid4().hex
+    # worker 重启与本轮自动重试复用同一幂等键；未提供时保留独立调用的随机键行为。
+    idempotency_key = request_idempotency_key or uuid.uuid4().hex
     last_error = ""
     last_error_code = "IMAGE_GENERATION_REQUEST_FAILED"
     for attempt in range(1, retries + 2):
@@ -485,6 +486,7 @@ def generate_detail_image(
     output_size: tuple[int, int] = OUTPUT_SIZE,
     request_size: str = REQUEST_SIZE,
     max_output_bytes: int | None = None,
+    request_idempotency_key: str | None = None,
 ) -> dict[str, Any]:
     """只用输入图和外部参考图生成详情图，并保留外部参考图门禁。"""
 
@@ -505,6 +507,7 @@ def generate_detail_image(
         output_size=output_size,
         request_size=request_size,
         max_output_bytes=max_output_bytes,
+        request_idempotency_key=request_idempotency_key,
     )
 
 
@@ -514,6 +517,7 @@ def generate_product_main_image(
     output: Path,
     input_image: Path,
     retries: int = 1,
+    request_idempotency_key: str | None = None,
 ) -> dict[str, Any]:
     """仅使用用户输入白底图生成商品主图，接口不接受外部参考图列表。"""
 
@@ -530,4 +534,5 @@ def generate_product_main_image(
         output_size=PRODUCT_MAIN_OUTPUT_SIZE,
         request_size=PRODUCT_MAIN_REQUEST_SIZE,
         max_output_bytes=PRODUCT_MAIN_MAX_BYTES,
+        request_idempotency_key=request_idempotency_key,
     )

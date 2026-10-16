@@ -54,6 +54,16 @@ SKU库存：100
 SKU编码：SKU-200
 SKU价格：19.99
 SKU库存：20"""
+SKU_SPEC_FIELDS = """商品ID：000199
+SKU规格名称：颜色
+规格1名称：白色
+SKU编码：SKU-199
+SKU价格：14.99
+SKU库存：100
+SKU规格名称：蓝色
+SKU编码：SKU-200
+SKU价格：19.99
+SKU库存：20"""
 
 
 def docx_bytes(text: str) -> bytes:
@@ -108,6 +118,64 @@ class DocxImportTests(unittest.TestCase):
         self.assertEqual([item.price.value for item in draft.skus], [14.99, 19.99])
         self.assertEqual([item.stock.value for item in draft.skus], [100, 20])
         self.assertEqual(draft.form_data["attributes"], ATTRIBUTES)
+
+    def test_docx_keeps_sku_spec_fields_independent_and_fills_either_missing_field(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            draft, audit = self.import_document(
+                root / "product.docx", DOCUMENT + "\n" + SKU_SPEC_FIELDS,
+            )
+            self.assertTrue(audit["ok"])
+            self.assertEqual(
+                [item.sku_spec_name.value for item in draft.skus], ["颜色", "蓝色"],
+            )
+            self.assertEqual([item.spec_1.value for item in draft.skus], ["白色", "蓝色"])
+            self.assertEqual(draft.form_data["attributes"], ATTRIBUTES)
+
+            template = get_platform_template("douyin-miaoshou-v1")
+            generated = {
+                slot.slot: f"https://cdn.example/{slot.slot}.jpg"
+                for slot in image_profile(template.key, "zh-CN").slots
+            }
+            report = export_batch(
+                "docx-spec", [draft],
+                {str(draft.id): VerifiedAssetUrls(generated_by_slot=generated, verified=True)},
+                root / "export", template.template_path, template.mapping_path,
+                template_key=template.key,
+            )
+            workbook = load_workbook(report["artifacts"]["full"], read_only=True)
+            try:
+                rows = list(workbook.active.iter_rows(values_only=True))
+            finally:
+                workbook.close()
+
+        self.assertEqual(rows[2][2:4], ("颜色", "白色"))
+        self.assertEqual(rows[3][2:4], ("蓝色", "蓝色"))
+
+        # 供应商也可能把规格名称放在编码、价格和库存之后，仍应归入同一 SKU。
+        sku_first = """商品ID：000199
+SKU编码：SKU-201
+SKU价格：29.99
+SKU库存：30
+SKU规格名称：绿色"""
+        with tempfile.TemporaryDirectory() as directory:
+            draft, _ = self.import_document(
+                Path(directory) / "sku-first.docx", DOCUMENT + "\n" + sku_first,
+            )
+        self.assertEqual(draft.skus[0].sku_spec_name.value, "绿色")
+        self.assertEqual(draft.skus[0].spec_1.value, "绿色")
+
+        spec_1_only = """商品ID：000199
+规格1名称：红色
+SKU编码：SKU-202
+SKU价格：39.99
+SKU库存：40"""
+        with tempfile.TemporaryDirectory() as directory:
+            draft, _ = self.import_document(
+                Path(directory) / "spec-1-only.docx", DOCUMENT + "\n" + spec_1_only,
+            )
+        self.assertEqual(draft.skus[0].sku_spec_name.value, "红色")
+        self.assertEqual(draft.skus[0].spec_1.value, "红色")
 
     def test_component_or_cavity_dimensions_never_fill_overall_size(self):
         for dimensions in (

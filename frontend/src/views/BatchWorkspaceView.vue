@@ -6,6 +6,8 @@ import {
   ElAlert,
   ElButton,
   ElCheckbox,
+  ElCollapse,
+  ElCollapseItem,
   ElDialog,
   ElEmpty,
   ElForm,
@@ -51,6 +53,8 @@ const generatedPreviewVisible = ref(false)
 const generatedPreviewProduct = ref<GeneratedImageProduct | null>(null)
 const generatedPreviewIndex = ref(0)
 const failedGeneratedImageIds = ref(new Set<string>())
+const expandedResultProducts = ref<string[]>([])
+const initializedResultBatchId = ref('')
 const runPending = ref(false)
 const assetPending = ref(false)
 const deletingAssetId = ref('')
@@ -63,7 +67,12 @@ function cloneDraft(product: ProductDraft): ProductDraft {
   const draft = JSON.parse(JSON.stringify(product)) as ProductDraft
   // 兼容旧批次与尚未更新的 OpenAPI 快照，确保新增字段在页面内具有稳定默认值。
   draft.generation_snapshot = draft.generation_snapshot || {}
-  draft.skus.forEach((sku) => { sku.upload_sku_image = sku.upload_sku_image === true })
+  draft.skus.forEach((sku) => {
+    sku.upload_sku_image = sku.upload_sku_image === true
+    sku.sku_spec_name = sku.sku_spec_name || {
+      value: null, source: 'default', source_file: null, confidence: 0, confirmed: false, warnings: [],
+    }
+  })
   draft.assets.forEach((asset) => {
     asset.origin = asset.origin || 'upload'
     asset.slot = asset.slot || null
@@ -121,6 +130,17 @@ const dimensionDetails = computed({
   },
 })
 const generatedProducts = computed<GeneratedImageProduct[]>(() => generatedImages.data.value?.products ?? [])
+const productById = computed(() => new Map(products.value.map((product) => [product.id, product])))
+const productDisplayName = (productId?: string | null) => {
+  if (!productId) return '批次汇总'
+  const product = productById.value.get(productId)
+  return String(product?.title.value || product?.spu.value || '未命名商品')
+}
+const productSpu = (productId: string) => String(productById.value.get(productId)?.spu.value || '未填写 SPU')
+const productBlockerCount = (productId: string) => (
+  blockers.data.value ?? []
+).filter((item) => item.product_id === productId).length
+const productStatus = (productId: string) => productById.value.get(productId)?.status ?? 'draft'
 function imageForSlot(productImages: GeneratedImageProduct, slot: string) {
   return productImages.images.find((image) => image.slot === slot)
 }
@@ -159,6 +179,15 @@ const executionActive = computed(() => (
   || products.value.some((product) => activeProductStatuses.has(product.status))
 ))
 const editingLocked = computed(() => runPending.value || executionActive.value || assetPending.value)
+const incompleteImports = computed(() => (importJobs.data.value ?? []).filter((item) => item.status !== 'completed'))
+const importsBlockRun = computed(() => importJobs.isPending.value || incompleteImports.value.length > 0)
+const runDisabledReason = computed(() => {
+  if (importJobs.isPending.value) return '正在读取导入状态'
+  const failed = incompleteImports.value.filter((item) => item.status === 'failed').length
+  if (failed) return `${failed} 个导入失败，请删除失败记录或重新上传`
+  if (incompleteImports.value.length) return '导入文件尚未全部解析完成'
+  return ''
+})
 const imageSections = computed(() => {
   const assets = localDraft.value?.assets ?? []
   const definitions = [
@@ -177,6 +206,8 @@ const imageSections = computed(() => {
 watch(batchId, () => {
   store.selectedProductId = ''
   store.activeTab = 'review'
+  expandedResultProducts.value = []
+  initializedResultBatchId.value = ''
 }, { immediate: true })
 
 watch(products, (items) => {
@@ -206,6 +237,17 @@ const save = useMutation({
     conflictMessage.value = error.status === 409 ? '服务器版本已更新，请刷新后对照差异再保存。' : error.message
   },
 })
+
+watch([generatedProducts, () => blockers.data.value], ([sections]) => {
+  if (!sections.length || initializedResultBatchId.value === batchId.value) return
+  const abnormal = sections.find((section) => (
+    productBlockerCount(section.product_id) > 0
+    || !['completed'].includes(productStatus(section.product_id))
+    || generatedCount(section) < section.expected_count
+  ))
+  expandedResultProducts.value = [(abnormal ?? sections[0]).product_id]
+  initializedResultBatchId.value = batchId.value
+}, { immediate: true })
 
 const upload = useMutation({
   mutationFn: () => api.uploadFiles(batchId.value, uploadFiles.value),
@@ -470,6 +512,10 @@ async function removeSku(index: number) {
 
 async function confirmAndRun() {
   if (editingLocked.value) return
+  if (importsBlockRun.value) {
+    ElMessage.error(runDisabledReason.value || '导入文件尚未全部完成')
+    return
+  }
   runPending.value = true
   try {
     if (localDraft.value) await save.mutateAsync()
@@ -547,7 +593,9 @@ onBeforeUnmount(() => eventSource?.close())
       <div class="header-actions">
         <el-button :icon="Upload" @click="uploadDialog = true">导入文件</el-button>
         <el-button :icon="Save" :loading="save.isPending.value" :disabled="!localDraft || editingLocked" @click="save.mutate()">保存草稿</el-button>
-        <el-button type="primary" :icon="Play" :loading="runPending" :disabled="!products.length || executionActive || assetPending || save.isPending.value" @click="confirmAndRun">确认并运行</el-button>
+        <el-tooltip :content="runDisabledReason" :disabled="!runDisabledReason" placement="bottom">
+          <span><el-button type="primary" :icon="Play" :loading="runPending" :disabled="!products.length || executionActive || assetPending || save.isPending.value || importsBlockRun" @click="confirmAndRun">确认并运行</el-button></span>
+        </el-tooltip>
       </div>
     </header>
 
@@ -642,7 +690,8 @@ onBeforeUnmount(() => eventSource?.close())
                   </div>
                   <el-form label-position="top" class="form-grid sku-form-grid" :disabled="editingLocked">
                     <el-form-item :label="isMiaoshouForm ? 'SKU编码' : 'SKU 编码'" required><el-input v-model="sku.sku.value" maxlength="150" show-word-limit @update:model-value="markManual(sku.sku)" /></el-form-item>
-                    <el-form-item label="规格 1" :required="!isMiaoshouForm"><el-input v-model="sku.spec_1.value" :placeholder="isMiaoshouForm ? '例如：红；导出时自动去除“颜色:”前缀' : 'color:Black'" @update:model-value="markManual(sku.spec_1)" /></el-form-item>
+                    <el-form-item v-if="isMiaoshouForm" label="SKU规格名称"><el-input v-model="sku.sku_spec_name.value" placeholder="例如：颜色" @update:model-value="markManual(sku.sku_spec_name)" /></el-form-item>
+                    <el-form-item label="规格 1" :required="!isMiaoshouForm"><el-input v-model="sku.spec_1.value" :placeholder="isMiaoshouForm ? '例如：白色' : 'color:Black'" @update:model-value="markManual(sku.spec_1)" /></el-form-item>
                     <el-form-item label="规格 2"><el-input v-model="sku.spec_2.value" :placeholder="isMiaoshouForm ? '例如：L（可选）' : 'size:L（可选）'" @update:model-value="markManual(sku.spec_2)" /></el-form-item>
                     <el-form-item label="规格 3"><el-input v-model="sku.spec_3.value" placeholder="可选" @update:model-value="markManual(sku.spec_3)" /></el-form-item>
                     <el-form-item :label="isMiaoshouForm ? 'SKU价格' : '售价'" required><el-input-number v-model="sku.price.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(sku.price)" /></el-form-item>
@@ -705,27 +754,37 @@ onBeforeUnmount(() => eventSource?.close())
         </div>
         <section class="result-actions">
           <a v-if="isMiaoshouForm || isAmazonForm" class="el-button el-button--primary" :href="`/api/v1/batches/${batchId}/result.xlsx`"><Download :size="16" />{{ isMiaoshouForm ? '下载妙手 XLSX' : '下载 Amazon 批量导入 XLSX' }}</a>
-          <a v-if="isAmazonForm" class="el-button" :href="`/api/v1/batches/${batchId}/validated-result.xlsx`"><FileCheck2 :size="16" />下载仅通过校验的数据</a>
+          <a v-if="isMiaoshouForm || isAmazonForm" class="el-button" :href="`/api/v1/batches/${batchId}/validated-result.xlsx`"><FileCheck2 :size="16" />下载仅通过校验的数据</a>
         </section>
         <section class="batch-image-results">
-          <section v-for="productImages in generatedProducts" :key="productImages.product_id" class="generated-product-results">
-            <header class="generated-product-heading"><div class="generated-product-title"><h3>{{ products.find((product) => product.id === productImages.product_id)?.title.value || '商品' }}</h3><p>已生成 {{ generatedCount(productImages) }}/{{ productImages.expected_count }} 张 · {{ imageStrategyLabel(productImages.strategy_version) }}</p></div><el-tag effect="plain">{{ productImages.expected_count }} 张</el-tag></header>
-            <el-alert v-if="generatedCount(productImages) < productImages.expected_count" class="generated-product-warning" title="部分图片尚未生成" type="warning" show-icon :closable="false" />
-            <div class="generated-product-grid">
-              <article v-for="slot in productImages.slots" :key="slot.slot" class="batch-image-item" :class="{ 'is-missing': !imageForSlot(productImages, slot.slot) }">
-                <template v-if="imageForSlot(productImages, slot.slot)">
-                  <button class="generated-preview-trigger" type="button" :aria-label="`预览${slot.label}`" @click="openGeneratedPreview(productImages, slot.slot)"><img :src="imageForSlot(productImages, slot.slot)!.preview_url" :alt="slot.label" @error="markGeneratedImageFailed(imageForSlot(productImages, slot.slot)!.id)" /></button>
-                  <div class="generated-image-meta"><strong>{{ slot.label }}</strong><small>{{ slot.usage }} · {{ imageForSlot(productImages, slot.slot)!.status === 'uploaded' ? '已上传验证' : '已生成待上传' }}</small><small v-if="failedGeneratedImageIds.has(imageForSlot(productImages, slot.slot)!.id)" class="image-load-error">浏览器加载失败，可下载原图后检查</small></div>
-                  <div class="table-actions"><el-button :icon="Eye" circle title="预览图片" @click="openGeneratedPreview(productImages, slot.slot)" /><el-button :icon="Clipboard" circle title="复制 URL" @click="copyGeneratedUrl(imageForSlot(productImages, slot.slot)!)" /><el-button :icon="Download" circle title="下载原图" tag="a" :href="imageForSlot(productImages, slot.slot)!.download_url" /></div>
-                </template>
-                <template v-else>
-                  <div class="image-slot-placeholder"><strong>{{ slot.label }}</strong><small>等待生成 · {{ slot.usage }}</small></div>
-                </template>
-              </article>
-            </div>
-          </section>
+          <el-collapse v-model="expandedResultProducts">
+            <el-collapse-item v-for="productImages in generatedProducts" :key="productImages.product_id" :name="productImages.product_id" class="generated-product-results">
+              <template #title>
+                <div class="generated-product-heading">
+                  <div class="generated-product-title"><h3>{{ productDisplayName(productImages.product_id) }}</h3><p>{{ productSpu(productImages.product_id) }} · 已生成 {{ generatedCount(productImages) }}/{{ productImages.expected_count }} 张 · {{ imageStrategyLabel(productImages.strategy_version) }}</p></div>
+                  <div class="generated-product-summary"><el-tag v-if="productBlockerCount(productImages.product_id)" type="danger" effect="plain">{{ productBlockerCount(productImages.product_id) }} 个阻塞</el-tag><el-tag effect="plain">{{ statusLabel[productStatus(productImages.product_id)] ?? productStatus(productImages.product_id) }}</el-tag></div>
+                </div>
+              </template>
+              <template v-if="expandedResultProducts.includes(productImages.product_id)">
+                <el-alert v-if="generatedCount(productImages) < productImages.expected_count" class="generated-product-warning" title="部分图片尚未生成" type="warning" show-icon :closable="false" />
+                <div class="generated-product-grid">
+                  <article v-for="slot in productImages.slots" :key="slot.slot" class="batch-image-item" :class="{ 'is-missing': !imageForSlot(productImages, slot.slot) }">
+                    <template v-if="imageForSlot(productImages, slot.slot)">
+                      <button class="generated-preview-trigger" type="button" :aria-label="`预览${slot.label}`" @click="openGeneratedPreview(productImages, slot.slot)"><img :src="imageForSlot(productImages, slot.slot)!.preview_url" :alt="slot.label" @error="markGeneratedImageFailed(imageForSlot(productImages, slot.slot)!.id)" /></button>
+                      <div class="generated-image-meta"><strong>{{ slot.label }}</strong><small>{{ slot.usage }} · {{ imageForSlot(productImages, slot.slot)!.status === 'uploaded' ? '已上传验证' : '已生成待上传' }}</small><small v-if="failedGeneratedImageIds.has(imageForSlot(productImages, slot.slot)!.id)" class="image-load-error">浏览器加载失败，可下载原图后检查</small></div>
+                      <div class="table-actions"><el-button :icon="Eye" circle title="预览图片" @click="openGeneratedPreview(productImages, slot.slot)" /><el-button :icon="Clipboard" circle title="复制 URL" @click="copyGeneratedUrl(imageForSlot(productImages, slot.slot)!)" /><el-button :icon="Download" circle title="下载原图" tag="a" :href="imageForSlot(productImages, slot.slot)!.download_url" /></div>
+                    </template>
+                    <template v-else>
+                      <div class="image-slot-placeholder"><strong>{{ slot.label }}</strong><small>等待生成 · {{ slot.usage }}</small></div>
+                    </template>
+                  </article>
+                </div>
+              </template>
+            </el-collapse-item>
+          </el-collapse>
         </section>
         <el-table v-if="blockers.data.value?.length" :data="blockers.data.value" class="data-table blocker-table">
+          <el-table-column label="商品" min-width="180"><template #default="scope">{{ productDisplayName(scope.row.product_id) }}</template></el-table-column>
           <el-table-column prop="message" label="阻塞原因" min-width="260" />
           <el-table-column prop="sku" label="SKU" min-width="130" />
           <el-table-column prop="field" label="字段" min-width="140" />
@@ -733,6 +792,7 @@ onBeforeUnmount(() => eventSource?.close())
         </el-table>
         <el-table :data="artifacts.data.value ?? []" class="data-table" empty-text="流水线完成后将在这里显示产物">
           <el-table-column prop="filename" label="文件" min-width="260" />
+          <el-table-column label="商品" min-width="180"><template #default="scope">{{ productDisplayName(scope.row.product_id) }}</template></el-table-column>
           <el-table-column label="类型" min-width="180"><template #default="scope">{{ scope.row.kind === 'batch_full_draft' ? resultFileLabel : artifactKindLabel[scope.row.kind] ?? '流水线产物' }}</template></el-table-column>
           <el-table-column width="110" align="right"><template #default="scope"><div class="table-actions"><el-button :icon="Eye" circle title="在线预览" @click="openArtifactPreview(asArtifact(scope.row))" /><el-button :icon="Download" circle title="下载" tag="a" :href="`/api/v1/artifacts/${scope.row.id}/download`" /></div></template></el-table-column>
         </el-table>

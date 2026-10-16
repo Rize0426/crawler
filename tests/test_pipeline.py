@@ -788,6 +788,7 @@ class PipelineLogicTests(unittest.TestCase):
             ) as edits:
                 result = image_generation.generate_product_main_image(
                     config, "prompt", output, input_image,
+                    request_idempotency_key="stable-product-slot",
                 )
 
             self.assertTrue(result["ok"])
@@ -795,6 +796,7 @@ class PipelineLogicTests(unittest.TestCase):
             self.assertEqual(edits.call_args.kwargs["files"], [("image[]", input_image)])
             self.assertEqual(edits.call_args.kwargs["fields"]["size"], "1024x1024")
             self.assertEqual(edits.call_args.kwargs["timeout"], image_generation.IMAGE_EDIT_TIMEOUT_SECONDS)
+            self.assertEqual(edits.call_args.kwargs["idempotency_key"], "stable-product-slot")
             self.assertNotIn(unrelated_reference, [item[1] for item in edits.call_args.kwargs["files"]])
             with Image.open(output) as generated:
                 self.assertEqual(generated.size, image_generation.PRODUCT_MAIN_OUTPUT_SIZE)
@@ -828,6 +830,7 @@ class PipelineLogicTests(unittest.TestCase):
             ) as edits, patch.object(image_generation.time, "sleep") as sleep:
                 result = image_generation.generate_product_main_image(
                     config, "prompt", output, input_image,
+                    request_idempotency_key="stable-product-slot",
                 )
 
         self.assertTrue(result["ok"])
@@ -836,6 +839,7 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertEqual(
             len({call.kwargs["idempotency_key"] for call in edits.call_args_list}), 1,
         )
+        self.assertEqual(edits.call_args.kwargs["idempotency_key"], "stable-product-slot")
         sleep.assert_called_once_with(7)
 
     def test_transient_image_503_uses_bounded_default_delay(self) -> None:
@@ -1221,6 +1225,73 @@ class PipelineLogicTests(unittest.TestCase):
                 pipeline_stages.generate_images(context)
             legacy = (context.output_dir / "prompts" / "04_dimensions_specs.txt").read_text(encoding="utf-8")
             self.assertIn("Stale Seed Title", legacy)
+
+    def test_image_stage_resumes_from_per_slot_checkpoint_after_worker_crash(self) -> None:
+        """槽位成功后立即落 checkpoint，重启只生成剩余槽位并使用稳定请求键。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            main = root / "main.jpg"
+            reference = root / "reference.jpg"
+            Image.new("RGB", (32, 32), "white").save(main)
+            Image.new("RGB", (32, 32), "blue").save(reference)
+            product = ProductDraft(assets=[
+                InputAsset(
+                    role=AssetRole.MAIN, path=str(main), filename=main.name,
+                    mime_type="image/jpeg", width=32, height=32, sha256="a" * 64,
+                ),
+                InputAsset(
+                    role=AssetRole.STYLE_REFERENCE, path=str(reference), filename=reference.name,
+                    mime_type="image/jpeg", width=32, height=32, sha256="b" * 64,
+                ),
+            ])
+            context = context_from_product(product, root / "output")
+
+            def select_references(**_kwargs):
+                (context.output_dir / "reference_selection.json").write_text(json.dumps({
+                    "selected_sources": [{
+                        "candidate_id": "candidate-1", "url": "https://example.test/product",
+                        "file": str(reference),
+                    }],
+                }), encoding="utf-8")
+                return [reference]
+
+            first_calls = []
+
+            def crash_after_first(_config, _prompt, output, _references, **kwargs):
+                first_calls.append(kwargs["request_idempotency_key"])
+                if len(first_calls) == 2:
+                    raise RuntimeError("worker crashed")
+                output.parent.mkdir(parents=True, exist_ok=True)
+                Image.new("RGB", (32, 32), "green").save(output)
+                return {"ok": True, "output": str(output.resolve())}
+
+            with patch("app.config.load_dotenv", return_value={}), patch(
+                "app.vision.reference_service.ensure_generation_references", side_effect=select_references,
+            ), patch.object(image_generation, "generate_detail_image", side_effect=crash_after_first):
+                with self.assertRaisesRegex(RuntimeError, "worker crashed"):
+                    pipeline_stages.generate_images(context)
+
+            checkpoint_path = context.output_dir / "manifests" / "generate_images.checkpoint.json"
+            checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(checkpoint["images"]), 1)
+
+            resumed_keys = []
+
+            def finish_remaining(_config, _prompt, output, _references, **kwargs):
+                resumed_keys.append(kwargs["request_idempotency_key"])
+                output.parent.mkdir(parents=True, exist_ok=True)
+                Image.new("RGB", (32, 32), "green").save(output)
+                return {"ok": True, "output": str(output.resolve())}
+
+            with patch("app.config.load_dotenv", return_value={}), patch(
+                "app.vision.reference_service.ensure_generation_references", side_effect=select_references,
+            ), patch.object(image_generation, "generate_detail_image", side_effect=finish_remaining) as generate:
+                result = pipeline_stages.generate_images(context)
+
+            self.assertEqual(generate.call_count, 3)
+            self.assertEqual(result.data["success_count"], 4)
+            self.assertEqual(len(set([first_calls[0], *resumed_keys])), 4)
 
     def test_oss_upload_uses_sha256_key_and_is_idempotent(self) -> None:
         """A repeated local image must resolve to one stable OSS object key."""

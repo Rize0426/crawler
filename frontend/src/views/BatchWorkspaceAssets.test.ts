@@ -41,7 +41,7 @@ function product(): ProductDraft {
     product_width: field<number>(), product_height: field<number>(), component_colors: [], size_template_id: field(), dangerous_goods_code: field<number>(),
     listing: { english_title: field(), bullet_points: Array.from({ length: 5 }, () => field()),
       description: field(), search_terms: field(), raw_text: '', source_lines: {} },
-    skus: [{ id: 'sku-1', sku: field('SKU-1'), spec_1: field(), spec_2: field(), spec_3: field(),
+    skus: [{ id: 'sku-1', sku: field('SKU-1'), sku_spec_name: field(), spec_1: field(), spec_2: field(), spec_3: field(),
       price: field<number>(), stock: field<number>(), image: field(), spec_image: field(), upload_sku_image: false }],
     assets: [image('original')], conflicts: [], last_error: null, form_data: {},
     created_at: '', updated_at: '', measurement_schema_version: 'mm-v1', generation_snapshot: {},
@@ -64,6 +64,8 @@ async function mountPage() {
     directives: { loading: {} },
     stubs: {
       ElTabs: passthrough, ElTabPane: passthrough, ElForm: passthrough, ElTooltip: passthrough,
+      ElCollapse: passthrough,
+      ElCollapseItem: { props: ['name'], template: '<section class="generated-product-results"><header><slot name="title" /></header><slot /></section>' },
       ElSegmented: true, ElAlert: true, ElTag: true, ElInputNumber: true, ElCheckbox: true,
       ElEmpty: true, ElTable: true, ElTableColumn: true, ElIcon: true, ElUpload: true, ElDialog: true,
       ElFormItem: { props: ['label'], template: '<label :data-label="label"><slot /></label>' },
@@ -155,7 +157,7 @@ describe('template result displays', () => {
     const links = wrapper.findAll('.result-actions a')
     expect(links[0].text()).toBe(label)
     expect(links[0].attributes('href')).toBe('/api/v1/batches/batch-1/result.xlsx')
-    expect(links).toHaveLength(template === 'amazon-us-v1' ? 2 : 1)
+    expect(links).toHaveLength(2)
     const group = wrapper.find('.generated-product-results')
     expect(group.find('.generated-product-heading h3').text()).toBe(server.products[0].title.value)
     expect(group.find('.generated-product-heading').text()).toContain(`已生成 ${count}/${count} 张`)
@@ -203,12 +205,14 @@ describe('single-product image actions', () => {
 
     const labels = wrapper.findAll('[data-label]').map((item) => item.attributes('data-label'))
     expect(labels).toEqual(expect.arrayContaining(['商品ID', '中文商品标题', '商品属性', 'SKU编码', 'SKU价格', 'SKU库存',
-      '商品长度（mm）', '商品宽度（mm）', '商品高度（mm）', '尺寸明细（04 图）']))
+      'SKU规格名称', '规格 1', '商品长度（mm）', '商品宽度（mm）', '商品高度（mm）', '尺寸明细（04 图）']))
     expect(labels).not.toEqual(expect.arrayContaining(['平台类目 ID', '品牌 ID', '重量（kg）', '英文标题']))
     expect(wrapper.text()).toContain('主图与详情图由六图流程自动填入')
     const attributes = wrapper.find<HTMLInputElement>('[data-label="商品属性"] input')
     expect(attributes.element.value).toBe('便携耐用；细节清晰')
     await attributes.setValue('耐磨；适合桌面摆放')
+    await wrapper.find<HTMLInputElement>('[data-label="SKU规格名称"] input').setValue('颜色')
+    await wrapper.find<HTMLInputElement>('[data-label="规格 1"] input').setValue('白色')
     const dimensions = wrapper.find<HTMLInputElement>('[data-label="尺寸明细（04 图）"] input')
     await dimensions.setValue('下方盒体：12cm × 12cm × 10cm')
     await wrapper.find('[data-label="商品高度（mm）"]').findComponent({ name: 'ElInputNumber' }).vm.$emit('update:modelValue', 140)
@@ -216,6 +220,8 @@ describe('single-product image actions', () => {
     await flushPromises()
     expect(server.products[0].form_data.attributes).toBe('耐磨；适合桌面摆放')
     expect(server.products[0].form_data.dimension_details).toBe('下方盒体：12cm × 12cm × 10cm')
+    expect(server.products[0].skus[0].sku_spec_name.value).toBe('颜色')
+    expect(server.products[0].skus[0].spec_1.value).toBe('白色')
     expect(server.products[0].product_height.value).toBe(140)
     expect(server.products[0].product_height.confirmed).toBe(true)
     await attributes.setValue('')
