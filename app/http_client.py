@@ -7,6 +7,7 @@ import math
 import mimetypes
 import time
 import uuid
+from http.client import IncompleteRead, RemoteDisconnected
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -85,7 +86,7 @@ def http_json(
                 f"HTTP {error.code} after {attempt + 1} attempt(s): {excerpt}",
                 status_code=error.code, retry_after=parsed_retry_after,
             ) from error
-        except (URLError, TimeoutError, ConnectionResetError, OSError) as error:
+        except (URLError, TimeoutError, OSError, IncompleteRead, RemoteDisconnected) as error:
             if attempt < retries:
                 time.sleep(min(2 ** (attempt + 1), 10))
                 continue
@@ -145,7 +146,7 @@ def http_multipart_json(
                 f"HTTP {error.code} after {attempt + 1} attempt(s): {excerpt}",
                 status_code=error.code, retry_after=parsed_retry_after,
             ) from error
-        except (URLError, TimeoutError, ConnectionResetError, OSError) as error:
+        except (URLError, TimeoutError, OSError, IncompleteRead, RemoteDisconnected) as error:
             if attempt < retries:
                 time.sleep(min(2 ** (attempt + 1), 10))
                 continue

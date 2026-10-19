@@ -475,6 +475,12 @@ def generate_images(context: PipelineContext) -> StageResult:
         from app.product_sources import source_route_for_language, source_route_for_source
         from app.vision.reference_service import ensure_generation_references
 
+        def report_progress(snapshot: dict[str, object]) -> None:
+            if current.cancel_check and current.cancel_check():
+                raise RuntimeError("任务已取消")
+            if current.progress_callback:
+                current.progress_callback(snapshot)
+
         product_copy = current.seed_listing_path.read_text(encoding="utf-8-sig").strip()
         facts = json.loads(current.product_facts_path.read_text(encoding="utf-8-sig"))
         # Web 批次使用当前确认表单快照；旧 CLI 无此键时才回退到 seed。
@@ -494,6 +500,7 @@ def generate_images(context: PipelineContext) -> StageResult:
         config = load_dotenv(Path(__file__).resolve().parents[2] / ".env")
         detail_options = detail_image_generation_options(route.source, current.image_text_language)
         external_reference_paths: list[Path] = []
+        report_progress({"state": "preparing_references", "progress": 2})
         if current.service_options.skip_images or current.service_options.offline:
             reference_paths = current.reference_images[:3]
         else:
@@ -522,6 +529,8 @@ def generate_images(context: PipelineContext) -> StageResult:
         references = [*current.seed_images[:1], *reference_paths]
         save_json(current.output_dir / "image_input_audit.json", {
             "main": str(current.seed_images[0].resolve()) if current.seed_images else None,
+            "request_images": [str(path.resolve()) for path in references],
+            "reference_role": "layout_only",
             "references": [str(path.resolve()) for path in reference_paths],
             "product_source": route.source.value,
             "image_text_language": current.image_text_language.value,
@@ -533,7 +542,11 @@ def generate_images(context: PipelineContext) -> StageResult:
         previous_results: dict[str, dict[str, Any]] = {}
         stage_key = idempotency_key(current, StepName.GENERATE_IMAGES)
         manifest_path = current.output_dir / "manifests" / "generate_images.json"
-        checkpoint_path = current.output_dir / "manifests" / "generate_images.checkpoint.json"
+        checkpoint_name = (
+            f"generate_images.{current.requested_image_slot}.checkpoint.json"
+            if current.requested_image_slot else "generate_images.checkpoint.json"
+        )
+        checkpoint_path = current.output_dir / "manifests" / checkpoint_name
         saved_path = checkpoint_path if checkpoint_path.is_file() else manifest_path
         if saved_path.is_file():
             try:
@@ -557,13 +570,39 @@ def generate_images(context: PipelineContext) -> StageResult:
         def checkpoint() -> None:
             save_json(checkpoint_path, {"idempotency_key": stage_key, "images": results})
 
-        for slot_spec in profile.slots:
+        def slot_progress(snapshot: dict[str, object], slot: str, completed: int) -> None:
+            slot_finished = snapshot.get("state") == "completed"
+            report_progress({
+                **snapshot,
+                "current_image_slot": slot,
+                "completed_image_slots": completed + (1 if slot_finished else 0),
+                "total_image_slots": profile.expected_count,
+                "progress": int((completed + (1 if slot_finished else 0)) * 100 / max(1, profile.expected_count)),
+            })
+
+        requested_slots = [
+            slot_spec for slot_spec in profile.slots
+            if current.requested_image_slot is None or slot_spec.slot == current.requested_image_slot
+        ]
+        if current.requested_image_slot and not requested_slots:
+            return {}, [ValidationIssue(
+                level=IssueLevel.ERROR, code="IMAGE_SLOT_MISSING",
+                message=f"图片策略中不存在槽位 {current.requested_image_slot}", product_id=current.product_id,
+            )]
+        for slot_spec in requested_slots:
             slot = slot_spec.slot
             request_key = hashlib.sha256(f"{stage_key}:{slot}".encode("utf-8")).hexdigest()
             previous = previous_results.get(slot)
             if previous and previous.get("ok") and previous.get("output") and Path(str(previous["output"])).is_file():
                 results.append(previous)
                 continue
+            report_progress({
+                "state": "generating",
+                "current_image_slot": slot,
+                "completed_image_slots": len(results),
+                "total_image_slots": profile.expected_count,
+                "progress": int(len(results) * 100 / max(1, profile.expected_count)),
+            })
             module = module_by_slot.get(slot)
             is_product_main = slot in {"00_product_main_plain", "00_product_main_text"}
             if is_product_main:
@@ -582,6 +621,8 @@ def generate_images(context: PipelineContext) -> StageResult:
                         config, prompt, current.output_dir / "images" / f"{slot}.jpg",
                         current.seed_images[0],
                         request_idempotency_key=request_key,
+                        progress_callback=lambda snapshot, slot=slot, completed=len(results): slot_progress(snapshot, slot, completed),
+                        cancel_check=current.cancel_check,
                     )
                 result["slot"] = slot
                 results.append(result)
@@ -628,6 +669,8 @@ def generate_images(context: PipelineContext) -> StageResult:
                     references,
                     external_reference_paths=external_reference_paths,
                     request_idempotency_key=request_key,
+                    progress_callback=lambda snapshot, slot=slot, completed=len(results): slot_progress(snapshot, slot, completed),
+                    cancel_check=current.cancel_check,
                     **detail_options,
                 )
             result["slot"] = slot
@@ -642,7 +685,8 @@ def generate_images(context: PipelineContext) -> StageResult:
                     product_id=current.product_id, field="assets",
                 ))
                 break
-        save_json(current.output_dir / "image_results.json", results)
+        if current.requested_image_slot is None:
+            save_json(current.output_dir / "image_results.json", results)
         return {
             "images": results,
             "success_count": sum(bool(item.get("ok")) for item in results),
@@ -651,6 +695,13 @@ def generate_images(context: PipelineContext) -> StageResult:
             "slots": [item.slot for item in profile.slots],
         }, issues
 
+    if context.requested_image_slot:
+        data, issues = handler(context)
+        status = StepStatus.FAILED if any(issue.level == IssueLevel.ERROR for issue in issues) else StepStatus.SUCCEEDED
+        return StageResult(
+            step=StepName.GENERATE_IMAGES, status=status,
+            idempotency_key=idempotency_key(context, StepName.GENERATE_IMAGES), data=data, issues=issues,
+        )
     return _run_stage(context, StepName.GENERATE_IMAGES, handler)
 
 

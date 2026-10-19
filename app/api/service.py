@@ -17,6 +17,7 @@ from app.domain.state_machine import aggregate_batch_status
 
 def product_from_record(record: ProductRecord) -> ProductDraft:
     draft = ProductDraft.model_validate(record.draft)
+    draft.stage_snapshot = dict(getattr(record, "stage_snapshot", None) or {})
     # 将已验证 OSS 地址注入响应快照，避免前端再次拼接本地路径。
     records = {item.id: item for item in getattr(record, "assets", [])}
     for asset in draft.assets:

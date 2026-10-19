@@ -5,18 +5,29 @@ from __future__ import annotations
 import base64
 import json
 import math
+import random
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 from io import BytesIO
+from http.client import IncompleteRead, RemoteDisconnected
 from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageFilter, ImageOps
 
 from app.domain.contracts import ImageTextLanguage
+from app.generation.rate_limit import (
+    ImageGenerationCancelled,
+    image_request_slot,
+    record_image_service_failure,
+    record_image_service_success,
+)
 from app.http_client import HttpRequestError, http_json, http_multipart_json
 from app.io_utils import atomic_output_path
 from app.product_sources.contracts import ProductSourceKind
+from app.vision.contracts import VisionRateLimited
 
 OUTPUT_SIZE = (1536, 864)
 REQUEST_SIZE = "1536x864"
@@ -31,7 +42,72 @@ ZH_DETAIL_OUTPUT_SIZE = (960, 1280)
 ZH_DETAIL_REQUEST_SIZE = "1024x1536"
 DETAIL_MAX_BYTES = 3 * 1024 * 1024
 IMAGE_TRANSIENT_RETRY_MAX_DELAY = 60.0
-IMAGE_EDIT_TIMEOUT_SECONDS = 300
+IMAGE_EDIT_TIMEOUT_SECONDS = 120
+IMAGE_QUALITY_VALUES = frozenset({"low", "medium", "high", "auto"})
+DEFAULT_IMAGE_RETRIES = 2
+MAX_IMAGE_RETRIES = 2
+IMAGE_PROGRESS_HEARTBEAT_SECONDS = 15
+
+
+def image_generation_timeout(config: dict[str, str]) -> int:
+    """Return a bounded read timeout so one stalled upstream call cannot block a worker for minutes."""
+
+    raw_value = config.get("AIHUB_IMAGE_TIMEOUT", str(IMAGE_EDIT_TIMEOUT_SECONDS))
+    try:
+        value = int(raw_value)
+    except (TypeError, ValueError):
+        value = IMAGE_EDIT_TIMEOUT_SECONDS
+    return max(15, min(value, 900))
+
+
+def image_generation_quality(config: dict[str, str]) -> str:
+    """Return a supported upstream quality, preserving high as the safe default."""
+
+    value = str(config.get("AIHUB_IMAGE_QUALITY", "high") or "high").strip().lower()
+    return value if value in IMAGE_QUALITY_VALUES else "high"
+
+
+def image_generation_retries(config: dict[str, str], retries: int | None = None) -> int:
+    """Return a bounded retry count for transient image transport failures."""
+
+    raw_value: object = config.get("AIHUB_IMAGE_RETRIES", str(DEFAULT_IMAGE_RETRIES)) if retries is None else retries
+    try:
+        value = int(raw_value)
+    except (TypeError, ValueError):
+        value = DEFAULT_IMAGE_RETRIES
+    return max(0, min(value, MAX_IMAGE_RETRIES))
+
+
+@contextmanager
+def _image_progress_heartbeat(
+    progress_callback: Any | None, attempt: int, max_attempts: int, request_started: threading.Event,
+):
+    """Keep UI progress fresh while a synchronous image request is blocked in network I/O."""
+
+    if progress_callback is None:
+        yield
+        return
+    stopped = threading.Event()
+    started = time.monotonic()
+
+    def heartbeat() -> None:
+        while not stopped.wait(IMAGE_PROGRESS_HEARTBEAT_SECONDS):
+            try:
+                progress_callback({
+                    "state": "requesting" if request_started.is_set() else "waiting_image_slot",
+                    "request_attempt": attempt, "max_attempts": max_attempts,
+                    "request_elapsed_seconds": int(time.monotonic() - started),
+                })
+            except Exception:
+                return
+
+    thread = threading.Thread(target=heartbeat, name="image-progress-heartbeat", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stopped.set()
+        thread.join(timeout=0.2)
 
 
 IMAGE_MODULE_FIELDS = (
@@ -151,7 +227,6 @@ def image_prompt(
     reference_instruction = ""
     if external_reference_count is not None:
         count = max(0, int(external_reference_count))
-        external_labels = "、".join(f"@图片{index}" for index in range(2, count + 2)) or "无"
         template_reference_labels = " 、 ".join(
             f"@图片{index}" for index in range(2, count + 2)
         ) or "无外部参考图"
@@ -160,8 +235,12 @@ def image_prompt(
             template_reference_labels,
         )
         reference_instruction = (
-            f"@图片1 是唯一商品外观依据。本次实际提供 {count} 张外部版式参考图（{external_labels}），仅参考排版与信息层级；"
-            f"不得复制参考图的商品、配件、文字或图标，不得假设或引用 @图片{count + 2} 及其后的图片。\n"
+            "【图像角色锁定，最高优先级】\n"
+            "@图片1 是目标商品，只有 @图片1 可以决定商品主体的品类、外形、轮廓、颜色、材质、结构、比例、部件、连接状态和可见细节。\n"
+            f"@图片2 至 @图片{count + 1} 是版式参考图，只允许提取布局、留白、文字层级、信息分区、配色关系和视觉节奏；"
+            "它们不是目标商品，不得从中复制或推断商品主体、颜色、材质、部件、灯光效果、包装、品牌、文字、图标或功能。\n"
+            "如果参考图与 @图片1 有任何冲突，完全忽略参考图中的冲突内容，只保留 @图片1 的商品，并按当前槽位合同重新排版。"
+            "不得把参考图中的商品替换、叠加、拼接或嫁接到 @图片1 上。\n"
         )
     _slot, contract = _module_contract(module_brief)
     colors = [str(color).strip() for color in (component_colors or []) if str(color).strip()]
@@ -321,7 +400,7 @@ def build_image_payload(
             "type": "image_generation",
             "model": config.get("AIHUB_IMAGE_MODEL", ""),
             "action": "generate",
-            "quality": "high",
+            "quality": image_generation_quality(config),
             "size": request_size,
         }],
     }
@@ -332,7 +411,7 @@ def _generate_image_from_references(
     prompt: str,
     output: Path,
     reference_paths: list[Path],
-    retries: int,
+    retries: int | None,
     *,
     reference_mode: str,
     white_padding: bool = False,
@@ -340,8 +419,10 @@ def _generate_image_from_references(
     request_size: str = REQUEST_SIZE,
     max_output_bytes: int | None = None,
     request_idempotency_key: str | None = None,
+    progress_callback: Any | None = None,
+    cancel_check: Any | None = None,
 ) -> dict[str, Any]:
-    """执行一次带图生图轮次；每轮失败后最多自动重试一次。"""
+    """执行一次带图生图轮次，并对瞬时网络故障进行有限重试。"""
 
     base_url = config.get("AIHUB_IMAGE_BASE_URL", config.get("AIHUB_BASE_URL", "")).rstrip("/")
     api_key = config.get("AIHUB_IMAGE_API_KEY", config.get("AIHUB_API_KEY", ""))
@@ -349,7 +430,7 @@ def _generate_image_from_references(
     image_model = config.get("AIHUB_IMAGE_MODEL", "")
     if not reference_paths or not all(path.is_file() for path in reference_paths):
         return {"ok": False, "error": "生图输入图片文件缺失，禁止发起请求", "attempts": 0}
-    retries = max(0, min(int(retries), 1))
+    retries = image_generation_retries(config, retries)
     if not all((base_url, api_key, text_model, image_model)):
         return {"ok": False, "error": "Incomplete AIHUB text/image configuration"}
 
@@ -383,54 +464,90 @@ def _generate_image_from_references(
         return image.width, image.height, output.stat().st_size
 
     endpoint = "/images/edits" if config.get("AIHUB_IMAGE_BASE_URL") else "/responses"
+    timeout_seconds = image_generation_timeout(config)
     # worker 重启与本轮自动重试复用同一幂等键；未提供时保留独立调用的随机键行为。
     idempotency_key = request_idempotency_key or uuid.uuid4().hex
     last_error = ""
     last_error_code = "IMAGE_GENERATION_REQUEST_FAILED"
     for attempt in range(1, retries + 2):
         try:
-            if endpoint == "/images/edits":
-                response = http_multipart_json(
-                    f"{base_url}/images/edits",
-                    fields={
-                        "model": image_model, "prompt": prompt, "quality": "high",
-                        "size": request_size, "response_format": "b64_json",
-                    },
-                    files=[("image[]", path) for path in reference_paths],
-                    api_key=api_key, timeout=IMAGE_EDIT_TIMEOUT_SECONDS, retries=0,
-                    idempotency_key=idempotency_key,
-                )
-                data = response.get("data") or []
-                encoded = data[0].get("b64_json", "") if data and isinstance(data[0], dict) else ""
-                if not encoded:
-                    raise RuntimeError("Images Edits response did not contain data[0].b64_json")
-            else:
-                response = http_json(
-                    f"{base_url}/responses",
-                    payload=build_image_payload(config, prompt, reference_paths, request_size),
-                    api_key=api_key, timeout=300, retries=0,
-                    idempotency_key=idempotency_key,
-                )
-                call = next((item for item in response.get("output", []) if item.get("type") == "image_generation_call"), None)
-                encoded = call.get("result", "") if isinstance(call, dict) else ""
-                if not encoded:
-                    output_types = [item.get("type") for item in response.get("output", [])]
-                    raise RuntimeError(f"No image_generation_call result; output types={output_types}")
+            if cancel_check and cancel_check():
+                raise ImageGenerationCancelled("图片任务已取消")
+            if progress_callback:
+                progress_callback({"state": "waiting_image_slot", "request_attempt": attempt, "max_attempts": retries + 1})
+            request_started = threading.Event()
+            with _image_progress_heartbeat(progress_callback, attempt, retries + 1, request_started):
+                if endpoint == "/images/edits":
+                    with image_request_slot(timeout=timeout_seconds, cancel_check=cancel_check):
+                        request_started.set()
+                        if progress_callback:
+                            progress_callback({"state": "requesting", "request_attempt": attempt, "max_attempts": retries + 1})
+                        response = http_multipart_json(
+                            f"{base_url}/images/edits",
+                            fields={
+                                "model": image_model, "prompt": prompt,
+                                "quality": image_generation_quality(config),
+                                "size": request_size, "response_format": "b64_json",
+                            },
+                            files=[("image[]", path) for path in reference_paths],
+                            api_key=api_key, timeout=timeout_seconds, retries=0,
+                            idempotency_key=idempotency_key,
+                        )
+                    data = response.get("data") or []
+                    encoded = data[0].get("b64_json", "") if data and isinstance(data[0], dict) else ""
+                    if not encoded:
+                        raise RuntimeError("Images Edits response did not contain data[0].b64_json")
+                else:
+                    with image_request_slot(timeout=timeout_seconds, cancel_check=cancel_check):
+                        request_started.set()
+                        if progress_callback:
+                            progress_callback({"state": "requesting", "request_attempt": attempt, "max_attempts": retries + 1})
+                        response = http_json(
+                            f"{base_url}/responses",
+                            payload=build_image_payload(config, prompt, reference_paths, request_size),
+                            api_key=api_key, timeout=timeout_seconds, retries=0,
+                            idempotency_key=idempotency_key,
+                        )
+                    call = next((item for item in response.get("output", []) if item.get("type") == "image_generation_call"), None)
+                    encoded = call.get("result", "") if isinstance(call, dict) else ""
+                    if not encoded:
+                        output_types = [item.get("type") for item in response.get("output", [])]
+                        raise RuntimeError(f"No image_generation_call result; output types={output_types}")
             width, height, file_size_bytes = save_encoded(encoded)
+            record_image_service_success()
+            if progress_callback:
+                progress_callback({"state": "completed", "request_attempt": attempt, "progress": 100})
             return {
                 "ok": True, "route": endpoint, "reference_mode": reference_mode,
                 "image_model": image_model, "output": str(output.resolve()), "width": width,
                 "height": height, "file_size_bytes": file_size_bytes, "attempts": attempt,
             }
+        except (VisionRateLimited, ImageGenerationCancelled):
+            raise
         except Exception as error:
             last_error_code, last_error = _image_request_error(error, endpoint, image_model)
+            if _is_transient_image_error(error):
+                record_image_service_failure()
+            if progress_callback:
+                progress_callback({
+                    "state": "retrying" if attempt < retries + 1 and _is_transient_image_error(error) else "failed",
+                    "request_attempt": attempt, "max_attempts": retries + 1,
+                    "last_error": str(error)[:500],
+                })
             print(f"[!] 图片生成失败 ({attempt}/{retries + 1}): {last_error[:200]}")
             if attempt >= retries + 1 or not _is_transient_image_error(error):
                 break
-            # 本层统一控制“首次请求 + 一次重试”；HTTP 适配器保持 retries=0，避免请求次数被放大。
+            # 本层统一控制有限重试；HTTP 适配器保持 retries=0，避免请求次数被放大。
             delay = _image_retry_delay(error, attempt)
             print(f"[!] 图片服务暂时不可用，将等待 {delay:g} 秒后重试", flush=True)
-            time.sleep(delay)
+            if cancel_check is None:
+                time.sleep(delay)
+            else:
+                deadline = time.monotonic() + delay
+                while time.monotonic() < deadline:
+                    if cancel_check():
+                        raise ImageGenerationCancelled("图片任务已取消")
+                    time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
     return {
         "ok": False,
         "orchestrator_model": text_model,
@@ -462,7 +579,7 @@ def _is_transient_image_error(error: BaseException) -> bool:
     if isinstance(error, HttpRequestError):
         status = error.status_code
         return status is None or status == 429 or 500 <= status < 600
-    return isinstance(error, (TimeoutError, ConnectionError, OSError))
+    return isinstance(error, (TimeoutError, ConnectionError, OSError, IncompleteRead, RemoteDisconnected))
 
 
 def _image_retry_delay(error: BaseException, attempt: int) -> float:
@@ -477,37 +594,44 @@ def _image_retry_delay(error: BaseException, attempt: int) -> float:
         except (TypeError, ValueError):
             pass
     # 第一次失败默认等待 5 秒，后续轮次继续加倍但不超过 60 秒。
-    return min(5.0 * (2 ** max(0, attempt - 1)), IMAGE_TRANSIENT_RETRY_MAX_DELAY)
+    base_delay = min(5.0 * (2 ** max(0, attempt - 1)), IMAGE_TRANSIENT_RETRY_MAX_DELAY)
+    return min(base_delay * random.uniform(0.8, 1.2), IMAGE_TRANSIENT_RETRY_MAX_DELAY)
 
 
 def generate_detail_image(
-    config: dict[str, str], prompt: str, output: Path, reference_paths: list[Path], retries: int = 1,
+    config: dict[str, str], prompt: str, output: Path, reference_paths: list[Path], retries: int | None = None,
     *, external_reference_paths: list[Path] | None = None,
     output_size: tuple[int, int] = OUTPUT_SIZE,
     request_size: str = REQUEST_SIZE,
     max_output_bytes: int | None = None,
     request_idempotency_key: str | None = None,
+    progress_callback: Any | None = None,
+    cancel_check: Any | None = None,
 ) -> dict[str, Any]:
-    """只用输入图和外部参考图生成详情图，并保留外部参考图门禁。"""
+    """上传用户主图和版式参考图；通过图像角色锁定避免参考商品污染主体。"""
 
     external_paths = list(external_reference_paths or [])
     if not external_paths:
         return {"ok": False, "error": "缺少有效参考图，禁止发起生图请求", "attempts": 0}
     if not all(path.is_file() for path in external_paths):
         return {"ok": False, "error": "外部商品参考图文件缺失，禁止发起生图请求", "attempts": 0}
-    if not all(path in reference_paths for path in external_paths):
-        return {"ok": False, "error": "外部商品参考图未包含在生图请求中", "attempts": 0}
+    input_image = reference_paths[0] if reference_paths else None
+    if input_image is None or input_image in external_paths or not input_image.is_file():
+        return {"ok": False, "error": "缺少用户输入主图，禁止发起详情图请求", "attempts": 0}
+    request_images = [input_image, *external_paths]
     return _generate_image_from_references(
         config,
         prompt,
         output,
-        reference_paths,
+        request_images,
         retries,
-        reference_mode="external_reference_edit",
+        reference_mode="input_main_plus_layout_references",
         output_size=output_size,
         request_size=request_size,
         max_output_bytes=max_output_bytes,
         request_idempotency_key=request_idempotency_key,
+        progress_callback=progress_callback,
+        cancel_check=cancel_check,
     )
 
 
@@ -516,8 +640,10 @@ def generate_product_main_image(
     prompt: str,
     output: Path,
     input_image: Path,
-    retries: int = 1,
+    retries: int | None = None,
     request_idempotency_key: str | None = None,
+    progress_callback: Any | None = None,
+    cancel_check: Any | None = None,
 ) -> dict[str, Any]:
     """仅使用用户输入白底图生成商品主图，接口不接受外部参考图列表。"""
 
@@ -535,4 +661,6 @@ def generate_product_main_image(
         request_size=PRODUCT_MAIN_REQUEST_SIZE,
         max_output_bytes=PRODUCT_MAIN_MAX_BYTES,
         request_idempotency_key=request_idempotency_key,
+        progress_callback=progress_callback,
+        cancel_check=cancel_check,
     )

@@ -424,7 +424,7 @@ def run(args: argparse.Namespace, context: PipelineContext | None = None) -> int
         save_json(output_dir / f"{slot}.response.json", result)
         if not result.get("ok") and not result.get("skipped"):
             issues.append({"stage": f"image:{slot}", "error": result.get("error", "unknown image error")})
-            raise RuntimeError(f"图片槽位 {slot} 重试一次后仍失败，流水线中止：{result.get('error', '')}")
+            raise RuntimeError(f"图片槽位 {slot} 网络重试耗尽后仍失败，流水线中止：{result.get('error', '')}")
 
     facts = load_product_facts(pipeline_context.product_facts_path)
     print("[6/8] 上传商品图片到阿里云 OSS", flush=True)

@@ -4,6 +4,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field
 
 
 class Settings(BaseSettings):
@@ -21,6 +22,10 @@ class Settings(BaseSettings):
     max_upload_bytes: int = 100 * 1024 * 1024
     max_image_pixels: int = 40_000_000
     vision_concurrency: int = 2
+    image_generation_concurrency: int = Field(default=1, ge=1, le=32)
+    image_generation_timeout: int = Field(default=120, ge=15, le=900)
+    image_circuit_failure_threshold: int = Field(default=3, ge=1, le=20)
+    image_circuit_cooldown_seconds: int = Field(default=60, ge=5, le=3600)
     vision_slot_ttl_seconds: int = 300
     max_rate_limit_retries: int = 12
 

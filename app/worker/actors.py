@@ -17,14 +17,14 @@ import time
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import dramatiq
 from dramatiq.middleware.time_limit import TimeLimitExceeded
 from sqlalchemy import delete, select, text
 
 from app.db.models import (
-    ArtifactRecord, AssetRecord, BatchRecord, ImportRecord, JobAttemptRecord,
+    ArtifactRecord, AssetRecord, BatchRecord, ImageGenerationTaskRecord, ImportRecord, JobAttemptRecord,
     PipelineStepRecord, ProductRecord, SingleImageJobRecord, ValidationIssueRecord,
 )
 from app.db.session import SessionLocal
@@ -45,7 +45,7 @@ from app.importers import (
 from app.importers.service import import_content_sha256
 from app.importers.listing import parse_listing_text
 from app.importers.vision import analyze_product_images
-from app.io_utils import atomic_write_text
+from app.io_utils import atomic_write_text, save_json
 from app.paths import ROOT
 from app.export.copy_adapter import adapt_listing_for_template
 from app.export.templates import get_platform_template
@@ -53,6 +53,7 @@ from app.pipeline.context import context_from_product
 from app.pipeline.stages import collect_candidates, export_product, generate_copy, generate_images, rank_candidates, upload_assets
 from app.settings import get_settings
 from app.worker.broker import broker  # noqa: F401  导入即完成 broker 注册
+from app.worker.dispatch import dispatch_queued_product
 from app.vision.contracts import ExternalReferenceUnavailable, VisionRateLimited
 
 
@@ -896,20 +897,69 @@ def finalize_batch_if_terminal(db, batch_id: UUID) -> bool:
     return True
 
 
+def _use_retry_budget(product: ProductRecord, kind: str, maximum_retries: int) -> bool:
+    state = dict(product.retry_state or {})
+    state[kind] = int(state.get(kind, 0)) + 1
+    product.retry_state = state
+    return state[kind] <= maximum_retries
+
+
+def _dispatch_image_generation_tasks(db, product, step, attempt_record, context) -> None:
+    """Persist one durable task per configured image slot before publishing any message."""
+
+    from app.generation.profiles import image_profile
+
+    profile = image_profile(context.template_key, context.image_text_language)
+    existing = {
+        item.slot: item for item in db.scalars(select(ImageGenerationTaskRecord).where(
+            ImageGenerationTaskRecord.step_id == step.id,
+        )).all()
+    }
+    ordered_tasks: list[ImageGenerationTaskRecord] = []
+    for position, slot_spec in enumerate(profile.slots):
+        task = existing.get(slot_spec.slot)
+        if task is None:
+            task = ImageGenerationTaskRecord(
+                product_id=product.id, step_id=step.id, slot=slot_spec.slot,
+                position=position, status="blocked",
+            )
+            db.add(task)
+            db.flush()
+        elif task.status != "succeeded":
+            task.status = "blocked"
+            task.dispatch_token = None
+            task.error_message = None
+        ordered_tasks.append(task)
+    dispatches: list[tuple[str, str]] = []
+    next_task = next((item for item in ordered_tasks if item.status != "succeeded"), None)
+    if next_task is not None:
+        next_task.status = "queued"
+        next_task.dispatch_token = uuid4().hex
+        dispatches.append((str(next_task.id), next_task.dispatch_token))
+    attempt_record.status = "waiting_children"
+    attempt_record.lease_expires_at = None
+    product.stage_snapshot = {
+        **(getattr(product, "stage_snapshot", None) or {}),
+        "stage": "generate_images", "state": "queued_slots", "progress": 0,
+        "completed_image_slots": sum(item.status == "succeeded" for item in existing.values()),
+        "total_image_slots": profile.expected_count, "updated_at": _utc_now().isoformat(),
+    }
+    db.commit()
+    for task_id, token in dispatches:
+        run_image_generation_slot.send(task_id, token)
+
+
 @dramatiq.actor(
-    queue_name="pipeline", max_retries=3, min_backoff=5000, max_backoff=60000,
+    queue_name="pipeline", max_retries=0, min_backoff=5000, max_backoff=60000,
     throws=(PermanentPipelineError,),
     time_limit=90 * 60 * 1000,
 )
-def run_product(product_id: str) -> None:
+def run_product(product_id: str, dispatch_token: str | None = None) -> None:
     """按阶段推进单个商品；成功记录存在时直接复用。"""
 
     with SessionLocal() as db, ExitStack() as lock_stack:
         product = db.get(ProductRecord, UUID(product_id))
-        if not product or product.status in {ProductStatus.COMPLETED.value, ProductStatus.CANCELLED.value}:
-            if product is not None:
-                finalize_batch_if_terminal(db, product.batch_id)
-                db.commit()
+        if not product or product.status != ProductStatus.QUEUED.value or not dispatch_token:
             return
         batch = db.get(BatchRecord, product.batch_id)
         batch_id = product.batch_id
@@ -937,6 +987,12 @@ def run_product(product_id: str) -> None:
 
         # 显式返回/异常分支会提前释放；兜底回调覆盖提交或状态回写本身失败的情况。
         lock_stack.callback(release_product_lock)
+
+        product, batch = _lock_pipeline_records(db, product.id, batch_id)
+        if product is None or product.status != ProductStatus.QUEUED.value or product.dispatch_token != dispatch_token:
+            return
+        product.dispatch_token = None
+        product.dispatch_expires_at = None
 
         def refresh_locked_records() -> bool:
             nonlocal product, batch
@@ -1003,9 +1059,20 @@ def run_product(product_id: str) -> None:
                 step.status = "running"
                 step.attempt += 1
                 step.started_at = _utc_now()
+                step.finished_at = None
+                step.duration_seconds = None
+                step.error_code = None
+                step.error_message = None
                 product.status = product_status.value
+                product.stage_snapshot = {
+                    **(getattr(product, "stage_snapshot", None) or {}),
+                    "stage": stage_name,
+                    "progress": 0,
+                    "updated_at": _utc_now().isoformat(),
+                }
                 draft = ProductDraft.model_validate(product.draft)
                 draft.status = product_status
+                draft.last_error = None
                 product.draft = draft.model_dump(mode="json")
                 if batch:
                     # 阶段启动即更新批次为 running，前端轮询/SSE 可立即展示真实进度。
@@ -1017,6 +1084,21 @@ def run_product(product_id: str) -> None:
 
                 # 阶段状态在外部调用前后分开提交，进程中断后恢复扫描可以识别孤儿 running。
                 current_draft = ProductDraft.model_validate(product.draft)
+                def cancellation_requested() -> bool:
+                    status = db.scalar(select(ProductRecord.status).where(ProductRecord.id == product.id))
+                    return status == ProductStatus.CANCELLED.value
+
+                def report_progress(snapshot: dict[str, object]) -> None:
+                    if cancellation_requested():
+                        raise RuntimeError("任务已取消")
+                    product.stage_snapshot = {
+                        **(getattr(product, "stage_snapshot", None) or {}),
+                        **snapshot,
+                        "stage": stage_name,
+                        "updated_at": _utc_now().isoformat(),
+                    }
+                    db.commit()
+
                 context = context_from_product(
                     current_draft,
                     get_settings().storage_root / "batches" / str(product.batch_id) / "pipeline" / "products" / str(product.id),
@@ -1024,7 +1106,13 @@ def run_product(product_id: str) -> None:
                     product_source=product_source,
                     image_text_language=image_text_language,
                     template_key=template_key,
+                    progress_callback=report_progress if stage_name == "generate_images" else None,
+                    cancel_check=cancellation_requested if stage_name == "generate_images" else None,
                 )
+                if stage_name == "generate_images" and db.bind and db.bind.dialect.name == "postgresql":
+                    _dispatch_image_generation_tasks(db, product, step, attempt_record, context)
+                    release_product_lock()
+                    return
                 result = _STAGE_HANDLERS[stage_name](context)
                 # 外部调用期间可能收到取消。重新按固定顺序加行锁后再写阶段结果，
                 # 保证取消快照不会被进入外部调用前的旧 draft 覆盖。
@@ -1037,12 +1125,21 @@ def run_product(product_id: str) -> None:
                     messages = "; ".join(issue.message for issue in result.issues) or "阶段执行失败"
                     permanent_codes = {
                         "TOP10_INCOMPLETE", "INPUT_FILE_MISSING", "INVALID_IMAGE",
-                        "IMAGE_GENERATION_FAILED", "IMAGE_MODEL_UNAVAILABLE",
+                        "IMAGE_GENERATION_FAILED", "IMAGE_MODEL_UNAVAILABLE", "IMAGE_GENERATION_REQUEST_FAILED",
                     }
                     error_type = PermanentPipelineError if any(issue.code in permanent_codes for issue in result.issues) else RuntimeError
                     raise error_type(messages)
                 _apply_stage_data(db, product, stage_name, result.data)
+                if stage_name == "generate_images":
+                    product.stage_snapshot = {
+                        **(getattr(product, "stage_snapshot", None) or {}),
+                        "stage": stage_name, "progress": 100,
+                        "current_image_slot": None,
+                        "state": "completed", "updated_at": _utc_now().isoformat(),
+                    }
                 step.status = "succeeded"
+                step.error_code = None
+                step.error_message = None
                 step.finished_at = _utc_now()
                 step.duration_seconds = (step.finished_at - step.started_at).total_seconds()
                 attempt_record.status = "succeeded"
@@ -1067,9 +1164,11 @@ def run_product(product_id: str) -> None:
                 attempt_record.status = "failed"
                 attempt_record.lease_expires_at = None
                 attempt_record.error = {"type": "PIPELINE_WORKER_TIME_LIMIT", "message": message}
-            product.status = ProductStatus.QUEUED.value
+            retry_allowed = _use_retry_budget(product, "pipeline", 3)
+            product.status = ProductStatus.QUEUED.value if retry_allowed else ProductStatus.FAILED.value
+            product.dispatch_expires_at = _utc_now() + timedelta(seconds=60) if retry_allowed else None
             draft = ProductDraft.model_validate(product.draft)
-            draft.status = ProductStatus.QUEUED
+            draft.status = ProductStatus(product.status)
             draft.last_error = message
             product.draft = draft.model_dump(mode="json")
             if batch:
@@ -1077,9 +1176,9 @@ def run_product(product_id: str) -> None:
                     select(ProductRecord.status).where(ProductRecord.batch_id == batch.id)
                 ).all()]
                 batch.status = aggregate_batch_status(statuses).value
-            db.commit()
+            commit_terminal_state()
             release_product_lock()
-            raise
+            return
         except VisionRateLimited as error:
             # 限流不能让商品变成永久失败；下次 worker 扫描会从当前阶段恢复。
             if refresh_locked_records():
@@ -1088,7 +1187,7 @@ def run_product(product_id: str) -> None:
                 db.commit()
                 release_product_lock()
                 return
-            if step is not None and step.attempt >= max(1, get_settings().max_rate_limit_retries):
+            if not _use_retry_budget(product, "rate_limit", max(1, get_settings().max_rate_limit_retries) - 1):
                 step.status = "failed"
                 step.error_code = "VISION_RATE_LIMIT_EXHAUSTED"
                 step.error_message = "视觉服务限流重试次数已耗尽"
@@ -1142,7 +1241,8 @@ def run_product(product_id: str) -> None:
                 db.commit()
                 release_product_lock()
                 return
-            if step is not None and attempt_record is not None and step.name == "generate_images" and step.attempt < 2:
+            retry_allowed = _use_retry_budget(product, "external_reference", 1)
+            if step is not None and attempt_record is not None and step.name == "generate_images" and retry_allowed:
                 retry_at = _utc_now() + timedelta(seconds=60)
                 step.status = "pending"
                 step.error_code = error.code
@@ -1204,9 +1304,13 @@ def run_product(product_id: str) -> None:
                 attempt_record.status = "failed"
                 attempt_record.lease_expires_at = None
                 attempt_record.error = {"type": type(error).__name__, "message": str(error)[:1000]}
-            product.status = ProductStatus.FAILED.value
+            retry_allowed = not isinstance(error, PermanentPipelineError) and _use_retry_budget(product, "pipeline", 3)
+            product.status = ProductStatus.QUEUED.value if retry_allowed else ProductStatus.FAILED.value
+            product.dispatch_expires_at = _utc_now() + timedelta(
+                seconds=min(5 * (2 ** (product.retry_state.get("pipeline", 1) - 1)), 60),
+            ) if retry_allowed else None
             draft = ProductDraft.model_validate(product.draft)
-            draft.status = ProductStatus.FAILED
+            draft.status = ProductStatus(product.status)
             draft.last_error = str(error)[:1000]
             product.draft = draft.model_dump(mode="json")
             if batch:
@@ -1217,7 +1321,7 @@ def run_product(product_id: str) -> None:
                 batch.status = aggregate_batch_status(statuses).value
             commit_terminal_state()
             release_product_lock()
-            raise
+            return
 
         # 最终状态与批次导出也在批次锁内串行，避免最后两个商品同时导出和重复登记产物。
         if refresh_locked_records():
@@ -1232,6 +1336,260 @@ def run_product(product_id: str) -> None:
             product.draft = draft.model_dump(mode="json")
         commit_terminal_state()
         release_product_lock()
+
+
+def _lock_image_task_records(db, task_id: UUID):
+    """Lock batch, product, parent step and slot task in the same global order as cancellation."""
+
+    task_hint = db.get(ImageGenerationTaskRecord, task_id)
+    if task_hint is None:
+        return None, None, None, None
+    product_hint = db.get(ProductRecord, task_hint.product_id)
+    if product_hint is None:
+        return None, None, None, None
+    batch_id = product_hint.batch_id
+    step_id = task_hint.step_id
+    product_id = task_hint.product_id
+    db.rollback()
+    batch = db.scalar(select(BatchRecord).where(BatchRecord.id == batch_id).with_for_update())
+    product = db.scalar(select(ProductRecord).where(ProductRecord.id == product_id).with_for_update())
+    step = db.scalar(select(PipelineStepRecord).where(PipelineStepRecord.id == step_id).with_for_update())
+    task = db.scalar(select(ImageGenerationTaskRecord).where(
+        ImageGenerationTaskRecord.id == task_id,
+    ).with_for_update())
+    return batch, product, step, task
+
+
+def _image_task_progress(task_id: UUID, snapshot: dict[str, object]) -> None:
+    """Write slot progress in a short transaction so SSE can observe long HTTP calls."""
+
+    with SessionLocal() as db:
+        _batch, product, _step, task = _lock_image_task_records(db, task_id)
+        if task is None or task.status == "cancelled":
+            from app.generation.rate_limit import ImageGenerationCancelled
+
+            raise ImageGenerationCancelled("任务已取消")
+        if product is None or product.status == ProductStatus.CANCELLED.value:
+            from app.generation.rate_limit import ImageGenerationCancelled
+
+            raise ImageGenerationCancelled("任务已取消")
+        slot_tasks = db.scalars(select(ImageGenerationTaskRecord).where(
+            ImageGenerationTaskRecord.step_id == task.step_id,
+        )).all()
+        completed = sum(item.status == "succeeded" for item in slot_tasks)
+        if snapshot.get("state") == "completed" and task.status != "succeeded":
+            completed += 1
+        total = len(slot_tasks)
+        now = _utc_now()
+        task.updated_at = now
+        product.stage_snapshot = {
+            **(product.stage_snapshot or {}), **snapshot,
+            "stage": "generate_images", "current_image_slot": task.slot,
+            "completed_image_slots": completed, "total_image_slots": total,
+            "progress": int(completed * 100 / max(1, total)),
+            "updated_at": now.isoformat(),
+        }
+        db.commit()
+
+
+def _image_task_cancelled(task_id: UUID) -> bool:
+    with SessionLocal() as db:
+        task = db.get(ImageGenerationTaskRecord, task_id)
+        if task is None or task.status == "cancelled":
+            return True
+        product = db.get(ProductRecord, task.product_id)
+        return product is None or product.status == ProductStatus.CANCELLED.value
+
+
+def _finish_image_generation_stage(db, product, step, tasks) -> bool:
+    """Finalize the parent stage once every independently queued slot is terminal."""
+
+    terminal = {"succeeded", "failed", "cancelled"}
+    if any(task.status not in terminal for task in tasks):
+        return False
+    attempt = db.scalar(select(JobAttemptRecord).where(
+        JobAttemptRecord.step_id == step.id,
+        JobAttemptRecord.attempt == step.attempt,
+    ).with_for_update())
+    if product.status == ProductStatus.CANCELLED.value:
+        _finish_cancelled_stage(db, step, attempt)
+        return False
+    failed = [task for task in tasks if task.status != "succeeded"]
+    now = _utc_now()
+    if failed:
+        message = next((task.error_message for task in failed if task.error_message), "图片槽位生成失败")
+        step.status = "failed"
+        step.finished_at = now
+        step.duration_seconds = (now - step.started_at).total_seconds() if step.started_at else None
+        step.error_code = "IMAGE_GENERATION_REQUEST_FAILED"
+        step.error_message = message[:1000]
+        if attempt is not None:
+            attempt.status = "failed"
+            attempt.error = {"type": step.error_code, "message": step.error_message}
+            attempt.lease_expires_at = None
+        product.status = ProductStatus.FAILED.value
+        draft = ProductDraft.model_validate(product.draft)
+        draft.status = ProductStatus.FAILED
+        draft.last_error = step.error_message
+        product.draft = draft.model_dump(mode="json")
+        product.stage_snapshot = {
+            **(product.stage_snapshot or {}), "state": "failed",
+            "last_error": step.error_message, "updated_at": now.isoformat(),
+        }
+        db.flush()
+        finalize_batch_if_terminal(db, product.batch_id)
+        return False
+
+    ordered = sorted(tasks, key=lambda item: item.position)
+    images = [dict(task.result or {}) for task in ordered]
+    from app.generation.profiles import image_profile
+
+    draft = ProductDraft.model_validate(product.draft)
+    batch = db.get(BatchRecord, product.batch_id)
+    language = ImageTextLanguage(batch.image_text_language if batch else "en")
+    profile = image_profile(batch.template_key if batch else "amazon-us-v1", language)
+    data = {
+        "images": images, "success_count": len(images), "expected_count": profile.expected_count,
+        "image_strategy": profile.version, "slots": [item.slot for item in profile.slots],
+    }
+    output_dir = get_settings().storage_root / "batches" / str(product.batch_id) / "pipeline" / "products" / str(product.id)
+    save_json(output_dir / "image_results.json", images)
+    save_json(output_dir / "manifests" / "generate_images.json", {
+        "step": "generate_images", "status": "succeeded", "idempotency_key": step.idempotency_key,
+        "data": data, "issues": [], "reused": False,
+    })
+    _apply_stage_data(db, product, "generate_images", data)
+    step.status = "succeeded"
+    step.finished_at = now
+    step.duration_seconds = (now - step.started_at).total_seconds() if step.started_at else None
+    step.error_code = None
+    step.error_message = None
+    if attempt is not None:
+        attempt.status = "succeeded"
+        attempt.error = None
+        attempt.lease_expires_at = None
+    product.status = ProductStatus.QUEUED.value
+    draft = ProductDraft.model_validate(product.draft)
+    draft.status = ProductStatus.QUEUED
+    draft.last_error = None
+    product.draft = draft.model_dump(mode="json")
+    product.dispatch_token = None
+    product.dispatch_expires_at = None
+    product.stage_snapshot = {
+        **(product.stage_snapshot or {}), "state": "completed", "progress": 100,
+        "current_image_slot": None, "completed_image_slots": len(images),
+        "total_image_slots": len(images), "updated_at": now.isoformat(),
+    }
+    return True
+
+
+@dramatiq.actor(queue_name="image-generation", max_retries=0, time_limit=20 * 60 * 1000)
+def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
+    """Generate one image slot and let the last terminal slot resume its product pipeline."""
+
+    identifier = UUID(task_id)
+    resume_product_id: UUID | None = None
+    retry: tuple[str, int] | None = None
+    with SessionLocal() as db:
+        batch, product, step, task = _lock_image_task_records(db, identifier)
+        if task is None or task.status != "queued" or task.dispatch_token != dispatch_token:
+            return
+        if product is None or step is None or product.status == ProductStatus.CANCELLED.value:
+            task.status = "cancelled"
+            db.commit()
+            return
+        task.status = "waiting_slot"
+        task.attempt += 1
+        product.stage_snapshot = {
+            **(product.stage_snapshot or {}), "stage": "generate_images", "state": "starting",
+            "current_image_slot": task.slot, "updated_at": _utc_now().isoformat(),
+        }
+        draft = ProductDraft.model_validate(product.draft)
+        context = context_from_product(
+            draft,
+            get_settings().storage_root / "batches" / str(product.batch_id) / "pipeline" / "products" / str(product.id),
+            config_version=step.config_version,
+            product_source=getattr(batch, "product_source", "amazon") if batch else "amazon",
+            image_text_language=batch.image_text_language if batch else "en",
+            template_key=batch.template_key if batch else "amazon-us-v1",
+            progress_callback=lambda snapshot: _image_task_progress(identifier, snapshot),
+            cancel_check=lambda: _image_task_cancelled(identifier),
+            requested_image_slot=task.slot,
+        )
+        db.commit()
+        try:
+            from app.generation.rate_limit import product_image_generation_lock
+
+            with product_image_generation_lock(
+                str(product.id), cancel_check=context.cancel_check,
+            ):
+                batch, product, step, task = _lock_image_task_records(db, identifier)
+                if task is None or product is None or step is None or task.status == "cancelled" or product.status == ProductStatus.CANCELLED.value:
+                    return
+                task.status = "running"
+                db.commit()
+                result = generate_images(context)
+        except VisionRateLimited as error:
+            batch, product, step, task = _lock_image_task_records(db, identifier)
+            if task is None or product is None or step is None:
+                return
+            if task.status != "cancelled" and task.attempt < get_settings().max_rate_limit_retries:
+                task.status = "queued"
+                task.dispatch_token = uuid4().hex
+                task.error_message = str(error)[:1000]
+                retry = (task.dispatch_token, max(1, int(error.retry_after)) * 1000)
+            else:
+                task.status = "failed"
+                task.error_message = "图片服务持续不可用，槽位重试次数已耗尽"
+        except Exception as error:
+            batch, product, step, task = _lock_image_task_records(db, identifier)
+            if task is None or product is None or step is None:
+                return
+            if task.status != "cancelled":
+                task.status = "failed"
+                task.error_message = str(error)[:1000]
+        else:
+            batch, product, step, task = _lock_image_task_records(db, identifier)
+            if task is None or product is None or step is None:
+                return
+            if task.status == "cancelled" or product.status == ProductStatus.CANCELLED.value:
+                task.status = "cancelled"
+            elif result.status == StepStatus.SUCCEEDED and result.data.get("images"):
+                task.status = "succeeded"
+                task.result = dict(result.data["images"][0])
+                task.error_message = None
+            else:
+                task.status = "failed"
+                task.error_message = "; ".join(issue.message for issue in result.issues)[:1000] or "图片槽位生成失败"
+        if task.status == "failed":
+            siblings = db.scalars(select(ImageGenerationTaskRecord).where(
+                ImageGenerationTaskRecord.step_id == task.step_id,
+                ImageGenerationTaskRecord.status.in_(("blocked", "queued", "waiting_slot")),
+            ).with_for_update()).all()
+            for sibling in siblings:
+                sibling.status = "cancelled"
+                sibling.error_message = "同商品其他图片槽位失败，已停止后续生成"
+        tasks = db.scalars(select(ImageGenerationTaskRecord).where(
+            ImageGenerationTaskRecord.step_id == task.step_id,
+        ).order_by(ImageGenerationTaskRecord.position).with_for_update()).all()
+        if task.status == "succeeded":
+            next_task = next((item for item in tasks if item.status == "blocked"), None)
+            if next_task is not None:
+                next_task.status = "queued"
+                next_task.dispatch_token = uuid4().hex
+                retry = (next_task.dispatch_token, 0)
+                task_id = str(next_task.id)
+        if retry is None and _finish_image_generation_stage(db, product, step, tasks):
+            resume_product_id = product.id
+        db.commit()
+    if retry is not None:
+        token, delay = retry
+        if delay:
+            run_image_generation_slot.send_with_options(args=(task_id, token), delay=delay)
+        else:
+            run_image_generation_slot.send(task_id, token)
+    elif resume_product_id is not None:
+        dispatch_queued_product(resume_product_id)
 
 
 def _claim_recovery_tick(now: datetime | None = None) -> bool:
@@ -1266,7 +1624,23 @@ def recover_stale_jobs() -> None:
     product_ids: set[UUID] = set()
     import_ids: set[UUID] = set()
     single_job_ids: set[UUID] = set()
+    image_task_dispatches: set[tuple[UUID, str]] = set()
     with SessionLocal() as db:
+        queued_image_tasks = db.scalars(select(ImageGenerationTaskRecord).where(
+            ImageGenerationTaskRecord.status == "queued",
+        )).all()
+        stale_image_tasks = db.scalars(select(ImageGenerationTaskRecord).where(
+            ImageGenerationTaskRecord.status.in_(("running", "waiting_slot")),
+            ImageGenerationTaskRecord.updated_at < now - timedelta(minutes=20),
+        )).all()
+        for task in stale_image_tasks:
+            task.status = "queued"
+            task.dispatch_token = uuid4().hex
+            task.error_message = "图片 worker 心跳过期，槽位已自动重新入队"
+        queued_image_tasks.extend(stale_image_tasks)
+        for task in queued_image_tasks:
+            task.dispatch_token = task.dispatch_token or uuid4().hex
+            image_task_dispatches.add((task.id, task.dispatch_token))
         queued_single_jobs = db.scalars(select(SingleImageJobRecord).where(
             SingleImageJobRecord.status == "queued",
         )).all()
@@ -1343,7 +1717,16 @@ def recover_stale_jobs() -> None:
             if not step:
                 continue
             product = db.get(ProductRecord, step.product_id)
-            if not product or product.status == ProductStatus.CANCELLED.value:
+            if not product:
+                continue
+            product, _batch = _lock_pipeline_records(db, product.id, product.batch_id)
+            if not product or product.status in {
+                ProductStatus.CANCELLED.value, ProductStatus.COMPLETED.value,
+                ProductStatus.COMPLETED_WITH_BLOCKERS.value, ProductStatus.FAILED.value,
+            }:
+                continue
+            db.refresh(attempt)
+            if attempt.status != "running" or attempt.lease_expires_at is None or attempt.lease_expires_at >= now:
                 continue
             attempt.status = "failed"
             attempt.lease_expires_at = None
@@ -1351,18 +1734,29 @@ def recover_stale_jobs() -> None:
             step.status = "failed"
             step.error_code = "LEASE_EXPIRED"
             step.error_message = "worker 租约过期，任务已重新入队"
-            product.status = ProductStatus.QUEUED.value
+            step.finished_at = now
+            retry_allowed = _use_retry_budget(product, "pipeline", 3)
+            product.status = ProductStatus.QUEUED.value if retry_allowed else ProductStatus.FAILED.value
+            product.dispatch_token = None
+            product.dispatch_expires_at = None
             draft = ProductDraft.model_validate(product.draft)
-            draft.status = ProductStatus.QUEUED
+            draft.status = ProductStatus(product.status)
+            draft.last_error = step.error_message
             product.draft = draft.model_dump(mode="json")
-            product_ids.add(product.id)
+            if retry_allowed:
+                product_ids.add(product.id)
+            else:
+                db.flush()
+                finalize_batch_if_terminal(db, product.batch_id)
         db.commit()
     for import_id in import_ids:
         parse_import.send(str(import_id))
     for product_id in product_ids:
-        run_product.send(str(product_id))
+        dispatch_queued_product(product_id)
     for job_id in single_job_ids:
         run_single_image_job.send(str(job_id))
+    for task_id, token in image_task_dispatches:
+        run_image_generation_slot.send(str(task_id), token)
 
 
 # 单图任务包含采集和六张图片生成，必须长于单次 HTTP 超时与图片级重试总和。

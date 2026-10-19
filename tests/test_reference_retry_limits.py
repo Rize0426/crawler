@@ -150,7 +150,7 @@ class ImageManualRetryTests(unittest.TestCase):
             self.assertEqual(job.result["images_ok"], 6)
             self.assertEqual(len(job.result["images"]), 6)
             self.assertEqual(generate_main.call_count, 2)
-            self.assertEqual(generate_main.call_args.kwargs["retries"], 1)
+            self.assertNotIn("retries", generate_main.call_args.kwargs)
             self.assertEqual(generate_detail.call_count, 4)
             self.assertEqual(job.stage_snapshot["image_attempt_counts"][service.PRODUCT_MAIN_PLAIN_SLOT], 3)
 

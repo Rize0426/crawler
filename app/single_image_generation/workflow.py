@@ -699,7 +699,7 @@ def run_single_image_generation(
         results.append(result)
         save_json(destination / f"{slot}.response.json", result)
         if not result.get("ok") and not result.get("skipped"):
-            raise RuntimeError(f"图片槽位 {slot} 重试一次后仍失败，任务中止：{result.get('error', '')}")
+            raise RuntimeError(f"图片槽位 {slot} 网络重试耗尽后仍失败，任务中止：{result.get('error', '')}")
 
     report = {
         "status": "completed" if all(item.get("ok") for item in results) else ("prepared" if skip_images else "partial"),

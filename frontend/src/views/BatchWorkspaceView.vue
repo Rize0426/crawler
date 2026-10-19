@@ -66,6 +66,7 @@ function cloneDraft(product: ProductDraft): ProductDraft {
   // Vue Query 返回的响应可能被包装为 Proxy，JSON 契约克隆可避免 structuredClone 的 DataCloneError。
   const draft = JSON.parse(JSON.stringify(product)) as ProductDraft
   // 兼容旧批次与尚未更新的 OpenAPI 快照，确保新增字段在页面内具有稳定默认值。
+  draft.stage_snapshot = draft.stage_snapshot || {}
   draft.generation_snapshot = draft.generation_snapshot || {}
   draft.skus.forEach((sku) => {
     sku.upload_sku_image = sku.upload_sku_image === true
@@ -83,14 +84,16 @@ function cloneDraft(product: ProductDraft): ProductDraft {
   return draft
 }
 
-const batch = useQuery({ queryKey: computed(() => ['batch', batchId.value]), queryFn: () => api.getBatch(batchId.value), refetchInterval: 10000 })
+const hasBatchId = computed(() => Boolean(batchId.value.trim()))
+const batch = useQuery({ queryKey: computed(() => ['batch', batchId.value]), queryFn: () => api.getBatch(batchId.value), enabled: hasBatchId, refetchInterval: 10000 })
 const templates = useQuery({ queryKey: ['platform-templates'], queryFn: api.listPlatformTemplates })
-const artifacts = useQuery({ queryKey: computed(() => ['artifacts', batchId.value]), queryFn: () => api.listArtifacts(batchId.value), enabled: computed(() => store.activeTab === 'results') })
-const blockers = useQuery({ queryKey: computed(() => ['blockers', batchId.value]), queryFn: () => api.listBlockers(batchId.value), enabled: computed(() => store.activeTab === 'results') })
-const generatedImages = useQuery({ queryKey: computed(() => ['generated-images', batchId.value]), queryFn: () => api.listGeneratedImages(batchId.value), enabled: computed(() => store.activeTab === 'results') })
+const artifacts = useQuery({ queryKey: computed(() => ['artifacts', batchId.value]), queryFn: () => api.listArtifacts(batchId.value), enabled: computed(() => hasBatchId.value && store.activeTab === 'results') })
+const blockers = useQuery({ queryKey: computed(() => ['blockers', batchId.value]), queryFn: () => api.listBlockers(batchId.value), enabled: computed(() => hasBatchId.value && store.activeTab === 'results') })
+const generatedImages = useQuery({ queryKey: computed(() => ['generated-images', batchId.value]), queryFn: () => api.listGeneratedImages(batchId.value), enabled: computed(() => hasBatchId.value && store.activeTab === 'results') })
 const importJobs = useQuery({
   queryKey: computed(() => ['imports', batchId.value]),
   queryFn: () => api.listImports(batchId.value),
+  enabled: hasBatchId,
   refetchInterval: (query) => (query.state.data as ImportRecord[] | undefined)?.some((item) => ['pending', 'parsing'].includes(item.status)) ? 2500 : false,
 })
 const products = computed(() => batch.data.value?.products ?? [])
@@ -141,6 +144,19 @@ const productBlockerCount = (productId: string) => (
   blockers.data.value ?? []
 ).filter((item) => item.product_id === productId).length
 const productStatus = (productId: string) => productById.value.get(productId)?.status ?? 'draft'
+const stageSnapshot = (product: unknown) => (product as { stage_snapshot?: ProductDraft['stage_snapshot'] }).stage_snapshot || {}
+const stageProgressLabel = (product: unknown) => {
+  const row = product as { status?: string; stage_snapshot?: ProductDraft['stage_snapshot'] }
+  const snapshot = stageSnapshot(row)
+  if (row.status !== 'generating_images' || !snapshot.current_image_slot) return statusLabel[row.status ?? ''] ?? row.status ?? '-'
+  if (snapshot.state === 'waiting_image_slot') return `等待图片并发位 · ${snapshot.current_image_slot}`
+  if (snapshot.state === 'retrying') return `重试 ${snapshot.current_image_slot} · ${snapshot.request_attempt ?? 1}/${snapshot.max_attempts ?? 1}`
+  const attempt = snapshot.request_attempt && snapshot.max_attempts
+    ? ` · 请求 ${snapshot.request_attempt}/${snapshot.max_attempts}` : ''
+  const elapsed = snapshot.request_elapsed_seconds ? ` · ${snapshot.request_elapsed_seconds}s` : ''
+  const progress = typeof snapshot.progress === 'number' ? ` · ${snapshot.progress}%` : ''
+  return `生成 ${snapshot.current_image_slot}${progress}${attempt}${elapsed}`
+}
 function imageForSlot(productImages: GeneratedImageProduct, slot: string) {
   return productImages.images.find((image) => image.slot === slot)
 }
@@ -538,15 +554,26 @@ async function confirmAndRun() {
 }
 
 function connectEvents() {
+  const id = batchId.value.trim()
+  if (!id) {
+    eventSource?.close()
+    eventSource = null
+    return
+  }
   eventSource?.close()
-  eventSource = new EventSource(`/api/v1/batches/${batchId.value}/events`)
-  eventSource.addEventListener('batch', async () => {
+  const source = new EventSource(`/api/v1/batches/${encodeURIComponent(id)}/events`)
+  eventSource = source
+  source.addEventListener('batch', async () => {
     await queryClient.invalidateQueries({ queryKey: ['batch', batchId.value] })
   })
-  eventSource.onerror = async () => {
-    eventSource?.close()
+  source.onerror = async () => {
+    source.close()
+    if (eventSource !== source || batchId.value !== id) return
+    eventSource = null
     await batch.refetch()
-    window.setTimeout(connectEvents, 2500)
+    window.setTimeout(() => {
+      if (batchId.value === id && store.activeTab === 'progress') connectEvents()
+    }, 2500)
   }
 }
 
@@ -739,7 +766,7 @@ onBeforeUnmount(() => eventSource?.close())
         </div>
         <el-table :data="products" class="data-table">
           <el-table-column label="商品"><template #default="scope">{{ scope.row.spu.value || scope.row.title.value || `未命名商品 ${scope.$index + 1}` }}</template></el-table-column>
-          <el-table-column label="当前阶段" min-width="180"><template #default="scope"><el-tag effect="plain">{{ statusLabel[scope.row.status] ?? scope.row.status }}</el-tag></template></el-table-column>
+          <el-table-column label="当前阶段" min-width="250"><template #default="scope"><el-tag effect="plain">{{ stageProgressLabel(scope.row) }}</el-tag></template></el-table-column>
           <el-table-column label="执行信息" min-width="260"><template #default="scope"><span :class="{ 'error-text': scope.row.last_error }">{{ scope.row.last_error || '暂无异常' }}</span></template></el-table-column>
           <el-table-column label="SKU" width="100"><template #default="scope">{{ scope.row.skus.length }}</template></el-table-column>
           <el-table-column width="90" align="right"><template #default="scope"><el-button :icon="RotateCcw" circle title="重试商品" :loading="retryingProductId === scope.row.id" :disabled="!['failed','completed_with_blockers'].includes(scope.row.status)" @click="retryProduct(scope.row.id)" /></template></el-table-column>

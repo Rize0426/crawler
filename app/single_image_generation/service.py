@@ -400,7 +400,6 @@ def execute_single_image_job(job_id: UUID) -> None:
                         prompt,
                         output_dir / "images" / f"{slot}.jpg",
                         input_path,
-                        retries=1,
                     )
                     if is_product_main
                     else generate_detail_image(
@@ -408,7 +407,6 @@ def execute_single_image_job(job_id: UUID) -> None:
                         prompt,
                         output_dir / "images" / f"{slot}.jpg",
                         references,
-                        retries=1,
                         external_reference_paths=selected_paths,
                         **detail_options,
                     )
@@ -451,7 +449,7 @@ def execute_single_image_job(job_id: UUID) -> None:
                     job.retry_slot = None
                     job.next_retry_at = None
                     job.error_code = "IMAGE_RETRY_EXHAUSTED"
-                    job.error_message = f"图片槽位 {slot} 重试一次后仍失败，任务中止：{response.get('error', '')}"[:1000]
+                    job.error_message = f"图片槽位 {slot} 网络重试耗尽后仍失败，任务中止：{response.get('error', '')}"[:1000]
                     db.commit()
                     return
 

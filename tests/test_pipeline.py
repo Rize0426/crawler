@@ -8,6 +8,7 @@ import sys
 import re
 import tempfile
 import unittest
+from contextlib import nullcontext
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -39,6 +40,11 @@ from app.validation import validate_startup
 
 
 class PipelineLogicTests(unittest.TestCase):
+    def setUp(self) -> None:
+        gate = patch.object(image_generation, "image_request_slot", side_effect=lambda **_: nullcontext())
+        gate.start()
+        self.addCleanup(gate.stop)
+
     def test_seed_files_are_resolved_from_initial_sample(self) -> None:
         self.assertEqual(pipeline_runner.SEED_TXT.parent.name, "initial-samples")
         self.assertEqual(pipeline_runner.ASSET_GUIDE.parent.name, "initial-samples")
@@ -108,18 +114,37 @@ class PipelineLogicTests(unittest.TestCase):
             external_reference_count=1,
         )
 
-        self.assertIn("本次实际提供 1 张外部版式参考图（@图片2）", prompt)
-        self.assertIn("不得假设或引用 @图片3", prompt)
+        self.assertIn("@图片1 是目标商品，只有 @图片1 可以决定商品主体", prompt)
+        self.assertIn("@图片2 至 @图片2 是版式参考图", prompt)
+        self.assertIn("不得从中复制或推断商品主体", prompt)
         self.assertNotIn("参考 @图片2 、 @图片3 、 @图片4", prompt)
         self.assertIn("画布必须按 3:4 竖版构图", prompt)
         self.assertIn("不得自行改写、拼造或生成近似汉字", prompt)
         self.assertIn("禁止虚线、点线、悬空线段、半截箭头", prompt)
         self.assertIn("保持商品图原有外形、比例、颜色、连接与组装状态", prompt)
 
+    def test_image_quality_is_configurable_with_safe_default(self) -> None:
+        self.assertEqual(image_generation.image_generation_quality({}), "high")
+        self.assertEqual(
+            image_generation.image_generation_quality({"AIHUB_IMAGE_QUALITY": "low"}), "low",
+        )
+        self.assertEqual(
+            image_generation.image_generation_quality({"AIHUB_IMAGE_QUALITY": "unsupported"}), "high",
+        )
+        payload = image_generation.build_image_payload(
+            {"AIHUB_IMAGE_MODEL": "image", "AIHUB_TEXT_MODEL": "text", "AIHUB_IMAGE_QUALITY": "medium"},
+            "prompt", [],
+        )
+        self.assertEqual(payload["tools"][0]["quality"], "medium")
+        self.assertEqual(image_generation.image_generation_retries({}), 2)
+        self.assertEqual(image_generation.image_generation_retries({"AIHUB_IMAGE_RETRIES": "1"}), 1)
+        self.assertEqual(image_generation.image_generation_retries({"AIHUB_IMAGE_RETRIES": "9"}), 2)
+        self.assertEqual(image_generation.image_generation_retries({"AIHUB_IMAGE_RETRIES": "invalid"}), 2)
+
     def test_image_prompt_template_hash_is_fixed(self) -> None:
         self.assertEqual(
             hashlib.sha256(IMAGE_PROMPT.read_bytes()).hexdigest(),
-            "9bfc197c3915e844d4d43092f718028b20b93e76c8cd011bf5a27e0718ac0435",
+            "2ea87bb53770f8147d991e06f711ed8f233100bf6e716f4d937ae69aa1dad4d2",
         )
 
     def test_image_prompt_template_is_selected_by_language(self) -> None:
@@ -176,7 +201,7 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertEqual(template.count("{{product_copy}}"), 1)
         self.assertEqual(
             hashlib.sha256(IMAGE_PROMPT_CHINESE.read_bytes()).hexdigest(),
-            "c46a022bb0f76e8cc8cd182a47329b463e390588b166ddcebdb2b820b083cb0b",
+            "965e0efafa38df105aaf00f6820ee91f3e2e51ea16e92345ae629cd63616b397",
         )
 
     def test_vision_description_reuses_image_api_with_ordered_models(self) -> None:
@@ -613,15 +638,21 @@ class PipelineLogicTests(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "result.jpg"
+            input_image = Path(directory) / "input.jpg"
             reference = Path(directory) / "reference.jpg"
-            Image.new("RGB", (32, 32), "blue").save(reference)
-            with patch.object(image_generation, "http_multipart_json", return_value={"data": [{"b64_json": encoded}]}), patch.object(image_generation, "http_json") as json_request:
+            Image.new("RGB", (32, 32), "blue").save(input_image)
+            Image.new("RGB", (32, 32), "green").save(reference)
+            with patch.object(image_generation, "http_multipart_json", return_value={"data": [{"b64_json": encoded}]}) as edits, patch.object(image_generation, "http_json") as json_request:
                 result = pipeline_runner.generate_detail_image(
-                    config, "prompt", output, [reference], external_reference_paths=[reference]
+                    config, "prompt", output, [input_image, reference], external_reference_paths=[reference]
                 )
             self.assertTrue(result["ok"])
             self.assertEqual(result["route"], "/images/edits")
-            self.assertEqual(result["reference_mode"], "external_reference_edit")
+            self.assertEqual(result["reference_mode"], "input_main_plus_layout_references")
+            self.assertEqual(
+                edits.call_args.kwargs["files"],
+                [("image[]", input_image), ("image[]", reference)],
+            )
             self.assertTrue(output.is_file())
             json_request.assert_not_called()
 
@@ -654,13 +685,15 @@ class PipelineLogicTests(unittest.TestCase):
             "AIHUB_IMAGE_MODEL": "gpt-image-test",
         }
         with tempfile.TemporaryDirectory() as directory:
+            input_image = Path(directory) / "input.jpg"
             reference = Path(directory) / "reference.jpg"
-            Image.new("RGB", (32, 32), "blue").save(reference)
+            Image.new("RGB", (32, 32), "blue").save(input_image)
+            Image.new("RGB", (32, 32), "green").save(reference)
             with patch.object(image_generation, "http_multipart_json", side_effect=RuntimeError("upstream down")) as edits, patch.object(
                 image_generation, "http_json",
             ) as json_request:
                 result = image_generation.generate_detail_image(
-                    config, "prompt", Path(directory) / "result.jpg", [reference],
+                    config, "prompt", Path(directory) / "result.jpg", [input_image, reference],
                     external_reference_paths=[reference],
                 )
         self.assertFalse(result["ok"])
@@ -734,8 +767,10 @@ class PipelineLogicTests(unittest.TestCase):
             "AIHUB_IMAGE_MODEL": "gpt-image-test",
         }
         with tempfile.TemporaryDirectory() as directory:
+            input_image = Path(directory) / "input.jpg"
             reference = Path(directory) / "reference.jpg"
             output = Path(directory) / "detail.jpg"
+            Image.new("RGB", (32, 32), "blue").save(input_image)
             Image.new("RGB", (32, 32), "white").save(reference)
             with patch.object(
                 image_generation,
@@ -743,7 +778,7 @@ class PipelineLogicTests(unittest.TestCase):
                 return_value={"data": [{"b64_json": encoded}]},
             ) as request:
                 result = image_generation.generate_detail_image(
-                    config, "prompt", output, [reference],
+                    config, "prompt", output, [input_image, reference],
                     external_reference_paths=[reference], **options,
                 )
         self.assertTrue(result["ok"])
@@ -843,7 +878,7 @@ class PipelineLogicTests(unittest.TestCase):
         sleep.assert_called_once_with(7)
 
     def test_transient_image_503_uses_bounded_default_delay(self) -> None:
-        """503 未给等待时间时退避 5 秒，且连续失败也不得超过两次请求。"""
+        """503 未给等待时间时使用有限指数退避，最多发起三次请求。"""
 
         config = {
             "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
@@ -861,6 +896,7 @@ class PipelineLogicTests(unittest.TestCase):
                 side_effect=[
                     HttpRequestError("HTTP 503", status_code=503),
                     HttpRequestError("HTTP 503", status_code=503),
+                    HttpRequestError("HTTP 503", status_code=503),
                 ],
             ) as edits, patch.object(image_generation.time, "sleep") as sleep:
                 result = image_generation.generate_product_main_image(
@@ -868,9 +904,12 @@ class PipelineLogicTests(unittest.TestCase):
                 )
 
         self.assertFalse(result["ok"])
-        self.assertEqual(result["attempts"], 2)
-        self.assertEqual(edits.call_count, 2)
-        sleep.assert_called_once_with(5.0)
+        self.assertEqual(result["attempts"], 3)
+        self.assertEqual(edits.call_count, 3)
+        delays = [call.args[0] for call in sleep.call_args_list]
+        self.assertEqual(len(delays), 2)
+        self.assertTrue(4.0 <= delays[0] <= 6.0)
+        self.assertTrue(8.0 <= delays[1] <= 12.0)
         self.assertEqual(
             image_generation._image_retry_delay(
                 HttpRequestError("HTTP 503", status_code=503, retry_after=120), 1,

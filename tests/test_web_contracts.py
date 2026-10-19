@@ -291,10 +291,11 @@ class BatchFormRunTests(unittest.TestCase):
                 snapshot_calls.append((current.model_copy(deep=True), path, options))
                 return context_from_product(current, path, **options)
 
-            def dispatch(identifier):
+            def dispatch(identifier, token):
                 self.assertTrue(db.committed)
                 self.assertTrue((output / "inputs" / "product_facts.json").is_file())
                 self.assertEqual(identifier, str(record.id))
+                self.assertEqual(token, record.dispatch_token)
 
             with patch.object(api_routes, "get_settings", return_value=SimpleNamespace(storage_root=storage_root)), patch.object(
                 api_routes, "context_from_product", side_effect=freeze,
@@ -322,7 +323,7 @@ class BatchFormRunTests(unittest.TestCase):
         self.assertEqual(after_copy["generation_product_copy"], frozen["generation_product_copy"])
         self.assertEqual(record.status, "queued")
         self.assertEqual(record.version, 2)
-        send.assert_called_once_with(str(record.id))
+        send.assert_called_once_with(str(record.id), record.dispatch_token)
         self.assert_batch_then_product_locked(db)
 
     def test_run_snapshot_failure_does_not_queue_or_dispatch(self) -> None:
@@ -392,7 +393,7 @@ class BatchFormRunTests(unittest.TestCase):
         self.assertEqual(record.status, "queued")
         self.assertEqual(record.version, 3)
         self.assertTrue(db.committed)
-        send.assert_called_once_with(str(record.id))
+        send.assert_called_once_with(str(record.id), record.dispatch_token)
         batch_query, product_query = db.statements[:2]
         self.assertEqual(batch_query.column_descriptions[0]["entity"], api_routes.BatchRecord)
         self.assertIsNone(batch_query._for_update_arg)
@@ -413,7 +414,7 @@ class BatchFormRunTests(unittest.TestCase):
         self.assertEqual(record.version, 1)
         self.assertTrue(db.committed)
         freeze.assert_called_once()
-        send.assert_called_once_with(str(record.id))
+        send.assert_called_once_with(str(record.id), record.dispatch_token)
 
     def test_repeated_product_retry_is_idempotent_while_already_queued(self) -> None:
         """首个重试响应丢失后的重放不能再次投递，也不能把状态机 ValueError 暴露为 500。"""

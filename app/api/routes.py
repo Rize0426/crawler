@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import shutil
+from datetime import datetime, timezone
 from dataclasses import replace
 from mimetypes import guess_type
 from pathlib import Path
@@ -27,10 +28,11 @@ from app.api.schemas import (
 from app.api.service import batch_detail, batch_summaries, product_from_record, refresh_batch_status, sync_product_children
 from app.api.validation import validate_products
 from app.db.models import (
-    ArtifactRecord, AssetRecord, BatchRecord, ImportRecord, ManagedFileRecord,
-    PipelineStepRecord, ProductRecord, SingleImageJobRecord, ValidationIssueRecord,
+    ArtifactRecord, AssetRecord, BatchRecord, ImageGenerationTaskRecord, ImportRecord, ManagedFileRecord,
+    JobAttemptRecord, PipelineStepRecord, ProductRecord, SingleImageJobRecord, ValidationIssueRecord,
 )
 from app.db.session import get_db
+from app.worker.dispatch import prepare_product_dispatch, publish_product_dispatch
 from app.domain.contracts import AssetRole, BatchStatus, FieldSource, ImageTextLanguage, InputAsset, ProductDraft, ProductStatus, SourceField
 from app.domain.state_machine import ensure_product_transition
 from app.export.templates import TEMPLATES, get_platform_template
@@ -47,6 +49,10 @@ from app.worker.actors import (
 router = APIRouter(prefix="/api/v1")
 Db = Annotated[Session, Depends(get_db)]
 User = Annotated[str, Depends(current_user_id)]
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def _owned_batch(
@@ -867,16 +873,18 @@ def run_batch(batch_id: UUID, payload: BatchRunRequest, db: Db, user_id: User) -
         )
     for record in records:
         _snapshot_generation_inputs(batch, product_from_record(record))
+    dispatches = []
     for record in records:
         record.status = ProductStatus.QUEUED.value
         draft = product_from_record(record)
         draft.status = ProductStatus.QUEUED
         draft.last_error = None
         record.draft = draft.model_dump(mode="json")
+        dispatches.append((record.id, prepare_product_dispatch(record, new_run=True)))
     batch.status = BatchStatus.QUEUED.value
     db.commit()
-    for record in records:
-        run_product.send(str(record.id))
+    for identifier, token in dispatches:
+        publish_product_dispatch(identifier, token)
     return MessageResponse(message="批次已进入队列")
 
 
@@ -909,8 +917,9 @@ def retry_product(product_id: UUID, db: Db, user_id: User) -> MessageResponse:
     draft.status = ProductStatus.QUEUED
     draft.last_error = None
     record.draft = draft.model_dump(mode="json")
+    token = prepare_product_dispatch(record, new_run=True)
     db.commit()
-    run_product.send(str(product_id))
+    publish_product_dispatch(product_id, token)
     return MessageResponse(message="商品已重新入队")
 
 
@@ -942,6 +951,34 @@ def cancel_batch(batch_id: UUID, db: Db, user_id: User) -> MessageResponse:
             draft = product_from_record(record)
             draft.status = ProductStatus.CANCELLED
             record.draft = draft.model_dump(mode="json")
+            record.stage_snapshot = {
+                **(getattr(record, "stage_snapshot", None) or {}),
+                "state": "cancelled", "stage": "cancelled", "updated_at": _utc_now().isoformat(),
+            }
+            steps = [step for step in db.scalars(select(PipelineStepRecord).where(
+                PipelineStepRecord.product_id == record.id,
+                PipelineStepRecord.status.in_(("pending", "running")),
+            ).with_for_update()).all() if isinstance(step, PipelineStepRecord)]
+            for step in steps:
+                step.status = "cancelled"
+                step.finished_at = _utc_now()
+                step.error_code = "TASK_CANCELLED"
+                step.error_message = "任务在阶段执行期间被取消"
+                image_tasks = db.scalars(select(ImageGenerationTaskRecord).where(
+                    ImageGenerationTaskRecord.step_id == step.id,
+                    ImageGenerationTaskRecord.status.in_(("blocked", "queued", "waiting_slot", "running")),
+                ).with_for_update()).all()
+                for image_task in image_tasks:
+                    image_task.status = "cancelled"
+                    image_task.error_message = "批次已取消"
+                attempts = db.scalars(select(JobAttemptRecord).where(
+                    JobAttemptRecord.step_id == step.id,
+                    JobAttemptRecord.status.in_(("running", "waiting_rate_limit", "waiting_children")),
+                ).with_for_update()).all()
+                for attempt in attempts:
+                    attempt.status = "cancelled"
+                    attempt.lease_expires_at = None
+                    attempt.error = {"type": "TASK_CANCELLED", "message": "任务在阶段执行期间被取消"}
     refresh_batch_status(db, batch.id)
     db.commit()
     finalize_batch_if_terminal(db, batch.id)

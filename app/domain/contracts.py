@@ -217,6 +217,7 @@ class ProductDraft(BaseModel):
     skus: list[SkuDraft] = Field(default_factory=lambda: [SkuDraft()])
     conflicts: list[str] = Field(default_factory=list)
     last_error: str | None = None
+    stage_snapshot: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
     measurement_schema_version: str = "mm-v1"

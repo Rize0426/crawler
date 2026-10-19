@@ -25,6 +25,19 @@ export type ProductDraft = Omit<GeneratedProductDraft, 'assets'> & {
     position: number
     processing_requirements: string[]
   }>
+  stage_snapshot?: {
+    stage?: string
+    state?: string
+    progress?: number
+    current_image_slot?: string | null
+    completed_image_slots?: number
+    total_image_slots?: number
+    request_attempt?: number
+    max_attempts?: number
+    request_elapsed_seconds?: number
+    last_error?: string
+    updated_at?: string
+  }
 }
 export type BatchDetail = Omit<components['schemas']['BatchDetail'], 'products'> & BatchSummary & { products: ProductDraft[] }
 export type ValidationResponse = components['schemas']['ValidationResponse']

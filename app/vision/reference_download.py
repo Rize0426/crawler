@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from io import BytesIO
+from http.client import IncompleteRead, RemoteDisconnected
 from pathlib import Path
+import time
 from typing import Any, Callable
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from PIL import Image, ImageOps
 
-from app.http_client import USER_AGENT
+from app.http_client import USER_AGENT, _retry_delay
 from app.io_utils import save_json
 from app.product_sources import ProductSourceKind, TOP_PRODUCT_COUNT, default_adapters
 from app.product_utils import normalize_product
@@ -437,6 +440,26 @@ def _thumbnail_only_candidate(raw: dict[str, Any]) -> dict[str, Any]:
     return candidate
 
 
+def _download_reference_payload(url: str) -> tuple[bytes, int]:
+    """Retry only transient transfer failures; validate the image afterwards."""
+
+    for attempt in range(1, 4):
+        try:
+            request = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "image/*"})
+            with urlopen(request, timeout=30) as response:
+                return response.read(), attempt
+        except HTTPError as error:
+            if attempt == 3 or not (error.code == 429 or 500 <= error.code < 600):
+                raise
+            delay = _retry_delay(error.headers.get("Retry-After", ""), 2 ** attempt)
+        except (URLError, TimeoutError, OSError, IncompleteRead, RemoteDisconnected):
+            if attempt == 3:
+                raise
+            delay = 2 ** attempt
+        time.sleep(delay)
+    raise AssertionError("unreachable")
+
+
 def download_single_reference_candidate(
     raw_top: dict[str, Any], destination: Path, source_kind: ProductSourceKind,
 ) -> dict[str, Any]:
@@ -455,9 +478,7 @@ def download_single_reference_candidate(
             break
         target = destination / f"candidate_{index:02d}.jpg"
         try:
-            request = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "image/*"})
-            with urlopen(request, timeout=30) as response:
-                payload = response.read()
+            payload, attempts = _download_reference_payload(url)
             with Image.open(BytesIO(payload)) as source:
                 image = ImageOps.exif_transpose(source).convert("RGB")
                 width, height = image.size
@@ -470,7 +491,7 @@ def download_single_reference_candidate(
                 image.save(target, format="JPEG", quality=94)
             signatures.append(signature)
             downloaded.append(target)
-            accepted.append({"url": url, "file": str(target.resolve()), "width": width, "height": height})
+            accepted.append({"url": url, "file": str(target.resolve()), "width": width, "height": height, "attempts": attempts})
         except Exception as error:
             target.unlink(missing_ok=True)
             failures.append({"url": url, "error": str(error)[:300]})

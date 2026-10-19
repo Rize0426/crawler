@@ -57,6 +57,10 @@ class ProductRecord(TimestampMixin, Base):
     spu: Mapped[str | None] = mapped_column(String(160), nullable=True)
     draft: Mapped[dict[str, Any]] = mapped_column(JSONB)
     input_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    dispatch_token: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    dispatch_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    retry_state: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict, server_default=text("'{}'::jsonb"))
+    stage_snapshot: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict, server_default=text("'{}'::jsonb"))
     batch: Mapped[BatchRecord] = relationship(back_populates="products")
     skus: Mapped[list["SkuRecord"]] = relationship(cascade="all, delete-orphan")
     fields: Mapped[list["ProductFieldRecord"]] = relationship(cascade="all, delete-orphan")
@@ -147,6 +151,22 @@ class JobAttemptRecord(TimestampMixin, Base):
     worker_id: Mapped[str | None] = mapped_column(String(160), nullable=True)
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+
+
+class ImageGenerationTaskRecord(TimestampMixin, Base):
+    __tablename__ = "image_generation_tasks"
+    __table_args__ = (UniqueConstraint("step_id", "slot", name="uq_image_generation_tasks_step_slot"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    product_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("products.id", ondelete="CASCADE"), index=True)
+    step_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("pipeline_steps.id", ondelete="CASCADE"), index=True)
+    slot: Mapped[str] = mapped_column(String(80))
+    position: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(40), index=True, default="queued")
+    attempt: Mapped[int] = mapped_column(Integer, default=0)
+    dispatch_token: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    result: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class ArtifactRecord(TimestampMixin, Base):

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -66,6 +67,9 @@ class PipelineContext(BaseModel):
     product_source: ProductSourceKind = ProductSourceKind.AMAZON
     image_text_language: ImageTextLanguage = ImageTextLanguage.EN
     template_key: str = "amazon-us-v1"
+    progress_callback: Callable[[dict[str, object]], None] | None = None
+    cancel_check: Callable[[], bool] | None = None
+    requested_image_slot: str | None = None
 
     @field_validator("output_dir")
     @classmethod
@@ -144,6 +148,9 @@ def context_from_product(
     image_text_language: ImageTextLanguage | str = ImageTextLanguage.EN,
     template_key: str = "amazon-us-v1",
     options: ServiceOptions | None = None,
+    progress_callback: Callable[[dict[str, object]], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    requested_image_slot: str | None = None,
 ) -> PipelineContext:
     """把数据库商品快照转换为旧 CLI 能力所需的显式商品级输入文件。"""
 
@@ -351,4 +358,6 @@ def context_from_product(
         image_modules_path=IMAGE_MODULES_CONFIG, output_dir=output_dir,
         service_options=options or ServiceOptions(), config_version=config_version,
         product_source=source, image_text_language=language, template_key=template_key,
+        progress_callback=progress_callback, cancel_check=cancel_check,
+        requested_image_slot=requested_image_slot,
     )
