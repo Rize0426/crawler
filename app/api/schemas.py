@@ -118,6 +118,12 @@ class GeneratedImageSlotResponse(BaseModel):
     usage: str
     width: int
     height: int
+    task_status: str = "pending"
+    error_message: str | None = None
+    attempt: int = 0
+    manual_retry: bool = False
+    progress: dict | None = None
+    subject_review: dict | None = None
 
 
 class GeneratedImageProductResponse(BaseModel):

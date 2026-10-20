@@ -42,7 +42,8 @@ from app.product_sources.contracts import ProductSourceKind
 from app.product_sources.routing import source_route_for_language, source_route_for_source
 from app.settings import get_settings
 from app.worker.actors import (
-    finalize_batch_if_terminal, parse_import, recover_stale_jobs, run_product, run_single_image_job,
+    finalize_batch_if_terminal, parse_import, recover_stale_jobs, run_image_generation_slot,
+    run_product, run_single_image_job,
 )
 
 
@@ -1154,6 +1155,14 @@ def list_generated_images(batch_id: UUID, db: Db, user_id: User) -> dict[str, ob
         if item.origin == "generated" or Path(item.storage_path).parent.name == "images"
     ]
     products = db.scalars(select(ProductRecord).where(ProductRecord.batch_id == batch_id).order_by(ProductRecord.created_at)).all()
+    product_ids = [item.id for item in products]
+    task_records = db.scalars(select(ImageGenerationTaskRecord).where(
+        ImageGenerationTaskRecord.product_id.in_(product_ids or [UUID(int=0)]),
+    )).all()
+    task_by_product_slot = {
+        (item.product_id, item.slot): item for item in task_records
+        if isinstance(item, ImageGenerationTaskRecord)
+    }
     by_product: dict[UUID, list[AssetRecord]] = {}
     for item in generated:
         by_product.setdefault(item.product_id, []).append(item)
@@ -1212,9 +1221,9 @@ def list_generated_images(batch_id: UUID, db: Db, user_id: User) -> dict[str, ob
             "expected_count": product_profile.expected_count,
             "strategy_version": product_profile.version,
             "status": "uploaded" if item.public_verified and item.public_url else "generated",
-            "preview_url": f"/api/v1/assets/{item.id}/preview",
-            "download_url": f"/api/v1/assets/{item.id}/preview?download=true",
-            "copy_url": item.public_url if item.public_verified and item.public_url else f"/api/v1/assets/{item.id}/preview",
+            "preview_url": f"/api/v1/assets/{item.id}/preview?v={getattr(item, 'sha256', '') or ''}",
+            "download_url": f"/api/v1/assets/{item.id}/preview?download=true&v={getattr(item, 'sha256', '') or ''}",
+            "copy_url": item.public_url if item.public_verified and item.public_url else f"/api/v1/assets/{item.id}/preview?v={getattr(item, 'sha256', '') or ''}",
             "address_type": "public" if item.public_verified and item.public_url else "local",
         } for item in sorted(latest.values(), key=lambda value: (
             specs.get(value.slot or Path(value.storage_path).stem).order if (value.slot or Path(value.storage_path).stem) in specs else 999,
@@ -1227,10 +1236,91 @@ def list_generated_images(batch_id: UUID, db: Db, user_id: User) -> dict[str, ob
             "slots": [{
                 "slot": item.slot, "order": item.order, "label": item.label,
                 "usage": item.usage, "width": item.output_size[0], "height": item.output_size[1],
+                "task_status": getattr(task_by_product_slot.get((product.id, item.slot)), "status", "pending"),
+                "error_message": getattr(task_by_product_slot.get((product.id, item.slot)), "error_message", None),
+                "attempt": getattr(task_by_product_slot.get((product.id, item.slot)), "attempt", 0),
+                "manual_retry": getattr(task_by_product_slot.get((product.id, item.slot)), "manual_retry", False),
+                "progress": getattr(task_by_product_slot.get((product.id, item.slot)), "progress", None),
+                "subject_review": (
+                    (getattr(task_by_product_slot.get((product.id, item.slot)), "result", None) or {}).get("subject_review")
+                    or (getattr(task_by_product_slot.get((product.id, item.slot)), "result", None) or {}).get("subject_review_audit")
+                ),
             } for item in product_profile.slots],
             "images": images,
         })
     return {"products": product_payloads}
+
+
+@router.post(
+    "/products/{product_id}/generated-images/{slot}/retry",
+    response_model=MessageResponse,
+    status_code=202,
+)
+def retry_generated_image(product_id: UUID, slot: str, db: Db, user_id: User) -> MessageResponse:
+    """仅重新生成一个已终结槽位，不恢复商品流水线，也不重建批次 XLSX。"""
+
+    reference = db.get(ProductRecord, product_id)
+    if reference is None:
+        raise HTTPException(status_code=404, detail="商品不存在")
+    _owned_batch(db, reference.batch_id, user_id, for_update=True)
+    product = db.scalar(select(ProductRecord).where(
+        ProductRecord.id == product_id,
+    ).with_for_update().execution_options(populate_existing=True))
+    if product is None:
+        raise HTTPException(status_code=404, detail="商品不存在")
+    if product.status in _ACTIVE_PRODUCT_STATUSES:
+        raise HTTPException(status_code=409, detail="商品仍在执行，请等待当前图片任务结束后再单图重试")
+    step = db.scalar(select(PipelineStepRecord).where(
+        PipelineStepRecord.product_id == product_id,
+        PipelineStepRecord.name == "generate_images",
+    ).order_by(PipelineStepRecord.attempt.desc()).limit(1).with_for_update())
+    if step is None:
+        raise HTTPException(status_code=409, detail="商品尚无可重试的图片生成任务")
+    task = db.scalar(select(ImageGenerationTaskRecord).where(
+        ImageGenerationTaskRecord.product_id == product_id,
+        ImageGenerationTaskRecord.step_id == step.id,
+        ImageGenerationTaskRecord.slot == slot,
+    ).with_for_update())
+    if task is None:
+        raise HTTPException(status_code=404, detail="图片槽位不存在")
+    if task.status in {"queued", "waiting_slot", "running"}:
+        raise HTTPException(status_code=409, detail="该图片槽位已在队列中或正在生成")
+    task.status = "queued"
+    task.manual_retry = True
+    task.dispatch_token = uuid4().hex
+    task.error_message = None
+    task.progress = {"state": "queued", "updated_at": datetime.now(timezone.utc).isoformat()}
+    token = task.dispatch_token
+    task_id = str(task.id)
+    db.commit()
+    run_image_generation_slot.send(task_id, token)
+    return MessageResponse(message="图片已单独重新入队；完成后不会自动重建 XLSX")
+
+
+@router.post("/batches/{batch_id}/refresh-export", response_model=MessageResponse)
+def refresh_batch_export(batch_id: UUID, db: Db, user_id: User) -> MessageResponse:
+    """显式使用当前资产与表单快照重建批次 XLSX。"""
+
+    batch = _owned_batch(db, batch_id, user_id, for_update=True)
+    products = db.scalars(select(ProductRecord).where(
+        ProductRecord.batch_id == batch_id,
+    ).order_by(ProductRecord.id).with_for_update()).all()
+    terminal_products = {
+        ProductStatus.COMPLETED.value, ProductStatus.COMPLETED_WITH_BLOCKERS.value,
+        ProductStatus.FAILED.value, ProductStatus.CANCELLED.value,
+    }
+    if not products or any(item.status not in terminal_products for item in products):
+        raise HTTPException(status_code=409, detail="批次仍有商品在执行，暂时不能刷新 XLSX")
+    tasks = db.scalars(select(ImageGenerationTaskRecord).join(ProductRecord).where(
+        ProductRecord.batch_id == batch_id,
+    ).with_for_update()).all()
+    if any(item.status not in {"succeeded", "failed", "cancelled"} for item in tasks):
+        raise HTTPException(status_code=409, detail="仍有图片槽位待处理，暂时不能刷新 XLSX")
+    if batch.template_key not in {"amazon-us-v1", "douyin-miaoshou-v1"}:
+        raise HTTPException(status_code=404, detail="当前模板不生成 Excel")
+    finalize_batch_if_terminal(db, batch_id)
+    db.commit()
+    return MessageResponse(message="已按当前图片与商品数据重新生成最新 XLSX")
 
 
 def _batch_artifact_response(db: Session, batch_id: UUID, kind: str, user_id: str) -> FileResponse:

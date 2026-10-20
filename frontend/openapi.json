@@ -1275,6 +1275,7 @@
     "/api/v1/batches/{batch_id}/cancel": {
       "post": {
         "summary": "Cancel Batch",
+        "description": "按运行/编辑相同的锁顺序记录取消，避免 worker 旧快照覆盖取消状态。",
         "operationId": "cancel_batch_api_v1_batches__batch_id__cancel_post",
         "parameters": [
           {
@@ -1708,6 +1709,129 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/GeneratedImagesResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/products/{product_id}/generated-images/{slot}/retry": {
+      "post": {
+        "summary": "Retry Generated Image",
+        "description": "仅重新生成一个已终结槽位，不恢复商品流水线，也不重建批次 XLSX。",
+        "operationId": "retry_generated_image_api_v1_products__product_id__generated_images__slot__retry_post",
+        "parameters": [
+          {
+            "name": "product_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Product Id"
+            }
+          },
+          {
+            "name": "slot",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Slot"
+            }
+          },
+          {
+            "name": "x-user-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/batches/{batch_id}/refresh-export": {
+      "post": {
+        "summary": "Refresh Batch Export",
+        "description": "显式使用当前资产与表单快照重建批次 XLSX。",
+        "operationId": "refresh_batch_export_api_v1_batches__batch_id__refresh_export_post",
+        "parameters": [
+          {
+            "name": "batch_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Batch Id"
+            }
+          },
+          {
+            "name": "x-user-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageResponse"
                 }
               }
             }
@@ -2819,6 +2943,56 @@
           "height": {
             "type": "integer",
             "title": "Height"
+          },
+          "task_status": {
+            "type": "string",
+            "title": "Task Status",
+            "default": "pending"
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Message"
+          },
+          "attempt": {
+            "type": "integer",
+            "title": "Attempt",
+            "default": 0
+          },
+          "manual_retry": {
+            "type": "boolean",
+            "title": "Manual Retry",
+            "default": false
+          },
+          "progress": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Progress"
+          },
+          "subject_review": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subject Review"
           }
         },
         "type": "object",
@@ -3351,6 +3525,11 @@
             ],
             "title": "Last Error"
           },
+          "stage_snapshot": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Stage Snapshot"
+          },
           "created_at": {
             "type": "string",
             "format": "date-time",
@@ -3484,6 +3663,11 @@
               }
             ],
             "title": "Last Error"
+          },
+          "stage_snapshot": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Stage Snapshot"
           },
           "created_at": {
             "type": "string",

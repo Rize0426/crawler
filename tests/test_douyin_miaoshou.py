@@ -410,6 +410,7 @@ SKU库存：100
                 id=identifier or uuid4(), product_id=product_id, position=position,
                 role="detail", origin="generated" if generated else "upload", slot=slot if generated else None,
                 storage_path=f"C:/storage/images/{slot}.jpg", public_verified=False, public_url=None,
+                sha256="a" * 64,
             )
 
         historical = [asset(historical_id, slot, index, generated=False) for index, slot in enumerate(detail_slots)]
@@ -448,6 +449,20 @@ SKU库存：100
         )
         self.assertTrue(all(item["product_id"] == historical_id for item in old_result["images"]))
         self.assertTrue(all(item["product_id"] == current_id for item in new_result["images"]))
+        preview = next(item for item in new_result["images"] if item["id"] == replaced_id)
+        self.assertEqual(preview["preview_url"], f"/api/v1/assets/{replaced_id}/preview?v={'a' * 64}")
+        self.assertIn(f"download=true&v={'a' * 64}", preview["download_url"])
+
+        current[-1].sha256 = "b" * 64
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            api_routes, "get_settings", return_value=SimpleNamespace(storage_root=Path(directory)),
+        ):
+            refreshed = api_routes.list_generated_images(batch_id, Db(), "owner")
+        updated = next(
+            image for product in refreshed["products"] for image in product["images"] if image["id"] == replaced_id
+        )
+        self.assertNotEqual(updated["preview_url"], preview["preview_url"])
+        self.assertEqual(updated["id"], preview["id"])
 
     def test_amazon_historical_six_images_keep_manifest_slots(self) -> None:
         batch_id, product_id = uuid4(), uuid4()

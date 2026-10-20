@@ -353,6 +353,7 @@ def export_batch(
     mapping_path: Path,
     *,
     template_key: str = "amazon-us-v1",
+    extra_issues: list[ValidationIssue] | None = None,
 ) -> dict[str, Any]:
     """按平台模板生成 XLSX，并返回校验汇总。"""
 
@@ -364,6 +365,10 @@ def export_batch(
     all_rows: list[dict[str, Any]] = []
     ready_rows: list[dict[str, Any]] = []
     issues: list[ValidationIssue] = []
+    extra_by_product: dict[str, list[ValidationIssue]] = {}
+    for issue in extra_issues or []:
+        if issue.product_id is not None:
+            extra_by_product.setdefault(str(issue.product_id), []).append(issue)
     ready_product_ids: set[str] = set()
     if template_key == "douyin-miaoshou-v1":
         row_builder = miaoshou_product_rows
@@ -376,6 +381,7 @@ def export_batch(
             product, assets_by_product.get(str(product.id), VerifiedAssetUrls()),
             first_excel_row=start_row + len(all_rows),
         )
+        product_issues.extend(extra_by_product.get(str(product.id), []))
         all_rows.extend(rows)
         issues.extend(product_issues)
         if not any(item.level == IssueLevel.ERROR for item in product_issues):

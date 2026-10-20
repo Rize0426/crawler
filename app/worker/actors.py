@@ -31,8 +31,8 @@ from app.db.session import SessionLocal
 from PIL import Image
 
 from app.domain.contracts import (
-    AssetRole, BatchStatus, FieldSource, ImageTextLanguage, InputAsset, ProductDraft,
-    ProductStatus, SourceField, StepStatus,
+    AssetRole, BatchStatus, FieldSource, ImageTextLanguage, InputAsset, IssueLevel, ProductDraft,
+    ProductStatus, SourceField, StepStatus, ValidationIssue,
 )
 from app.product_sources.contracts import ProductSourceKind
 from app.domain.state_machine import aggregate_batch_status
@@ -750,6 +750,25 @@ def _export_finished_batch(db, batch: BatchRecord) -> set[str] | None:
     for product in products:
         records = db.scalars(select(AssetRecord).where(AssetRecord.product_id == product.id).order_by(AssetRecord.position)).all()
         assets_by_product[str(product.id)] = _verified_asset_urls(records)
+    image_tasks = db.scalars(select(ImageGenerationTaskRecord).where(
+        ImageGenerationTaskRecord.product_id.in_([item.id for item in products]),
+    )).all()
+    subject_review_issues = [
+        ValidationIssue(
+            level=IssueLevel.ERROR,
+            code="IMAGE_SUBJECT_VALIDATION_FAILED",
+            message=(
+                "图三主体复核失败，已阻止该商品进入校验通过的导出文件："
+                + str(((task.result or {}).get("subject_review") or {}).get("reason") or task.error_message or "主体身份不可信")
+            )[:1000],
+            product_id=task.product_id,
+            field="assets.03_features_function",
+        )
+        for task in image_tasks
+        if task.slot == "03_features_function"
+        and (task.result or {}).get("error_code") == "IMAGE_SUBJECT_VALIDATION_FAILED"
+        and not ((task.result or {}).get("subject_review") or {}).get("passed")
+    ]
 
     output_dir = get_settings().storage_root / "batches" / str(batch.id) / "artifacts"
     platform_template = get_platform_template(batch.template_key)
@@ -757,6 +776,7 @@ def _export_finished_batch(db, batch: BatchRecord) -> set[str] | None:
         str(batch.id), drafts, assets_by_product, output_dir,
         platform_template.template_path, platform_template.mapping_path,
         template_key=batch.template_key,
+        extra_issues=subject_review_issues,
     )
     # 导出校验报告是商品是否真正可导入的唯一依据；按商品聚合错误，避免
     # worker 仅凭阶段成功就把缺少图片或事实字段的商品标为 completed。
@@ -812,6 +832,10 @@ def _export_finished_batch(db, batch: BatchRecord) -> set[str] | None:
             str(draft.id), [draft], assets_by_product, product_dir,
             platform_template.template_path, platform_template.mapping_path,
             template_key=batch.template_key,
+            extra_issues=[
+                issue for issue in subject_review_issues
+                if issue.product_id == draft.id
+            ],
         )
         path = Path(single["artifacts"]["full"])
         exists = db.scalar(select(ArtifactRecord).where(
@@ -1377,10 +1401,19 @@ def _image_task_progress(task_id: UUID, snapshot: dict[str, object]) -> None:
             ImageGenerationTaskRecord.step_id == task.step_id,
         )).all()
         completed = sum(item.status == "succeeded" for item in slot_tasks)
-        if snapshot.get("state") == "completed" and task.status != "succeeded":
-            completed += 1
         total = len(slot_tasks)
         now = _utc_now()
+        previous = task.progress or {}
+        same_phase = (
+            previous.get("state") == snapshot.get("state")
+            and previous.get("request_attempt") == snapshot.get("request_attempt")
+            and previous.get("generation_round") == snapshot.get("generation_round")
+        )
+        task.progress = {
+            **snapshot,
+            "phase_started_at": previous.get("phase_started_at", now.isoformat()) if same_phase else now.isoformat(),
+            "updated_at": now.isoformat(),
+        }
         task.updated_at = now
         product.stage_snapshot = {
             **(product.stage_snapshot or {}), **snapshot,
@@ -1500,6 +1533,8 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
             return
         task.status = "waiting_slot"
         task.attempt += 1
+        manual_retry = bool(task.manual_retry)
+        task.progress = {"state": "waiting_product_slot", "updated_at": _utc_now().isoformat()}
         product.stage_snapshot = {
             **(product.stage_snapshot or {}), "stage": "generate_images", "state": "starting",
             "current_image_slot": task.slot, "updated_at": _utc_now().isoformat(),
@@ -1515,6 +1550,8 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
             progress_callback=lambda snapshot: _image_task_progress(identifier, snapshot),
             cancel_check=lambda: _image_task_cancelled(identifier),
             requested_image_slot=task.slot,
+            force_image_generation=manual_retry,
+            image_task_attempt=task.attempt,
         )
         db.commit()
         try:
@@ -1527,6 +1564,7 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
                 if task is None or product is None or step is None or task.status == "cancelled" or product.status == ProductStatus.CANCELLED.value:
                     return
                 task.status = "running"
+                task.progress = {"state": "preparing_references", "updated_at": _utc_now().isoformat()}
                 db.commit()
                 result = generate_images(context)
         except VisionRateLimited as error:
@@ -1538,6 +1576,10 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
                 task.dispatch_token = uuid4().hex
                 task.error_message = str(error)[:1000]
                 retry = (task.dispatch_token, max(1, int(error.retry_after)) * 1000)
+                task.progress = {
+                    "state": "rate_limit_wait", "retry_after_seconds": max(1, int(error.retry_after)),
+                    "updated_at": _utc_now().isoformat(),
+                }
             else:
                 task.status = "failed"
                 task.error_message = "图片服务持续不可用，槽位重试次数已耗尽"
@@ -1555,13 +1597,83 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
             if task.status == "cancelled" or product.status == ProductStatus.CANCELLED.value:
                 task.status = "cancelled"
             elif result.status == StepStatus.SUCCEEDED and result.data.get("images"):
-                task.status = "succeeded"
                 task.result = dict(result.data["images"][0])
                 task.error_message = None
+                try:
+                    if manual_retry:
+                        from app.assets.oss import OssAssetStore
+                        from app.config import load_dotenv, oss_is_configured
+
+                        task.progress = {
+                            "state": "uploading_retry", "phase_started_at": _utc_now().isoformat(),
+                            "updated_at": _utc_now().isoformat(),
+                        }
+                        output = Path(str(task.result["output"]))
+                        product_id = str(product.id)
+                        slot = task.slot
+                        # Publish the upload phase before performing network I/O.
+                        db.commit()
+                        config = load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+                        if not oss_is_configured(config):
+                            raise RuntimeError("图片已生成，但 OSS 未配置，无法完成单图重试上传")
+                        uploaded = OssAssetStore(config).upload(
+                            output, product_id=product_id, role=slot,
+                        )
+                        batch, product, step, task = _lock_image_task_records(db, identifier)
+                        if task is None or product is None or step is None:
+                            return
+                        if task.status == "cancelled" or product.status == ProductStatus.CANCELLED.value:
+                            return
+                        task.result = {
+                            **task.result,
+                            "oss": {
+                                "ok": bool(uploaded.get("ok")),
+                                "public_url": uploaded.get("public_url"),
+                                "public_reachable": bool(uploaded.get("public_reachable")),
+                                "public_status": uploaded.get("public_status"),
+                                "public_error": uploaded.get("public_error"),
+                                "object_key": uploaded.get("object_key"),
+                                "sha256": uploaded.get("sha256"),
+                            },
+                        }
+                        if not uploaded.get("ok") or not uploaded.get("public_reachable"):
+                            raise RuntimeError(
+                                f"图片已生成并上传，但公网访问校验失败：{uploaded.get('public_error') or '未知错误'}"
+                            )
+                        # Only replace the visible asset after the new OSS object is confirmed.
+                        # A failed manual retry therefore leaves the previous good image intact.
+                        _apply_stage_data(db, product, "generate_images", {"images": [task.result]})
+                        asset = db.scalar(select(AssetRecord).where(
+                            AssetRecord.product_id == product.id,
+                            AssetRecord.slot == task.slot,
+                            AssetRecord.origin == "generated",
+                        ))
+                        if asset is None:
+                            raise RuntimeError("图片已生成并上传，但找不到对应资产记录")
+                        asset.public_url = uploaded.get("public_url")
+                        asset.public_verified = True
+                    else:
+                        _apply_stage_data(db, product, "generate_images", {"images": [task.result]})
+                    task.status = "succeeded"
+                except Exception as error:
+                    batch, product, step, task = _lock_image_task_records(db, identifier)
+                    if task is None or product is None or step is None or task.status == "cancelled":
+                        return
+                    task.status = "failed"
+                    task.error_message = str(error)[:1000]
             else:
                 task.status = "failed"
+                if result.data.get("images"):
+                    task.result = dict(result.data["images"][0])
                 task.error_message = "; ".join(issue.message for issue in result.issues)[:1000] or "图片槽位生成失败"
-        if task.status == "failed":
+        if task.status in {"succeeded", "failed", "cancelled"}:
+            task.progress = {
+                **(task.progress or {}), "state": task.status,
+                "updated_at": _utc_now().isoformat(),
+            }
+        if manual_retry and task.status != "queued":
+            task.manual_retry = False
+        if task.status == "failed" and not manual_retry:
             siblings = db.scalars(select(ImageGenerationTaskRecord).where(
                 ImageGenerationTaskRecord.step_id == task.step_id,
                 ImageGenerationTaskRecord.status.in_(("blocked", "queued", "waiting_slot")),
@@ -1572,14 +1684,14 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
         tasks = db.scalars(select(ImageGenerationTaskRecord).where(
             ImageGenerationTaskRecord.step_id == task.step_id,
         ).order_by(ImageGenerationTaskRecord.position).with_for_update()).all()
-        if task.status == "succeeded":
+        if task.status == "succeeded" and not manual_retry:
             next_task = next((item for item in tasks if item.status == "blocked"), None)
             if next_task is not None:
                 next_task.status = "queued"
                 next_task.dispatch_token = uuid4().hex
                 retry = (next_task.dispatch_token, 0)
                 task_id = str(next_task.id)
-        if retry is None and _finish_image_generation_stage(db, product, step, tasks):
+        if not manual_retry and retry is None and _finish_image_generation_stage(db, product, step, tasks):
             resume_product_id = product.id
         db.commit()
     if retry is not None:

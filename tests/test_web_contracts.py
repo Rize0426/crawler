@@ -430,6 +430,89 @@ class BatchFormRunTests(unittest.TestCase):
         freeze.assert_not_called()
         send.assert_not_called()
 
+    def test_single_image_retry_queues_only_the_selected_slot(self) -> None:
+        """单图重试不能改商品终态、父步骤状态或顺带恢复其他槽位。"""
+
+        batch, record, _, _db = self.make_state(
+            batch_status="completed", product_status="completed",
+        )
+        step = api_routes.PipelineStepRecord(
+            id=uuid4(), product_id=record.id, name="generate_images",
+            status="succeeded", attempt=1, config_version="v1",
+        )
+        task = api_routes.ImageGenerationTaskRecord(
+            id=uuid4(), product_id=record.id, step_id=step.id,
+            slot="03_features_function", position=4, status="succeeded", attempt=1,
+        )
+
+        class Db(self.RouteDb):
+            def scalar(inner_self, statement):
+                inner_self.statements.append(statement)
+                model = statement.column_descriptions[0]["entity"]
+                if model is api_routes.BatchRecord:
+                    return batch
+                if model is api_routes.ProductRecord:
+                    return record
+                if model is api_routes.PipelineStepRecord:
+                    return step
+                if model is api_routes.ImageGenerationTaskRecord:
+                    return task
+                return None
+
+        db = Db(batch, [record])
+        with patch.object(api_routes.run_image_generation_slot, "send") as send:
+            response = api_routes.retry_generated_image(
+                record.id, "03_features_function", db, "test-user",
+            )
+
+        self.assertIn("不会自动重建 XLSX", response.message)
+        self.assertEqual(record.status, "completed")
+        self.assertEqual(step.status, "succeeded")
+        self.assertEqual(task.status, "queued")
+        self.assertTrue(task.manual_retry)
+        self.assertEqual(task.progress["state"], "queued")
+        self.assertTrue(task.dispatch_token)
+        send.assert_called_once_with(str(task.id), task.dispatch_token)
+
+        with patch.object(api_routes.run_image_generation_slot, "send") as send, self.assertRaises(HTTPException) as raised:
+            api_routes.retry_generated_image(record.id, task.slot, db, "test-user")
+        self.assertEqual(raised.exception.status_code, 409)
+        send.assert_not_called()
+
+        second_task = api_routes.ImageGenerationTaskRecord(
+            id=uuid4(), product_id=record.id, step_id=step.id,
+            slot="02_detail_closeup", position=3, status="succeeded", attempt=1,
+        )
+        with patch.object(api_routes.run_image_generation_slot, "send") as send:
+            task = second_task
+            api_routes.retry_generated_image(record.id, second_task.slot, db, "test-user")
+        self.assertEqual(second_task.status, "queued")
+        send.assert_called_once_with(str(second_task.id), second_task.dispatch_token)
+
+    def test_refresh_export_rejects_active_image_slot(self) -> None:
+        batch, record, _, _db = self.make_state(
+            batch_status="completed", product_status="completed",
+        )
+        task = api_routes.ImageGenerationTaskRecord(
+            id=uuid4(), product_id=record.id, step_id=uuid4(),
+            slot="03_features_function", position=4, status="running", attempt=2,
+        )
+
+        class Db(self.RouteDb):
+            def scalars(inner_self, statement):
+                inner_self.statements.append(statement)
+                model = statement.column_descriptions[0]["entity"]
+                values = [task] if model is api_routes.ImageGenerationTaskRecord else [record]
+                return SimpleNamespace(all=lambda: values)
+
+        db = Db(batch, [record])
+        with patch.object(api_routes, "finalize_batch_if_terminal") as finalize, self.assertRaises(HTTPException) as raised:
+            api_routes.refresh_batch_export(batch.id, db, "test-user")
+
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertFalse(db.committed)
+        finalize.assert_not_called()
+
     def test_cancel_batch_locks_batch_then_products_and_preserves_terminal_rows(self) -> None:
         """取消与 worker 回写使用相同锁顺序，且不改写已经结束的商品。"""
 

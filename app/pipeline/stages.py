@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
 from datetime import datetime
 from collections.abc import Callable
 from pathlib import Path
@@ -474,6 +475,7 @@ def generate_images(context: PipelineContext) -> StageResult:
         from app.generation.profiles import image_profile
         from app.product_sources import source_route_for_language, source_route_for_source
         from app.vision.reference_service import ensure_generation_references
+        from app.vision.generated_subject import FEATURE_SLOT, review_generated_feature_subject
 
         def report_progress(snapshot: dict[str, object]) -> None:
             if current.cancel_check and current.cancel_check():
@@ -574,6 +576,7 @@ def generate_images(context: PipelineContext) -> StageResult:
             slot_finished = snapshot.get("state") == "completed"
             report_progress({
                 **snapshot,
+                "state": "image_generated" if slot_finished else snapshot.get("state"),
                 "current_image_slot": slot,
                 "completed_image_slots": completed + (1 if slot_finished else 0),
                 "total_image_slots": profile.expected_count,
@@ -591,9 +594,15 @@ def generate_images(context: PipelineContext) -> StageResult:
             )]
         for slot_spec in requested_slots:
             slot = slot_spec.slot
-            request_key = hashlib.sha256(f"{stage_key}:{slot}".encode("utf-8")).hexdigest()
+            request_scope = f"{stage_key}:{slot}"
+            if current.force_image_generation:
+                request_scope += f":manual:{current.image_task_attempt}"
+            request_key = hashlib.sha256(request_scope.encode("utf-8")).hexdigest()
             previous = previous_results.get(slot)
-            if previous and previous.get("ok") and previous.get("output") and Path(str(previous["output"])).is_file():
+            if (
+                not current.force_image_generation and previous and previous.get("ok")
+                and previous.get("output") and Path(str(previous["output"])).is_file()
+            ):
                 results.append(previous)
                 continue
             report_progress({
@@ -606,19 +615,20 @@ def generate_images(context: PipelineContext) -> StageResult:
             module = module_by_slot.get(slot)
             is_product_main = slot in {"00_product_main_plain", "00_product_main_text"}
             if is_product_main:
+                retry_suffix = f".retry-{current.image_task_attempt}" if current.force_image_generation else ""
                 prompt = (
                     plain_product_main_image_prompt(title, product_copy)
                     if slot == "00_product_main_plain" else
                     product_main_image_prompt(title, product_name, product_info, current.image_text_language)
                 )
-                (prompt_dir / f"{slot}.txt").write_text(prompt, encoding="utf-8")
+                (prompt_dir / f"{slot}{retry_suffix}.txt").write_text(prompt, encoding="utf-8")
                 if current.service_options.skip_images or current.service_options.offline:
                     result = {"ok": False, "skipped": True, "error": "按运行配置跳过生图"}
                 elif not current.seed_images:
                     result = {"ok": False, "error": "缺少用户输入主图，无法生成商品主图", "attempts": 0}
                 else:
                     result = generate_product_main_image(
-                        config, prompt, current.output_dir / "images" / f"{slot}.jpg",
+                        config, prompt, current.output_dir / "images" / f"{slot}{retry_suffix}.jpg",
                         current.seed_images[0],
                         request_idempotency_key=request_key,
                         progress_callback=lambda snapshot, slot=slot, completed=len(results): slot_progress(snapshot, slot, completed),
@@ -654,25 +664,162 @@ def generate_images(context: PipelineContext) -> StageResult:
             )
             prompt = image_prompt(
                 module, product_copy, template, current.image_text_language,
-                external_reference_count=len(reference_paths),
+                external_reference_count=len(external_reference_paths),
                 component_colors=facts.get("component_colors"),
                 sku_count=facts.get("sku_count"),
                 **specification_options,
                 **detail_options_for_slot,
             )
-            (prompt_dir / f"{module['slot']}.txt").write_text(prompt, encoding="utf-8")
+            retry_suffix = f".retry-{current.image_task_attempt}" if current.force_image_generation else ""
+            output_path = current.output_dir / "images" / f"{module['slot']}{retry_suffix}.jpg"
+            (prompt_dir / f"{module['slot']}{retry_suffix}.txt").write_text(prompt, encoding="utf-8")
             if current.service_options.skip_images or current.service_options.offline:
                 result = {"ok": False, "skipped": True, "error": "按运行配置跳过生图"}
             else:
+                feature_review_attempts: list[dict[str, Any]] = []
+                regeneration_count = 0
+                feature_reference_paths = list(external_reference_paths)
+                generation_prompt = prompt
+                generation_key = request_key
+                generation_output = output_path
+                if slot == FEATURE_SLOT:
+                    generation_output = output_path.with_name(f"{output_path.stem}.candidate-1{output_path.suffix}")
                 result = generate_detail_image(
-                    config, prompt, current.output_dir / "images" / f"{module['slot']}.jpg",
+                    config, generation_prompt, generation_output,
                     references,
-                    external_reference_paths=external_reference_paths,
-                    request_idempotency_key=request_key,
+                    external_reference_paths=feature_reference_paths,
+                    request_idempotency_key=generation_key,
                     progress_callback=lambda snapshot, slot=slot, completed=len(results): slot_progress(snapshot, slot, completed),
                     cancel_check=current.cancel_check,
                     **detail_options,
                 )
+                if slot == FEATURE_SLOT and result.get("ok") and current.seed_images:
+                    audit_dir = current.output_dir / "audits"
+                    audit_dir.mkdir(parents=True, exist_ok=True)
+                    report_progress({"state": "reviewing_subject", "generation_round": 1})
+                    review = review_generated_feature_subject(
+                        original_image=current.seed_images[0],
+                        generated_image=Path(str(result["output"])),
+                        reference_images=feature_reference_paths,
+                        config=config,
+                        destination=audit_dir / f"{slot}.subject-review.1.json",
+                        generation_round=1,
+                    )
+                    feature_review_attempts.append(review)
+                    if not review.get("passed"):
+                        regeneration_count = 1
+                        report_progress({
+                            "state": "regenerating_after_review", "generation_round": 2,
+                            "review_reason": review.get("reason"),
+                        })
+                        # Keep one reference image to retain layout guidance while lowering
+                        # the chance that the model treats a reference product as the target.
+                        retry_references = feature_reference_paths[:1]
+                        retry_prompt = (
+                            image_prompt(
+                                module, product_copy, template, current.image_text_language,
+                                external_reference_count=len(retry_references),
+                                component_colors=facts.get("component_colors"),
+                                sku_count=facts.get("sku_count"),
+                                **specification_options,
+                                **detail_options_for_slot,
+                            )
+                            + "\n【主体复核未通过后的重新生成约束】\n"
+                            + "上一轮因目标商品身份或完整性不可信而被拒绝。只允许呈现 @图片1 中的目标商品，完整保留其轮廓、结构、部件、颜色、连接及组装状态。"
+                            + "参考图只用于版式，不得复制其商品或任何商品部件；不得添加、替换、融合或重构商品主体。忽略背景和文字对商品身份的影响。\n"
+                        )
+                        retry_key = hashlib.sha256(f"{request_key}:subject-retry:1".encode("utf-8")).hexdigest()
+                        retry_candidate = output_path.with_name(f"{output_path.stem}.candidate-2{output_path.suffix}")
+                        (prompt_dir / f"{module['slot']}{retry_suffix}.review-retry.txt").write_text(
+                            retry_prompt, encoding="utf-8",
+                        )
+                        retried = generate_detail_image(
+                            config, retry_prompt, retry_candidate,
+                            [*current.seed_images[:1], *retry_references],
+                            external_reference_paths=retry_references,
+                            request_idempotency_key=retry_key,
+                            progress_callback=lambda snapshot, slot=slot, completed=len(results): slot_progress(
+                                {**snapshot, "generation_round": 2, "review_reason": review.get("reason")}, slot, completed,
+                            ),
+                            cancel_check=current.cancel_check,
+                            **detail_options,
+                        )
+                        if retried.get("ok"):
+                            report_progress({"state": "reviewing_subject_again", "generation_round": 2})
+                            second_review = review_generated_feature_subject(
+                                original_image=current.seed_images[0],
+                                generated_image=Path(str(retried["output"])),
+                                reference_images=retry_references,
+                                config=config,
+                                destination=audit_dir / f"{slot}.subject-review.2.json",
+                                generation_round=2,
+                            )
+                            feature_review_attempts.append(second_review)
+                            if second_review.get("passed"):
+                                shutil.copy2(Path(str(retried["output"])), output_path)
+                                result = retried
+                                review = second_review
+                            else:
+                                review = second_review
+                                result = {
+                                    **retried, "ok": False, "error_code": "IMAGE_SUBJECT_VALIDATION_FAILED",
+                                    "error": f"图三主体复核两轮均未通过：{second_review.get('reason') or '低置信度'}",
+                                }
+                        else:
+                            result = {
+                                **retried, "ok": False, "error_code": "IMAGE_SUBJECT_VALIDATION_FAILED",
+                                "error": f"图三首轮主体复核未通过，减少参考图后重生失败：{retried.get('error') or '未知错误'}",
+                            }
+                        save_json(audit_dir / f"{slot}.subject-review.json", {
+                            "slot": slot, "passed": bool(review.get("passed")),
+                            "model": review.get("model"), "confidence": review.get("confidence"),
+                            "reason": review.get("reason"), "regeneration_count": regeneration_count,
+                            "reference_images_by_round": [
+                                [str(path.resolve()) for path in feature_reference_paths if path.is_file()],
+                                [str(path.resolve()) for path in retry_references if path.is_file()],
+                            ], "attempts": feature_review_attempts,
+                        })
+                    else:
+                        shutil.copy2(Path(str(result["output"])), output_path)
+                        save_json(audit_dir / f"{slot}.subject-review.json", {
+                            "slot": slot, "passed": True, "model": review.get("model"),
+                            "confidence": review.get("confidence"), "reason": review.get("reason"),
+                            "regeneration_count": 0, "attempts": feature_review_attempts,
+                        })
+                    result["subject_review"] = {
+                        key: review.get(key) for key in (
+                            "available", "passed", "model", "confidence", "identity_confidence",
+                            "subject_completeness", "target_subject_visible", "reference_product_intrusion",
+                            "subject_replaced", "reason", "generation_round", "threshold",
+                        )
+                    }
+                    result["subject_review_attempts"] = feature_review_attempts
+                    result["regeneration_count"] = regeneration_count
+                    if result.get("ok"):
+                        result["output"] = str(output_path.resolve())
+                    else:
+                        result["subject_review_failed"] = True
+                elif slot == FEATURE_SLOT and result.get("ok"):
+                    audit_dir = current.output_dir / "audits"
+                    audit_dir.mkdir(parents=True, exist_ok=True)
+                    review = review_generated_feature_subject(
+                        original_image=Path(""), generated_image=Path(str(result["output"])),
+                        reference_images=feature_reference_paths, config=config,
+                        destination=audit_dir / f"{slot}.subject-review.1.json", generation_round=1,
+                    )
+                    result.update({
+                        "ok": False, "error_code": "IMAGE_SUBJECT_VALIDATION_FAILED",
+                        "error": "缺少用户原始主图，无法校验图三主体身份",
+                        "subject_review": {
+                            key: review.get(key) for key in (
+                                "available", "passed", "model", "confidence", "identity_confidence",
+                                "subject_completeness", "target_subject_visible", "reference_product_intrusion",
+                                "subject_replaced", "reason", "generation_round", "threshold",
+                            )
+                        },
+                        "subject_review_attempts": [review], "regeneration_count": 0,
+                        "subject_review_failed": True,
+                    })
             result["slot"] = slot
             results.append(result)
             save_json(current.output_dir / f"{slot}.response.json", result)
@@ -681,7 +828,11 @@ def generate_images(context: PipelineContext) -> StageResult:
                 issues.append(ValidationIssue(
                     level=IssueLevel.ERROR,
                     code=str(result.get("error_code") or "IMAGE_GENERATION_FAILED"),
-                    message=f"图片槽位 {slot} 生成失败：{result.get('error', '未知错误')}",
+                    message=f"图片槽位 {slot} 生成失败：{result.get('error', '未知错误')}"
+                    + (
+                        f"；主体置信度 {result['subject_review'].get('confidence')}，理由：{result['subject_review'].get('reason')}"
+                        if result.get("subject_review_failed") and result.get("subject_review") else ""
+                    ),
                     product_id=current.product_id, field="assets",
                 ))
                 break

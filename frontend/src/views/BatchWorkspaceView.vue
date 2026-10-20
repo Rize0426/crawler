@@ -44,15 +44,19 @@ const uploadDialog = ref(false)
 const uploadRef = ref<UploadInstance | null>(null)
 const conflictMessage = ref('')
 const retryingProductId = ref('')
+const retryingImageKeys = ref(new Set<string>())
+const imageProgressNow = ref(Date.now())
+const imageProgressTimer = setInterval(() => { imageProgressNow.value = Date.now() }, 1000)
+const refreshingExport = ref(false)
 const validationIssues = ref<Array<{ message: string; field?: string | null }>>([])
 const previewVisible = ref(false)
 const previewLoading = ref(false)
 const previewName = ref('')
 const artifactPreview = ref<ArtifactPreview | null>(null)
 const generatedPreviewVisible = ref(false)
-const generatedPreviewProduct = ref<GeneratedImageProduct | null>(null)
+const generatedPreviewProductId = ref('')
 const generatedPreviewIndex = ref(0)
-const failedGeneratedImageIds = ref(new Set<string>())
+const failedGeneratedImageUrls = ref(new Set<string>())
 const expandedResultProducts = ref<string[]>([])
 const initializedResultBatchId = ref('')
 const runPending = ref(false)
@@ -89,7 +93,17 @@ const batch = useQuery({ queryKey: computed(() => ['batch', batchId.value]), que
 const templates = useQuery({ queryKey: ['platform-templates'], queryFn: api.listPlatformTemplates })
 const artifacts = useQuery({ queryKey: computed(() => ['artifacts', batchId.value]), queryFn: () => api.listArtifacts(batchId.value), enabled: computed(() => hasBatchId.value && store.activeTab === 'results') })
 const blockers = useQuery({ queryKey: computed(() => ['blockers', batchId.value]), queryFn: () => api.listBlockers(batchId.value), enabled: computed(() => hasBatchId.value && store.activeTab === 'results') })
-const generatedImages = useQuery({ queryKey: computed(() => ['generated-images', batchId.value]), queryFn: () => api.listGeneratedImages(batchId.value), enabled: computed(() => hasBatchId.value && store.activeTab === 'results') })
+const generatedImages = useQuery({
+  queryKey: computed(() => ['generated-images', batchId.value]),
+  queryFn: () => api.listGeneratedImages(batchId.value),
+  enabled: computed(() => hasBatchId.value && store.activeTab === 'results'),
+  refetchInterval: (query) => {
+    const payload = query.state.data as { products?: GeneratedImageProduct[] } | undefined
+    return ['queued', 'running'].includes(batch.data.value?.status ?? '')
+      || payload?.products?.some((product) => product.slots.some((slot) => ['queued', 'waiting_slot', 'running'].includes(slot.task_status ?? 'pending')))
+      ? 2500 : false
+  },
+})
 const importJobs = useQuery({
   queryKey: computed(() => ['imports', batchId.value]),
   queryFn: () => api.listImports(batchId.value),
@@ -133,6 +147,13 @@ const dimensionDetails = computed({
   },
 })
 const generatedProducts = computed<GeneratedImageProduct[]>(() => generatedImages.data.value?.products ?? [])
+const canRefreshExport = computed(() => (
+  (isMiaoshouForm.value || isAmazonForm.value)
+  && products.value.length > 0
+  && products.value.every((product) => ['completed', 'completed_with_blockers', 'failed', 'cancelled'].includes(product.status))
+  && retryingImageKeys.value.size === 0
+  && !generatedProducts.value.some((product) => product.slots.some((slot) => ['queued', 'waiting_slot', 'running', 'blocked'].includes(slot.task_status ?? 'pending')))
+))
 const productById = computed(() => new Map(products.value.map((product) => [product.id, product])))
 const productDisplayName = (productId?: string | null) => {
   if (!productId) return '批次汇总'
@@ -168,15 +189,57 @@ function orderedGeneratedImages(productImages: GeneratedImageProduct) {
 function generatedCount(productImages: GeneratedImageProduct) {
   return productImages.slots.filter((slot) => imageForSlot(productImages, slot.slot)).length
 }
-const generatedPreviewImages = computed(() => generatedPreviewProduct.value
-  ? orderedGeneratedImages(generatedPreviewProduct.value)
-  : [])
+function imageSlotCanRetry(productImages: GeneratedImageProduct, slot: GeneratedImageProduct['slots'][number]) {
+  return !activeProductStatuses.has(productStatus(productImages.product_id))
+    && !retryingImageKeys.value.has(`${productImages.product_id}:${slot.slot}`)
+    && !['queued', 'waiting_slot', 'running', 'blocked'].includes(slot.task_status ?? 'pending')
+}
+function imageSlotIsActive(productId: string, slot: GeneratedImageProduct['slots'][number]) {
+  return retryingImageKeys.value.has(`${productId}:${slot.slot}`)
+    || ['queued', 'waiting_slot', 'running'].includes(slot.task_status ?? '')
+}
+function imageSlotProgressLabel(productId: string, slot: GeneratedImageProduct['slots'][number], hasImage: boolean) {
+  if (retryingImageKeys.value.has(`${productId}:${slot.slot}`)) return '正在提交重试'
+  if (slot.task_status === 'failed') return slot.error_message || '生成失败'
+  if (slot.task_status === 'cancelled') return slot.error_message || '已停止'
+  if (slot.task_status === 'succeeded') return slot.attempt && slot.attempt > 1 ? '重试已完成' : '生成已完成'
+  if (slot.task_status === 'blocked') return '等待前序图片完成'
+  const progress = slot.progress
+  const state = progress?.state
+  const labels: Record<string, string> = {
+    queued: '已排队', waiting_product_slot: '等待同商品其他图片完成',
+    preparing_references: '准备参考图', waiting_image_slot: '等待图片服务并发位',
+    requesting: progress?.generation_round === 2 ? '换策略重新生成图三' : '模型生成中',
+    retrying: '请求异常，自动重试中', image_generated: '图片已生成，正在处理',
+    reviewing_subject: '图三主体校验中（第1轮）',
+    regenerating_after_review: '主体校验未通过，换策略重新生成',
+    reviewing_subject_again: '图三主体校验中（第2轮）',
+    uploading_retry: '上传 OSS 并验证访问', rate_limit_wait: '图片服务繁忙，等待重试',
+  }
+  const label = labels[state ?? ''] ?? (
+    slot.task_status === 'queued' ? '已排队'
+      : slot.task_status === 'waiting_slot' ? '等待同商品其他图片完成'
+        : slot.task_status === 'running' ? '生成中'
+          : hasImage ? '图片可用' : '等待生成'
+  )
+  const request = progress?.request_attempt && progress.max_attempts
+    ? ` · 请求 ${progress.request_attempt}/${progress.max_attempts}` : ''
+  const startedAt = Date.parse(progress?.phase_started_at ?? '')
+  const elapsed = Number.isFinite(startedAt)
+    ? Math.max(0, Math.floor((imageProgressNow.value - startedAt) / 1000))
+    : progress?.request_elapsed_seconds ?? 0
+  return `${label}${request}${elapsed ? ` · ${elapsed}s` : ''}`
+}
+const generatedPreviewImages = computed(() => {
+  const product = generatedProducts.value.find((item) => item.product_id === generatedPreviewProductId.value)
+  return product ? orderedGeneratedImages(product) : []
+})
 const generatedPreviewImage = computed(() => generatedPreviewImages.value[generatedPreviewIndex.value])
 function openGeneratedPreview(productImages: GeneratedImageProduct, slot: string) {
   const images = orderedGeneratedImages(productImages)
   const index = images.findIndex((image) => image.slot === slot)
   if (index < 0) return
-  generatedPreviewProduct.value = productImages
+  generatedPreviewProductId.value = productImages.product_id
   generatedPreviewIndex.value = index
   generatedPreviewVisible.value = true
 }
@@ -184,8 +247,8 @@ function moveGeneratedPreview(offset: number) {
   const count = generatedPreviewImages.value.length
   if (count) generatedPreviewIndex.value = (generatedPreviewIndex.value + offset + count) % count
 }
-function markGeneratedImageFailed(id: string) {
-  failedGeneratedImageIds.value = new Set([...failedGeneratedImageIds.value, id])
+function markGeneratedImageFailed(url: string) {
+  failedGeneratedImageUrls.value = new Set([...failedGeneratedImageUrls.value, url])
 }
 const selected = computed(() => products.value.find((item) => item.id === store.selectedProductId) ?? products.value[0])
 // 排队与执行期间保持本次确认输入不变，防止后续保存使不同阶段读取不同版本。
@@ -597,6 +660,51 @@ async function retryProduct(productId: string) {
   }
 }
 
+async function retryGeneratedImage(productId: string, slot: string) {
+  const key = `${productId}:${slot}`
+  if (retryingImageKeys.value.has(key)) return
+  retryingImageKeys.value = new Set([...retryingImageKeys.value, key])
+  try {
+    await api.retryGeneratedImage(productId, slot)
+    queryClient.setQueryData<{ products: GeneratedImageProduct[] }>(['generated-images', batchId.value], (previous) => previous && ({
+      ...previous,
+      products: previous.products.map((product) => product.product_id === productId ? {
+        ...product,
+        slots: product.slots.map((item) => item.slot === slot ? {
+          ...item, task_status: 'queued', manual_retry: true, error_message: null,
+          progress: { state: 'queued' },
+        } : item),
+      } : product),
+    }))
+    await queryClient.invalidateQueries({ queryKey: ['generated-images', batchId.value] })
+    ElMessage.success('该图片已单独重新入队；完成后需手动刷新 XLSX')
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '单图重试失败')
+    await queryClient.invalidateQueries({ queryKey: ['generated-images', batchId.value] })
+  } finally {
+    const pending = new Set(retryingImageKeys.value)
+    pending.delete(key)
+    retryingImageKeys.value = pending
+  }
+}
+
+async function refreshLatestExport() {
+  refreshingExport.value = true
+  try {
+    await api.refreshBatchExport(batchId.value)
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['artifacts', batchId.value] }),
+      queryClient.invalidateQueries({ queryKey: ['blockers', batchId.value] }),
+      queryClient.invalidateQueries({ queryKey: ['batch', batchId.value] }),
+    ])
+    ElMessage.success('最新 XLSX 已生成')
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '刷新 XLSX 失败')
+  } finally {
+    refreshingExport.value = false
+  }
+}
+
 async function copyGeneratedUrl(image: GeneratedImage) {
   const value = image.copy_url.startsWith('http') ? image.copy_url : new URL(image.copy_url, window.location.origin).href
   try {
@@ -607,7 +715,10 @@ async function copyGeneratedUrl(image: GeneratedImage) {
   }
 }
 
-onBeforeUnmount(() => eventSource?.close())
+onBeforeUnmount(() => {
+  eventSource?.close()
+  clearInterval(imageProgressTimer)
+})
 </script>
 
 <template>
@@ -782,6 +893,7 @@ onBeforeUnmount(() => eventSource?.close())
         <section class="result-actions">
           <a v-if="isMiaoshouForm || isAmazonForm" class="el-button el-button--primary" :href="`/api/v1/batches/${batchId}/result.xlsx`"><Download :size="16" />{{ isMiaoshouForm ? '下载妙手 XLSX' : '下载 Amazon 批量导入 XLSX' }}</a>
           <a v-if="isMiaoshouForm || isAmazonForm" class="el-button" :href="`/api/v1/batches/${batchId}/validated-result.xlsx`"><FileCheck2 :size="16" />下载仅通过校验的数据</a>
+          <el-button v-if="isMiaoshouForm || isAmazonForm" :icon="FileCheck2" :loading="refreshingExport" :disabled="!canRefreshExport" @click="refreshLatestExport">重新生成最新 XLSX</el-button>
         </section>
         <section class="batch-image-results">
           <el-collapse v-model="expandedResultProducts">
@@ -789,20 +901,29 @@ onBeforeUnmount(() => eventSource?.close())
               <template #title>
                 <div class="generated-product-heading">
                   <div class="generated-product-title"><h3>{{ productDisplayName(productImages.product_id) }}</h3><p>{{ productSpu(productImages.product_id) }} · 已生成 {{ generatedCount(productImages) }}/{{ productImages.expected_count }} 张 · {{ imageStrategyLabel(productImages.strategy_version) }}</p></div>
-                  <div class="generated-product-summary"><el-tag v-if="productBlockerCount(productImages.product_id)" type="danger" effect="plain">{{ productBlockerCount(productImages.product_id) }} 个阻塞</el-tag><el-tag effect="plain">{{ statusLabel[productStatus(productImages.product_id)] ?? productStatus(productImages.product_id) }}</el-tag></div>
+                  <div class="generated-product-summary"><el-tag v-if="productImages.slots.some(slot => imageSlotIsActive(productImages.product_id, slot))" type="warning" effect="plain">{{ productImages.slots.filter(slot => imageSlotIsActive(productImages.product_id, slot)).length }} 张图片处理中</el-tag><el-tag v-if="productBlockerCount(productImages.product_id)" type="danger" effect="plain">{{ productBlockerCount(productImages.product_id) }} 个阻塞</el-tag><el-tag effect="plain">{{ statusLabel[productStatus(productImages.product_id)] ?? productStatus(productImages.product_id) }}</el-tag></div>
                 </div>
               </template>
               <template v-if="expandedResultProducts.includes(productImages.product_id)">
                 <el-alert v-if="generatedCount(productImages) < productImages.expected_count" class="generated-product-warning" title="部分图片尚未生成" type="warning" show-icon :closable="false" />
                 <div class="generated-product-grid">
-                  <article v-for="slot in productImages.slots" :key="slot.slot" class="batch-image-item" :class="{ 'is-missing': !imageForSlot(productImages, slot.slot) }">
+                  <article v-for="slot in productImages.slots" :key="slot.slot" class="batch-image-item" :class="{ 'is-missing': !imageForSlot(productImages, slot.slot), 'is-processing': imageSlotIsActive(productImages.product_id, slot) }" :aria-busy="imageSlotIsActive(productImages.product_id, slot)">
                     <template v-if="imageForSlot(productImages, slot.slot)">
-                      <button class="generated-preview-trigger" type="button" :aria-label="`预览${slot.label}`" @click="openGeneratedPreview(productImages, slot.slot)"><img :src="imageForSlot(productImages, slot.slot)!.preview_url" :alt="slot.label" @error="markGeneratedImageFailed(imageForSlot(productImages, slot.slot)!.id)" /></button>
-                      <div class="generated-image-meta"><strong>{{ slot.label }}</strong><small>{{ slot.usage }} · {{ imageForSlot(productImages, slot.slot)!.status === 'uploaded' ? '已上传验证' : '已生成待上传' }}</small><small v-if="failedGeneratedImageIds.has(imageForSlot(productImages, slot.slot)!.id)" class="image-load-error">浏览器加载失败，可下载原图后检查</small></div>
-                      <div class="table-actions"><el-button :icon="Eye" circle title="预览图片" @click="openGeneratedPreview(productImages, slot.slot)" /><el-button :icon="Clipboard" circle title="复制 URL" @click="copyGeneratedUrl(imageForSlot(productImages, slot.slot)!)" /><el-button :icon="Download" circle title="下载原图" tag="a" :href="imageForSlot(productImages, slot.slot)!.download_url" /></div>
+                      <button class="generated-preview-trigger" type="button" :aria-label="`预览${slot.label}`" @click="openGeneratedPreview(productImages, slot.slot)"><img :key="imageForSlot(productImages, slot.slot)!.preview_url" :src="imageForSlot(productImages, slot.slot)!.preview_url" :alt="slot.label" @error="markGeneratedImageFailed(imageForSlot(productImages, slot.slot)!.preview_url)" /></button>
+                      <div class="generated-image-meta">
+                        <strong>{{ slot.label }}</strong>
+                        <small>{{ slot.usage }} · {{ imageForSlot(productImages, slot.slot)!.status === 'uploaded' ? '已上传验证' : '已生成待上传' }}</small>
+                        <small class="image-task-progress" :class="{ 'image-load-error': slot.task_status === 'failed' }" role="status"><LoaderCircle v-if="imageSlotIsActive(productImages.product_id, slot)" :size="12" class="spinning" />{{ imageSlotProgressLabel(productImages.product_id, slot, true) }}</small>
+                        <small v-if="imageSlotIsActive(productImages.product_id, slot)">当前展示上次生成的图片</small>
+                        <small v-if="slot.progress?.review_reason && imageSlotIsActive(productImages.product_id, slot)">{{ slot.progress.review_reason }}</small>
+                        <small v-if="slot.subject_review && !slot.subject_review.passed && !imageSlotIsActive(productImages.product_id, slot)" class="image-load-error">图三主体复核未通过 · 置信度 {{ slot.subject_review.confidence ?? 0 }} · {{ slot.subject_review.reason || '结果不确定' }}</small>
+                        <small v-if="failedGeneratedImageUrls.has(imageForSlot(productImages, slot.slot)!.preview_url)" class="image-load-error">浏览器加载失败，可下载原图后检查</small>
+                      </div>
+                      <div class="table-actions"><el-button :icon="Eye" circle title="预览图片" @click="openGeneratedPreview(productImages, slot.slot)" /><el-button :icon="Clipboard" circle title="复制 URL" @click="copyGeneratedUrl(imageForSlot(productImages, slot.slot)!)" /><el-button :icon="Download" circle title="下载原图" tag="a" :href="imageForSlot(productImages, slot.slot)!.download_url" /><el-button :icon="RotateCcw" circle title="重新生成此图片" :loading="imageSlotIsActive(productImages.product_id, slot)" :disabled="!imageSlotCanRetry(productImages, slot)" @click="retryGeneratedImage(productImages.product_id, slot.slot)" /></div>
                     </template>
                     <template v-else>
-                      <div class="image-slot-placeholder"><strong>{{ slot.label }}</strong><small>等待生成 · {{ slot.usage }}</small></div>
+                      <div class="image-slot-placeholder"><strong>{{ slot.label }}</strong><small>{{ slot.usage }}</small><small class="image-task-progress" :class="{ 'image-load-error': slot.task_status === 'failed' }" role="status"><LoaderCircle v-if="imageSlotIsActive(productImages.product_id, slot)" :size="12" class="spinning" />{{ imageSlotProgressLabel(productImages.product_id, slot, false) }}</small><small v-if="slot.subject_review && !slot.subject_review.passed && !imageSlotIsActive(productImages.product_id, slot)" class="image-load-error">主体复核未通过 · 置信度 {{ slot.subject_review.confidence ?? 0 }} · {{ slot.subject_review.reason || '结果不确定' }}</small></div>
+                      <el-button class="missing-slot-retry" :icon="RotateCcw" circle title="重新生成此图片" :loading="imageSlotIsActive(productImages.product_id, slot)" :disabled="!imageSlotCanRetry(productImages, slot)" @click="retryGeneratedImage(productImages.product_id, slot.slot)" />
                     </template>
                   </article>
                 </div>
@@ -850,7 +971,7 @@ onBeforeUnmount(() => eventSource?.close())
     </el-dialog>
     <el-dialog v-model="generatedPreviewVisible" :title="generatedPreviewImage?.label || '生成图片预览'" width="min(960px, 94vw)" class="generated-preview-dialog">
       <div v-if="generatedPreviewImage" class="generated-image-preview">
-        <img :src="generatedPreviewImage.preview_url" :alt="generatedPreviewImage.label || generatedPreviewImage.slot" @error="markGeneratedImageFailed(generatedPreviewImage.id)" />
+        <img :key="generatedPreviewImage.preview_url" :src="generatedPreviewImage.preview_url" :alt="generatedPreviewImage.label || generatedPreviewImage.slot" @error="markGeneratedImageFailed(generatedPreviewImage.preview_url)" />
         <div class="generated-preview-controls">
           <el-button :icon="ChevronLeft" circle title="上一张" :disabled="generatedPreviewImages.length < 2" @click="moveGeneratedPreview(-1)" />
           <span>{{ generatedPreviewIndex + 1 }} / {{ generatedPreviewImages.length }} · {{ generatedPreviewImage.usage }}</span>

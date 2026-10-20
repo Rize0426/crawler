@@ -1307,7 +1307,10 @@ class PipelineLogicTests(unittest.TestCase):
 
             with patch("app.config.load_dotenv", return_value={}), patch(
                 "app.vision.reference_service.ensure_generation_references", side_effect=select_references,
-            ), patch.object(image_generation, "generate_detail_image", side_effect=crash_after_first):
+            ), patch.object(image_generation, "generate_detail_image", side_effect=crash_after_first), patch(
+                "app.vision.generated_subject.review_generated_feature_subject",
+                return_value={"available": True, "passed": True, "confidence": 0.99, "reason": "match"},
+            ):
                 with self.assertRaisesRegex(RuntimeError, "worker crashed"):
                     pipeline_stages.generate_images(context)
 
@@ -1325,7 +1328,10 @@ class PipelineLogicTests(unittest.TestCase):
 
             with patch("app.config.load_dotenv", return_value={}), patch(
                 "app.vision.reference_service.ensure_generation_references", side_effect=select_references,
-            ), patch.object(image_generation, "generate_detail_image", side_effect=finish_remaining) as generate:
+            ), patch.object(image_generation, "generate_detail_image", side_effect=finish_remaining) as generate, patch(
+                "app.vision.generated_subject.review_generated_feature_subject",
+                return_value={"available": True, "passed": True, "confidence": 0.99, "reason": "match"},
+            ):
                 result = pipeline_stages.generate_images(context)
 
             self.assertEqual(generate.call_count, 3)

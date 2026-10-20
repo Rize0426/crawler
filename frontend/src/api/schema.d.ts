@@ -310,7 +310,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Cancel Batch */
+        /**
+         * Cancel Batch
+         * @description 按运行/编辑相同的锁顺序记录取消，避免 worker 旧快照覆盖取消状态。
+         */
         post: operations["cancel_batch_api_v1_batches__batch_id__cancel_post"];
         delete?: never;
         options?: never;
@@ -443,6 +446,46 @@ export interface paths {
         get: operations["list_generated_images_api_v1_batches__batch_id__generated_images_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/products/{product_id}/generated-images/{slot}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Retry Generated Image
+         * @description 仅重新生成一个已终结槽位，不恢复商品流水线，也不重建批次 XLSX。
+         */
+        post: operations["retry_generated_image_api_v1_products__product_id__generated_images__slot__retry_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/batches/{batch_id}/refresh-export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Refresh Batch Export
+         * @description 显式使用当前资产与表单快照重建批次 XLSX。
+         */
+        post: operations["refresh_batch_export_api_v1_batches__batch_id__refresh_export_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -886,6 +929,31 @@ export interface components {
             width: number;
             /** Height */
             height: number;
+            /**
+             * Task Status
+             * @default pending
+             */
+            task_status: string;
+            /** Error Message */
+            error_message?: string | null;
+            /**
+             * Attempt
+             * @default 0
+             */
+            attempt: number;
+            /**
+             * Manual Retry
+             * @default false
+             */
+            manual_retry: boolean;
+            /** Progress */
+            progress?: {
+                [key: string]: unknown;
+            } | null;
+            /** Subject Review */
+            subject_review?: {
+                [key: string]: unknown;
+            } | null;
         };
         /** GeneratedImagesResponse */
         GeneratedImagesResponse: {
@@ -1109,6 +1177,10 @@ export interface components {
             conflicts?: string[];
             /** Last Error */
             last_error?: string | null;
+            /** Stage Snapshot */
+            stage_snapshot?: {
+                [key: string]: unknown;
+            };
             /**
              * Created At
              * Format: date-time
@@ -1174,6 +1246,10 @@ export interface components {
             conflicts?: string[];
             /** Last Error */
             last_error?: string | null;
+            /** Stage Snapshot */
+            stage_snapshot?: {
+                [key: string]: unknown;
+            };
             /**
              * Created At
              * Format: date-time
@@ -2404,6 +2480,73 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GeneratedImagesResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    retry_generated_image_api_v1_products__product_id__generated_images__slot__retry_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-user-id"?: string | null;
+            };
+            path: {
+                product_id: string;
+                slot: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MessageResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    refresh_batch_export_api_v1_batches__batch_id__refresh_export_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-user-id"?: string | null;
+            };
+            path: {
+                batch_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MessageResponse"];
                 };
             };
             /** @description Validation Error */

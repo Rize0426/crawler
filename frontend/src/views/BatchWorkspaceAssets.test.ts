@@ -21,6 +21,7 @@ vi.mock('../api/client', () => ({ api: {
   getBatch: vi.fn(), listPlatformTemplates: vi.fn(), listImports: vi.fn(), saveProduct: vi.fn(),
   uploadProductAssets: vi.fn(), deleteProductAsset: vi.fn(),
   listArtifacts: vi.fn(), listBlockers: vi.fn(), listGeneratedImages: vi.fn(),
+  retryGeneratedImage: vi.fn(), refreshBatchExport: vi.fn(),
 } }))
 
 const copy = <T,>(value: T): T => JSON.parse(JSON.stringify(value))
@@ -67,7 +68,8 @@ async function mountPage() {
       ElCollapse: passthrough,
       ElCollapseItem: { props: ['name'], template: '<section class="generated-product-results"><header><slot name="title" /></header><slot /></section>' },
       ElSegmented: true, ElAlert: true, ElTag: true, ElInputNumber: true, ElCheckbox: true,
-      ElEmpty: true, ElTable: true, ElTableColumn: true, ElIcon: true, ElUpload: true, ElDialog: true,
+      ElEmpty: true, ElTable: true, ElTableColumn: true, ElIcon: true, ElUpload: true,
+      ElDialog: { props: ['modelValue'], template: '<div v-if="modelValue" class="test-dialog"><slot /></div>' },
       ElFormItem: { props: ['label'], template: '<label :data-label="label"><slot /></label>' },
       ElButton: { props: ['disabled', 'loading'], template: '<button :disabled="disabled || loading"><slot /></button>' },
       ElInput: { props: ['modelValue'], emits: ['update:modelValue'],
@@ -96,6 +98,7 @@ beforeEach(() => {
   vi.mocked(api.listArtifacts).mockResolvedValue([])
   vi.mocked(api.listBlockers).mockResolvedValue([])
   vi.mocked(api.listGeneratedImages).mockResolvedValue({ products: [] })
+  vi.mocked(api.retryGeneratedImage).mockResolvedValue({ message: 'Queued' })
   confirm.mockResolvedValue(undefined)
   vi.mocked(api.uploadProductAssets).mockImplementation(async (_id, _version, _files, role) => {
     server.products[0].assets.push(image('new', role))
@@ -182,6 +185,100 @@ describe('template result displays', () => {
     expect(wrapper.findAll('.generated-product-grid .is-missing')).toHaveLength(6)
     expect(wrapper.find('.generated-product-heading').text()).toContain('已生成 0/6 张')
     expect(wrapper.find('.generated-product-warning').exists()).toBe(true)
+  })
+})
+
+function retryableImages(): GeneratedImageProduct {
+  return {
+    product_id: 'product-1', expected_count: 2, strategy_version: 'amazon-detail-four-v1',
+    slots: ['02_detail_closeup', '03_features_function'].map((slot, index) => ({
+      slot, order: index + 1, label: slot, usage: 'Details', width: 960, height: 960,
+      task_status: 'succeeded', attempt: 1,
+    })),
+    images: ['02_detail_closeup', '03_features_function'].map((slot) => ({
+      id: slot, product_id: 'product-1', slot, filename: `${slot}.jpg`,
+      preview_url: `/preview/${slot}?v=old`, download_url: `/download/${slot}?v=old`,
+      copy_url: '/image.jpg', address_type: 'public', status: 'uploaded',
+    })),
+  }
+}
+
+describe('image retry progress', () => {
+  it('tracks two submissions independently and keeps queued slots disabled', async () => {
+    server.products[0].status = 'completed'
+    const result = retryableImages()
+    vi.mocked(api.listGeneratedImages).mockImplementation(async () => copy({ products: [result] }))
+    const finish = new Map<string, () => void>()
+    vi.mocked(api.retryGeneratedImage).mockImplementation((_productId, slot) => new Promise((resolve) => {
+      finish.set(slot, () => {
+        result.slots.find((item) => item.slot === slot)!.task_status = 'queued'
+        resolve({ message: 'Queued' })
+      })
+    }))
+    await mountPage()
+    useWorkspaceStore().activeTab = 'results'
+    await flushPromises()
+    const buttons = wrapper.findAll('button[title="重新生成此图片"]')
+    await buttons[0].trigger('click')
+    expect(buttons[0].attributes('disabled')).toBeDefined()
+    expect(buttons[1].attributes('disabled')).toBeUndefined()
+    await buttons[1].trigger('click')
+    expect(wrapper.findAll('.image-task-progress').map((item) => item.text())).toEqual(['正在提交重试', '正在提交重试'])
+    expect(api.retryGeneratedImage).toHaveBeenCalledTimes(2)
+    finish.get('02_detail_closeup')!()
+    await flushPromises()
+    expect(wrapper.findAll('.image-task-progress').map((item) => item.text())).toEqual(['已排队', '正在提交重试'])
+    expect(buttons.every((button) => button.attributes('disabled') !== undefined)).toBe(true)
+    finish.get('03_features_function')!()
+    await flushPromises()
+    expect(wrapper.findAll('.image-task-progress').map((item) => item.text())).toEqual(['已排队', '已排队'])
+    expect(wrapper.findAll('button').find((button) => button.text() === '重新生成最新 XLSX')!.attributes('disabled')).toBeDefined()
+  })
+
+  it.each([
+    ['waiting_product_slot', '等待同商品其他图片完成'],
+    ['waiting_image_slot', '等待图片服务并发位'],
+    ['requesting', '换策略重新生成图三'],
+    ['reviewing_subject', '图三主体校验中（第1轮）'],
+    ['reviewing_subject_again', '图三主体校验中（第2轮）'],
+    ['uploading_retry', '上传 OSS 并验证访问'],
+  ])('shows the %s phase beside the previous image', async (state, label) => {
+    server.products[0].status = 'completed'
+    const result = retryableImages()
+    result.slots[1].task_status = 'running'
+    result.slots[1].progress = { state, generation_round: 2, request_attempt: 2, max_attempts: 3 }
+    vi.mocked(api.listGeneratedImages).mockResolvedValue({ products: [result] })
+    await mountPage()
+    useWorkspaceStore().activeTab = 'results'
+    await flushPromises()
+    const card = wrapper.findAll('.batch-image-item')[1]
+    expect(card.find('.image-task-progress').text()).toContain(label)
+    expect(card.find('.image-task-progress').text()).toContain('请求 2/3')
+    expect(card.text()).toContain('当前展示上次生成的图片')
+    expect(card.attributes('aria-busy')).toBe('true')
+  })
+
+  it('updates both thumbnail and open preview when the same asset gets a new version', async () => {
+    server.products[0].status = 'completed'
+    const result = retryableImages()
+    vi.mocked(api.listGeneratedImages).mockResolvedValue({ products: [result] })
+    await mountPage()
+    useWorkspaceStore().activeTab = 'results'
+    await flushPromises()
+    await wrapper.findAll('.generated-preview-trigger')[1].trigger('click')
+    const oldUrl = result.images[1].preview_url
+    await wrapper.findAll('.generated-preview-trigger img')[1].trigger('error')
+    expect(wrapper.text()).toContain('浏览器加载失败')
+    const updated = copy(result)
+    updated.images[1].preview_url = '/preview/03_features_function?v=new'
+    updated.slots[1].attempt = 2
+    queryClient.setQueryData(['generated-images', 'batch-1'], { products: [updated] })
+    await flushPromises()
+    expect(wrapper.findAll('.generated-preview-trigger img')[1].attributes('src')).toBe(updated.images[1].preview_url)
+    expect(wrapper.find('.generated-image-preview img').attributes('src')).toBe(updated.images[1].preview_url)
+    expect(wrapper.findAll(`img[src="${oldUrl}"]`)).toHaveLength(0)
+    expect(wrapper.text()).not.toContain('浏览器加载失败')
+    expect(wrapper.text()).toContain('重试已完成')
   })
 })
 

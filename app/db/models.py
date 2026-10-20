@@ -164,8 +164,10 @@ class ImageGenerationTaskRecord(TimestampMixin, Base):
     position: Mapped[int] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(40), index=True, default="queued")
     attempt: Mapped[int] = mapped_column(Integer, default=0)
+    manual_retry: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     dispatch_token: Mapped[str | None] = mapped_column(String(32), nullable=True)
     result: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    progress: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 

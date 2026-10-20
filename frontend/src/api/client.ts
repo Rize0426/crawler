@@ -18,7 +18,7 @@ export type BatchSummary = components['schemas']['BatchSummary'] & {
 }
 type GeneratedProductDraft = DeepRequired<components['schemas']['ProductDraft-Output']>
 type GeneratedAsset = GeneratedProductDraft['assets'][number]
-export type ProductDraft = Omit<GeneratedProductDraft, 'assets'> & {
+export type ProductDraft = Omit<GeneratedProductDraft, 'assets' | 'stage_snapshot'> & {
   assets: Array<Omit<GeneratedAsset, 'role'> & {
     role: string
     sku_id: string | null
@@ -98,6 +98,32 @@ export interface GeneratedImageSlot {
   usage: string
   width: number
   height: number
+  task_status?: 'pending' | 'blocked' | 'queued' | 'waiting_slot' | 'running' | 'succeeded' | 'failed' | 'cancelled' | string
+  error_message?: string | null
+  attempt?: number
+  manual_retry?: boolean
+  progress?: {
+    state?: string
+    request_attempt?: number
+    max_attempts?: number
+    request_elapsed_seconds?: number
+    generation_round?: number
+    review_reason?: string
+    retry_after_seconds?: number
+    phase_started_at?: string
+    updated_at?: string
+  } | null
+  subject_review?: {
+    available?: boolean
+    passed?: boolean
+    model?: string
+    confidence?: number
+    identity_confidence?: number
+    subject_completeness?: number
+    reason?: string
+    generation_round?: number
+    threshold?: number
+  } | null
 }
 export interface GeneratedImageProduct {
   product_id: string
@@ -196,6 +222,12 @@ export const api = {
   previewArtifact: (id: string) => request<ArtifactPreview>(`/api/v1/artifacts/${id}/preview`),
   listBlockers: (id: string) => request<BatchBlocker[]>(`/api/v1/batches/${id}/blockers`),
   listGeneratedImages: (id: string) => request<GeneratedImagesResponse>(`/api/v1/batches/${id}/generated-images`),
+  retryGeneratedImage: (productId: string, slot: string) => request<{ message: string }>(
+    `/api/v1/products/${productId}/generated-images/${encodeURIComponent(slot)}/retry`, { method: 'POST' },
+  ),
+  refreshBatchExport: (batchId: string) => request<{ message: string }>(
+    `/api/v1/batches/${batchId}/refresh-export`, { method: 'POST' },
+  ),
   uploadFiles: async (id: string, files: File[]) => {
     const body = new FormData()
     files.forEach((file) => body.append('files', file))
