@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import math
+import random
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -14,12 +16,32 @@ from app.config import image_api_connection, vision_description_models
 from app.generation.images import data_url
 from app.http_client import HttpRequestError, http_json
 from app.io_utils import save_json
-from app.vision.contracts import ExternalReferenceUnavailable, VisionRateLimited
+from app.vision.contracts import ExternalReferenceUnavailable, VisionRateLimited, VisionTransientFailure
 from app.vision.rate_limit import vision_request_slot
 
 
 CONTACT_CELL_SIZE = (256, 288)
 CONTACT_COLUMNS = 5
+
+
+def _bounded_config_int(
+    config: dict[str, str], key: str, default: int, *, minimum: int, maximum: int,
+) -> int:
+    try:
+        value = int(config.get(key, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(value, maximum))
+
+
+def _is_transient_request_error(error: HttpRequestError) -> bool:
+    """只重试连接中断、超时和可恢复的上游 5xx。"""
+
+    return error.status_code is None or 500 <= error.status_code < 600
+
+
+def _vision_retry_delay(request_attempt: int) -> float:
+    return min(3 * (2 ** max(0, request_attempt - 1)), 8) + random.uniform(0.0, 0.5)
 
 
 def _response_text(response: dict[str, Any]) -> str:
@@ -212,40 +234,81 @@ def review_candidate_thumbnails(
 
     attempts: list[dict[str, Any]] = []
     rate_limits: list[float] = []
+    terminal_failures: list[str] = []
+    request_retries = _bounded_config_int(
+        config, "AIHUB_VISION_RETRIES", 1, minimum=0, maximum=3,
+    )
+    timeout = _bounded_config_int(
+        config, "AIHUB_VISION_TIMEOUT", 240, minimum=15, maximum=900,
+    )
     for model in vision_description_models(config):
-        try:
-            with vision_request_slot("top1-candidate-semantic-review"):
-                response = http_json(
-                    f"{base_url.rstrip('/')}/responses",
-                    payload={"model": model, "input": [{"role": "user", "content": content}]},
-                    api_key=api_key,
-                    timeout=240,
-                    retries=0,
-                )
-            reviews = _normalize_reviews(_json_object(_response_text(response)), candidates)
-            audit = {
-                "available": True,
-                "provider": "image_api",
-                "model": model,
-                "response_id": response.get("id"),
-                "contact_sheet": str(contact_sheet.resolve()),
-                "candidate_count": len(candidates),
-                "attempts": [*attempts, {"model": model, "ok": True}],
-                "candidates": reviews,
-            }
-            save_json(destination / "semantic_review.json", audit)
-            return audit
-        except HttpRequestError as error:
-            attempts.append({"model": model, "ok": False, "error": str(error)[:500]})
-            if error.status_code == 429:
-                rate_limits.append(error.retry_after or 30.0)
-        except VisionRateLimited:
-            raise
-        except Exception as error:
-            attempts.append({"model": model, "ok": False, "error": str(error)[:500]})
+        max_attempts = request_retries + 1
+        for request_attempt in range(1, max_attempts + 1):
+            try:
+                with vision_request_slot("top1-candidate-semantic-review"):
+                    response = http_json(
+                        f"{base_url.rstrip('/')}/responses",
+                        payload={"model": model, "input": [{"role": "user", "content": content}]},
+                        api_key=api_key,
+                        timeout=timeout,
+                        retries=0,
+                    )
+                reviews = _normalize_reviews(_json_object(_response_text(response)), candidates)
+                audit = {
+                    "available": True,
+                    "provider": "image_api",
+                    "model": model,
+                    "response_id": response.get("id"),
+                    "contact_sheet": str(contact_sheet.resolve()),
+                    "candidate_count": len(candidates),
+                    "attempts": [*attempts, {
+                        "model": model, "request_attempt": request_attempt,
+                        "max_attempts": max_attempts, "ok": True,
+                    }],
+                    "candidates": reviews,
+                }
+                save_json(destination / "semantic_review.json", audit)
+                return audit
+            except HttpRequestError as error:
+                transient = _is_transient_request_error(error)
+                attempts.append({
+                    "model": model, "request_attempt": request_attempt,
+                    "max_attempts": max_attempts, "ok": False,
+                    "transient": transient, "status_code": error.status_code,
+                    "error": str(error)[:500],
+                })
+                if error.status_code == 429:
+                    rate_limits.append(error.retry_after or 30.0)
+                    terminal_failures.append("rate_limit")
+                    break
+                if transient and request_attempt < max_attempts:
+                    time.sleep(_vision_retry_delay(request_attempt))
+                    continue
+                terminal_failures.append("transient" if transient else "request")
+                break
+            except VisionRateLimited:
+                raise
+            except Exception as error:
+                attempts.append({
+                    "model": model, "request_attempt": request_attempt,
+                    "max_attempts": max_attempts, "ok": False,
+                    "transient": False, "response_invalid": True,
+                    "error": str(error)[:500],
+                })
+                # 配置了请求重试时，允许格式异常响应额外纠正一次。
+                if request_attempt < min(max_attempts, 2):
+                    time.sleep(_vision_retry_delay(request_attempt))
+                    continue
+                terminal_failures.append("response_invalid")
+                break
 
     failure = {"available": False, "candidate_count": len(candidates), "attempts": attempts}
     save_json(destination / "semantic_review.json", failure)
-    if rate_limits and len(rate_limits) == len(attempts):
+    if terminal_failures and all(item == "rate_limit" for item in terminal_failures):
         raise VisionRateLimited("Top1 视觉语义复核主备模型均被限流", retry_after=max(rate_limits))
-    raise ExternalReferenceUnavailable("Top1 视觉语义复核失败，已停止选择低置信度参考商品")
+    if terminal_failures and all(item in {"transient", "rate_limit"} for item in terminal_failures):
+        raise VisionTransientFailure(
+            "Top1 视觉复核服务连接失败，未完成候选判定；已安排延迟重试",
+            retry_after=max([20.0, *rate_limits]),
+        )
+    raise ExternalReferenceUnavailable("Top1 视觉复核响应无效，未完成候选判定")

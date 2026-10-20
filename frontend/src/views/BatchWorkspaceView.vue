@@ -208,13 +208,14 @@ function imageSlotProgressLabel(productId: string, slot: GeneratedImageProduct['
   const state = progress?.state
   const labels: Record<string, string> = {
     queued: '已排队', waiting_product_slot: '等待同商品其他图片完成',
-    preparing_references: '准备参考图', waiting_image_slot: '等待图片服务并发位',
+    preparing_inputs: '准备商品主图', preparing_references: '准备参考图', waiting_image_slot: '等待图片服务并发位',
     requesting: progress?.generation_round === 2 ? '换策略重新生成图三' : '模型生成中',
     retrying: '请求异常，自动重试中', image_generated: '图片已生成，正在处理',
     reviewing_subject: '图三主体校验中（第1轮）',
     regenerating_after_review: '主体校验未通过，换策略重新生成',
     reviewing_subject_again: '图三主体校验中（第2轮）',
     uploading_retry: '上传 OSS 并验证访问', rate_limit_wait: '图片服务繁忙，等待重试',
+    vision_retry_wait: '视觉复核连接失败，等待重试',
   }
   const label = labels[state ?? ''] ?? (
     slot.task_status === 'queued' ? '已排队'

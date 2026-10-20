@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from app.db.models import ImageGenerationTaskRecord
 from app.domain.contracts import ProductDraft, StepStatus
+from app.vision.contracts import VisionTransientFailure
 from app.worker import actors
 
 
@@ -83,3 +84,88 @@ class ImageSlotProgressTests(TestCase):
                 self.assertEqual(asset.public_url, "https://oss.test/new.jpg" if reachable else "https://oss.test/old.jpg")
                 self.assertEqual(sibling.status, "queued")
                 self.assertEqual(apply.call_count, 1 if reachable else 0)
+
+    def test_transient_vision_failure_requeues_slot_without_cancelling_siblings(self):
+        draft = ProductDraft(status="generating_images")
+        product = SimpleNamespace(
+            id=draft.id, batch_id=draft.batch_id, draft=draft.model_dump(mode="json"),
+            status="generating_images", stage_snapshot={},
+        )
+        step = SimpleNamespace(id=uuid4(), config_version="v1")
+        task = ImageGenerationTaskRecord(
+            id=uuid4(), product_id=product.id, step_id=step.id,
+            slot="02_detail_closeup", status="queued", attempt=0,
+            manual_retry=False, dispatch_token="token", progress={},
+        )
+        sibling = ImageGenerationTaskRecord(
+            id=uuid4(), product_id=product.id, step_id=step.id,
+            slot="03_features_function", status="blocked", attempt=0, position=3,
+        )
+        db = MagicMock()
+        db.__enter__.return_value = db
+        db.scalars.return_value.all.return_value = [task, sibling]
+        settings = SimpleNamespace(
+            storage_root=Path("storage"), max_vision_transient_retries=2,
+        )
+
+        with patch.object(actors, "SessionLocal", return_value=db), patch.object(
+            actors, "_lock_image_task_records", return_value=(None, product, step, task),
+        ), patch.object(actors, "get_settings", return_value=settings), patch.object(
+            actors, "context_from_product", return_value=SimpleNamespace(cancel_check=None),
+        ), patch("app.generation.rate_limit.product_image_generation_lock", return_value=nullcontext()), patch.object(
+            actors, "generate_images", side_effect=VisionTransientFailure("视觉连接失败", retry_after=7),
+        ), patch.object(actors.run_image_generation_slot, "send_with_options") as resend:
+            actors.run_image_generation_slot.fn(str(task.id), "token")
+
+        self.assertEqual(task.status, "queued")
+        self.assertEqual(task.progress["state"], "vision_retry_wait")
+        self.assertEqual(task.progress["vision_transient_retries"], 1)
+        self.assertEqual(task.progress["retry_after_seconds"], 7)
+        self.assertEqual(sibling.status, "blocked")
+        resend.assert_called_once_with(
+            args=(str(task.id), task.dispatch_token), delay=7000,
+        )
+
+    def test_transient_vision_failure_cancels_siblings_only_after_budget_exhausted(self):
+        draft = ProductDraft(status="generating_images")
+        product = SimpleNamespace(
+            id=draft.id, batch_id=draft.batch_id, draft=draft.model_dump(mode="json"),
+            status="generating_images", stage_snapshot={},
+        )
+        step = SimpleNamespace(id=uuid4(), config_version="v1")
+        task = ImageGenerationTaskRecord(
+            id=uuid4(), product_id=product.id, step_id=step.id,
+            slot="02_detail_closeup", status="queued", attempt=2, position=2,
+            manual_retry=False, dispatch_token="token",
+            progress={"vision_transient_retries": 2},
+        )
+        sibling = ImageGenerationTaskRecord(
+            id=uuid4(), product_id=product.id, step_id=step.id,
+            slot="03_features_function", status="blocked", attempt=0, position=3,
+        )
+        db = MagicMock()
+        db.__enter__.return_value = db
+        db.scalars.side_effect = [
+            SimpleNamespace(all=lambda: [sibling]),
+            SimpleNamespace(all=lambda: [task, sibling]),
+        ]
+        settings = SimpleNamespace(
+            storage_root=Path("storage"), max_vision_transient_retries=2,
+        )
+
+        with patch.object(actors, "SessionLocal", return_value=db), patch.object(
+            actors, "_lock_image_task_records", return_value=(None, product, step, task),
+        ), patch.object(actors, "get_settings", return_value=settings), patch.object(
+            actors, "context_from_product", return_value=SimpleNamespace(cancel_check=None),
+        ), patch("app.generation.rate_limit.product_image_generation_lock", return_value=nullcontext()), patch.object(
+            actors, "generate_images", side_effect=VisionTransientFailure("视觉连接失败", retry_after=7),
+        ), patch.object(actors, "_finish_image_generation_stage", return_value=False), patch.object(
+            actors.run_image_generation_slot, "send_with_options",
+        ) as resend:
+            actors.run_image_generation_slot.fn(str(task.id), "token")
+
+        self.assertEqual(task.status, "failed")
+        self.assertEqual(task.progress["vision_transient_retries"], 3)
+        self.assertIn("重试次数已耗尽", task.error_message)
+        self.assertEqual(sibling.status, "cancelled")
+        resend.assert_not_called()

@@ -118,10 +118,19 @@ class ReferenceServiceTests(unittest.TestCase):
                     },
                     input_images=[input_image],
                 )
+                cached = reference_service.ensure_generation_references(
+                    explicit_paths=[], candidate_file=candidate_file, destination=output,
+                    config={
+                        "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
+                        "AIHUB_IMAGE_API_KEY": "test-key",
+                    },
+                    input_images=[input_image],
+                )
 
             top1 = json.loads((output / "top1.json").read_text(encoding="utf-8"))
 
         self.assertEqual(selected, [external])
+        self.assertEqual([path.resolve() for path in cached], [external.resolve()])
         selector.assert_called_once()
         self.assertIsNotNone(selector.call_args.kwargs["semantic_reviewer"])
         self.assertEqual(top1["asin"], "MATCH")

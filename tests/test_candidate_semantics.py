@@ -12,6 +12,8 @@ from unittest.mock import patch
 from PIL import Image
 
 from app.vision import candidate_semantics
+from app.http_client import HttpRequestError
+from app.vision.contracts import VisionTransientFailure
 
 
 class CandidateSemanticReviewTests(unittest.TestCase):
@@ -95,6 +97,68 @@ class CandidateSemanticReviewTests(unittest.TestCase):
             candidate_semantics._normalize_reviews(invalid_boolean, records)
         with self.assertRaisesRegex(ValueError, "0 到 1"):
             candidate_semantics._normalize_reviews(invalid_score, records)
+
+    def test_transient_connection_failure_retries_same_model_with_configured_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            input_image = root / "input.jpg"
+            Image.new("RGB", (64, 64), "yellow").save(input_image)
+            records = self._records(root)
+            payload = {"candidates": [
+                {
+                    "candidate_index": record["candidate_index"], "category_match": 0.9,
+                    "structure_match": 0.8, "appearance_match": 0.7,
+                    "same_product_type": True, "reference_usable": True,
+                    "hard_conflict": False, "reason": "match",
+                }
+                for record in records
+            ]}
+            with patch.object(
+                candidate_semantics, "http_json",
+                side_effect=[HttpRequestError("SSL EOF"), {"id": "resp-2", "output_text": json.dumps(payload)}],
+            ) as request, patch.object(
+                candidate_semantics, "vision_request_slot", return_value=nullcontext(),
+            ), patch.object(candidate_semantics.time, "sleep"):
+                audit = candidate_semantics.review_candidate_thumbnails(
+                    input_images=[input_image], candidates=records, description={},
+                    config={
+                        "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
+                        "AIHUB_IMAGE_API_KEY": "test-key", "AIHUB_VISION_RETRIES": "1",
+                        "AIHUB_VISION_TIMEOUT": "123",
+                    },
+                    destination=root / "semantic",
+                )
+
+            self.assertTrue(audit["available"])
+            self.assertEqual(request.call_count, 2)
+            self.assertEqual(request.call_args.kwargs["timeout"], 123)
+            self.assertTrue(audit["attempts"][0]["transient"])
+            self.assertEqual(audit["attempts"][1]["request_attempt"], 2)
+
+    def test_all_models_transport_failure_raises_distinct_transient_error(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            input_image = root / "input.jpg"
+            Image.new("RGB", (64, 64), "yellow").save(input_image)
+            records = self._records(root)
+            with patch.object(
+                candidate_semantics, "http_json", side_effect=HttpRequestError("read timed out"),
+            ), patch.object(
+                candidate_semantics, "vision_request_slot", return_value=nullcontext(),
+            ), self.assertRaisesRegex(VisionTransientFailure, "连接失败"):
+                candidate_semantics.review_candidate_thumbnails(
+                    input_images=[input_image], candidates=records, description={},
+                    config={
+                        "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
+                        "AIHUB_IMAGE_API_KEY": "test-key", "AIHUB_VISION_RETRIES": "0",
+                        "AIHUB_VISION_PRIMARY_MODEL": "primary", "AIHUB_VISION_FALLBACK_MODEL": "fallback",
+                    },
+                    destination=root / "semantic",
+                )
+
+            audit = json.loads((root / "semantic" / "semantic_review.json").read_text(encoding="utf-8"))
+            self.assertEqual([item["model"] for item in audit["attempts"]], ["primary", "fallback"])
+            self.assertTrue(all(item["transient"] for item in audit["attempts"]))
 
 
 if __name__ == "__main__":

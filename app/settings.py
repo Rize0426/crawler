@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     image_circuit_cooldown_seconds: int = Field(default=60, ge=5, le=3600)
     vision_slot_ttl_seconds: int = 300
     max_rate_limit_retries: int = 12
+    max_vision_transient_retries: int = Field(default=2, ge=0, le=5)
 
     @property
     def cors_origin_list(self) -> list[str]:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import asdict
 from pathlib import Path
@@ -22,6 +23,62 @@ from app.vision.reference_download import (
 )
 
 
+REFERENCE_CACHE_VERSION = "top1-semantic-selection-v2"
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _reference_cache_fingerprint(
+    *, explicit_paths: list[Path], candidate_file: Path, source: ProductSourceKind | str,
+    input_images: list[Path],
+) -> str:
+    intent_path = candidate_file.parent / "retrieval_intent.json"
+
+    def evidence(paths: list[Path]) -> list[dict[str, str]]:
+        return [
+            {"path": str(path.resolve()), "sha256": _file_sha256(path)}
+            for path in paths if path.is_file()
+        ]
+
+    payload = {
+        "version": REFERENCE_CACHE_VERSION,
+        "source": ProductSourceKind(source).value,
+        "candidate_pool_sha256": _file_sha256(candidate_file),
+        "retrieval_intent_sha256": _file_sha256(intent_path) if intent_path.is_file() else None,
+        "input_images": evidence(input_images),
+        "explicit_paths": evidence(explicit_paths),
+    }
+    serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _cached_references(destination: Path, fingerprint: str) -> list[Path] | None:
+    cache_path = destination / "reference_preparation_cache.json"
+    top1_path = destination / "top1.json"
+    selection_path = destination / "reference_selection.json"
+    if not all(path.is_file() for path in (cache_path, top1_path, selection_path)):
+        return None
+    try:
+        cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        selection = json.loads(selection_path.read_text(encoding="utf-8"))
+        if cache.get("version") != REFERENCE_CACHE_VERSION or cache.get("fingerprint") != fingerprint:
+            return None
+        selected = [Path(str(path)) for path in selection.get("selected_files", [])]
+        if not selected or any(not path.is_file() for path in selected):
+            return None
+        if cache.get("selected_files") != [str(path.resolve()) for path in selected]:
+            return None
+        return selected
+    except (OSError, TypeError, ValueError):
+        return None
+
+
 def ensure_generation_references(
     *, explicit_paths: list[Path], candidate_file: Path, destination: Path, config: dict[str, str],
     source: ProductSourceKind | str = ProductSourceKind.AMAZON,
@@ -37,6 +94,15 @@ def ensure_generation_references(
             "failures": [{"reason": "missing_candidate_file", "path": str(candidate_file)}],
         })
         raise ExternalReferenceUnavailable("缺少候选商品数据，无法自动补齐外部商品参考图")
+    valid_inputs = [Path(path) for path in (input_images or []) if Path(path).is_file()]
+    valid_explicit_paths = [Path(path) for path in explicit_paths if Path(path).is_file()]
+    fingerprint = _reference_cache_fingerprint(
+        explicit_paths=valid_explicit_paths, candidate_file=candidate_file,
+        source=source, input_images=valid_inputs,
+    )
+    cached = _cached_references(destination, fingerprint)
+    if cached is not None:
+        return cached
     loaded_candidates = json.loads(candidate_file.read_text(encoding="utf-8"))
     candidates = [
         dict(item) for item in loaded_candidates if isinstance(item, dict)
@@ -57,7 +123,6 @@ def ensure_generation_references(
         intent_data = loaded_intent if isinstance(loaded_intent, dict) else {}
     semantic_reviewer = None
     base_url, api_key = image_api_connection(config)
-    valid_inputs = [Path(path) for path in (input_images or []) if Path(path).is_file()]
     if base_url and api_key and valid_inputs:
         semantic_reviewer = lambda reviewable: review_candidate_thumbnails(
             input_images=valid_inputs,
@@ -157,4 +222,9 @@ def ensure_generation_references(
     }
     save_json(destination / "top1.json", top1_payload)
     save_json(destination / "reference_selection.json", selection)
+    save_json(destination / "reference_preparation_cache.json", {
+        "version": REFERENCE_CACHE_VERSION,
+        "fingerprint": fingerprint,
+        "selected_files": [str(path.resolve()) for path in selected],
+    })
     return selected

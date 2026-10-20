@@ -54,7 +54,7 @@ from app.pipeline.stages import collect_candidates, export_product, generate_cop
 from app.settings import get_settings
 from app.worker.broker import broker  # noqa: F401  导入即完成 broker 注册
 from app.worker.dispatch import dispatch_queued_product
-from app.vision.contracts import ExternalReferenceUnavailable, VisionRateLimited
+from app.vision.contracts import ExternalReferenceUnavailable, VisionRateLimited, VisionTransientFailure
 
 
 logger = logging.getLogger(__name__)
@@ -1410,6 +1410,9 @@ def _image_task_progress(task_id: UUID, snapshot: dict[str, object]) -> None:
             and previous.get("generation_round") == snapshot.get("generation_round")
         )
         task.progress = {
+            **({
+                "vision_transient_retries": previous["vision_transient_retries"],
+            } if "vision_transient_retries" in previous else {}),
             **snapshot,
             "phase_started_at": previous.get("phase_started_at", now.isoformat()) if same_phase else now.isoformat(),
             "updated_at": now.isoformat(),
@@ -1534,7 +1537,11 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
         task.status = "waiting_slot"
         task.attempt += 1
         manual_retry = bool(task.manual_retry)
-        task.progress = {"state": "waiting_product_slot", "updated_at": _utc_now().isoformat()}
+        vision_transient_retries = int((task.progress or {}).get("vision_transient_retries", 0))
+        task.progress = {
+            "state": "waiting_product_slot", "vision_transient_retries": vision_transient_retries,
+            "updated_at": _utc_now().isoformat(),
+        }
         product.stage_snapshot = {
             **(product.stage_snapshot or {}), "stage": "generate_images", "state": "starting",
             "current_image_slot": task.slot, "updated_at": _utc_now().isoformat(),
@@ -1564,7 +1571,13 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
                 if task is None or product is None or step is None or task.status == "cancelled" or product.status == ProductStatus.CANCELLED.value:
                     return
                 task.status = "running"
-                task.progress = {"state": "preparing_references", "updated_at": _utc_now().isoformat()}
+                task.progress = {
+                    "state": "preparing_inputs" if task.slot in {
+                        "00_product_main_plain", "00_product_main_text",
+                    } else "preparing_references",
+                    "vision_transient_retries": vision_transient_retries,
+                    "updated_at": _utc_now().isoformat(),
+                }
                 db.commit()
                 result = generate_images(context)
         except VisionRateLimited as error:
@@ -1583,6 +1596,31 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
             else:
                 task.status = "failed"
                 task.error_message = "图片服务持续不可用，槽位重试次数已耗尽"
+        except VisionTransientFailure as error:
+            batch, product, step, task = _lock_image_task_records(db, identifier)
+            if task is None or product is None or step is None:
+                return
+            retry_count = int((task.progress or {}).get("vision_transient_retries", 0)) + 1
+            if task.status != "cancelled" and retry_count <= get_settings().max_vision_transient_retries:
+                task.status = "queued"
+                task.dispatch_token = uuid4().hex
+                task.error_message = str(error)[:1000]
+                delay_seconds = max(1, int(error.retry_after))
+                retry = (task.dispatch_token, delay_seconds * 1000)
+                task.progress = {
+                    "state": "vision_retry_wait",
+                    "vision_transient_retries": retry_count,
+                    "retry_after_seconds": delay_seconds,
+                    "message": str(error)[:500],
+                    "updated_at": _utc_now().isoformat(),
+                }
+            else:
+                task.status = "failed"
+                task.error_message = "Top1 视觉复核服务连接持续失败，槽位延迟重试次数已耗尽"
+                task.progress = {
+                    "state": "failed", "vision_transient_retries": retry_count,
+                    "message": task.error_message, "updated_at": _utc_now().isoformat(),
+                }
         except Exception as error:
             batch, product, step, task = _lock_image_task_records(db, identifier)
             if task is None or product is None or step is None:

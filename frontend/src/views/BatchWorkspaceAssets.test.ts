@@ -237,7 +237,9 @@ describe('image retry progress', () => {
 
   it.each([
     ['waiting_product_slot', '等待同商品其他图片完成'],
+    ['preparing_inputs', '准备商品主图'],
     ['waiting_image_slot', '等待图片服务并发位'],
+    ['vision_retry_wait', '视觉复核连接失败，等待重试'],
     ['requesting', '换策略重新生成图三'],
     ['reviewing_subject', '图三主体校验中（第1轮）'],
     ['reviewing_subject_again', '图三主体校验中（第2轮）'],

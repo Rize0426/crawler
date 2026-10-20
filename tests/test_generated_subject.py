@@ -161,6 +161,32 @@ class GeneratedSubjectReviewTests(unittest.TestCase):
         self.assertEqual(normalized["identity_confidence"], 0.0)
         self.assertFalse(normalized["target_subject_visible"])
 
+    def test_product_main_slot_skips_external_reference_preparation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            context, main, _references = self._context(root, slot="00_product_main_text")
+            context.template_key = "douyin-miaoshou-v1"
+
+            def generate(_config, _prompt, output, input_image, **_kwargs):
+                self.assertEqual(input_image, main)
+                output.parent.mkdir(parents=True, exist_ok=True)
+                Image.new("RGB", (80, 80), "green").save(output)
+                return {"ok": True, "output": str(output.resolve()), "reference_mode": "input_main_only"}
+
+            with patch("app.config.load_dotenv", return_value={}), patch(
+                "app.vision.reference_service.ensure_generation_references",
+            ) as select_references, patch(
+                "app.generation.images.generate_product_main_image", side_effect=generate,
+            ):
+                result = generate_images(context)
+
+            self.assertEqual(result.status, StepStatus.SUCCEEDED)
+            select_references.assert_not_called()
+            audit = json.loads((context.output_dir / "image_input_audit.json").read_text(encoding="utf-8"))
+            self.assertEqual(audit["reference_role"], "input_main_only")
+            self.assertEqual(audit["request_images"], [str(main.resolve())])
+            self.assertEqual(audit["references"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

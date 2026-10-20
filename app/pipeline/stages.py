@@ -499,11 +499,27 @@ def generate_images(context: PipelineContext) -> StageResult:
         template = current.image_prompt_path.read_text(encoding="utf-8-sig")
         modules = load_image_modules(current.image_modules_path)
         profile = image_profile(current.template_key, current.image_text_language, modules=modules)
+        requested_slots = [
+            slot_spec for slot_spec in profile.slots
+            if current.requested_image_slot is None or slot_spec.slot == current.requested_image_slot
+        ]
+        if current.requested_image_slot and not requested_slots:
+            return {}, [ValidationIssue(
+                level=IssueLevel.ERROR, code="IMAGE_SLOT_MISSING",
+                message=f"图片策略中不存在槽位 {current.requested_image_slot}", product_id=current.product_id,
+            )]
         config = load_dotenv(Path(__file__).resolve().parents[2] / ".env")
         detail_options = detail_image_generation_options(route.source, current.image_text_language)
         external_reference_paths: list[Path] = []
-        report_progress({"state": "preparing_references", "progress": 2})
-        if current.service_options.skip_images or current.service_options.offline:
+        main_slots = {"00_product_main_plain", "00_product_main_text"}
+        requires_references = any(slot_spec.slot not in main_slots for slot_spec in requested_slots)
+        report_progress({
+            "state": "preparing_references" if requires_references else "preparing_inputs",
+            "progress": 2,
+        })
+        if not requires_references:
+            reference_paths = []
+        elif current.service_options.skip_images or current.service_options.offline:
             reference_paths = current.reference_images[:3]
         else:
             reference_paths = ensure_generation_references(
@@ -532,7 +548,7 @@ def generate_images(context: PipelineContext) -> StageResult:
         save_json(current.output_dir / "image_input_audit.json", {
             "main": str(current.seed_images[0].resolve()) if current.seed_images else None,
             "request_images": [str(path.resolve()) for path in references],
-            "reference_role": "layout_only",
+            "reference_role": "layout_only" if requires_references else "input_main_only",
             "references": [str(path.resolve()) for path in reference_paths],
             "product_source": route.source.value,
             "image_text_language": current.image_text_language.value,
@@ -583,15 +599,6 @@ def generate_images(context: PipelineContext) -> StageResult:
                 "progress": int((completed + (1 if slot_finished else 0)) * 100 / max(1, profile.expected_count)),
             })
 
-        requested_slots = [
-            slot_spec for slot_spec in profile.slots
-            if current.requested_image_slot is None or slot_spec.slot == current.requested_image_slot
-        ]
-        if current.requested_image_slot and not requested_slots:
-            return {}, [ValidationIssue(
-                level=IssueLevel.ERROR, code="IMAGE_SLOT_MISSING",
-                message=f"图片策略中不存在槽位 {current.requested_image_slot}", product_id=current.product_id,
-            )]
         for slot_spec in requested_slots:
             slot = slot_spec.slot
             request_scope = f"{stage_key}:{slot}"
@@ -613,7 +620,7 @@ def generate_images(context: PipelineContext) -> StageResult:
                 "progress": int(len(results) * 100 / max(1, profile.expected_count)),
             })
             module = module_by_slot.get(slot)
-            is_product_main = slot in {"00_product_main_plain", "00_product_main_text"}
+            is_product_main = slot in main_slots
             if is_product_main:
                 retry_suffix = f".retry-{current.image_task_attempt}" if current.force_image_generation else ""
                 prompt = (
