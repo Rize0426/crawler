@@ -239,16 +239,20 @@ describe('image retry progress', () => {
     ['waiting_product_slot', '等待同商品其他图片完成'],
     ['preparing_inputs', '准备商品主图'],
     ['waiting_image_slot', '等待图片服务并发位'],
-    ['vision_retry_wait', '视觉复核连接失败，等待重试'],
-    ['requesting', '换策略重新生成图三'],
-    ['reviewing_subject', '图三主体校验中（第1轮）'],
-    ['reviewing_subject_again', '图三主体校验中（第2轮）'],
+    ['vision_retry_wait', '视觉服务连接失败，等待重试'],
+    ['requesting', '主体错误，换策略重新生成'],
+    ['awaiting_subject_review', '图片已生成，等待四图主体复核'],
+    ['subject_reviewing', '四张详情图主体复核中'],
+    ['subject_review_retry_wait', '主体复核服务异常，等待重试'],
+    ['subject_retry_queued', '主体错误，等待换策略重生'],
     ['uploading_retry', '上传 OSS 并验证访问'],
   ])('shows the %s phase beside the previous image', async (state, label) => {
     server.products[0].status = 'completed'
     const result = retryableImages()
     result.slots[1].task_status = 'running'
-    result.slots[1].progress = { state, generation_round: 2, request_attempt: 2, max_attempts: 3 }
+    result.slots[1].progress = {
+      state, subject_retry_strategy: state === 'requesting', request_attempt: 2, max_attempts: 3,
+    }
     vi.mocked(api.listGeneratedImages).mockResolvedValue({ products: [result] })
     await mountPage()
     useWorkspaceStore().activeTab = 'results'
@@ -256,7 +260,10 @@ describe('image retry progress', () => {
     const card = wrapper.findAll('.batch-image-item')[1]
     expect(card.find('.image-task-progress').text()).toContain(label)
     expect(card.find('.image-task-progress').text()).toContain('请求 2/3')
-    expect(card.text()).toContain('当前展示上次生成的图片')
+    const reviewStates = ['awaiting_subject_review', 'subject_reviewing', 'subject_review_retry_wait']
+    expect(card.text()).toContain(reviewStates.includes(state)
+      ? '当前展示已生成图片，尚待主体复核'
+      : '当前展示上次生成的图片')
     expect(card.attributes('aria-busy')).toBe('true')
   })
 

@@ -26,7 +26,7 @@ from app.generation.images import (
     compose_product_copy,
     detail_image_generation_options,
     generate_detail_image,
-    generate_product_main_image,
+    generate_local_product_main_image,
     image_prompt,
     load_image_modules,
     plain_product_main_image_prompt,
@@ -395,11 +395,9 @@ def execute_single_image_job(job_id: UUID) -> None:
                 }
                 db.commit()
                 response = (
-                    generate_product_main_image(
-                        config,
-                        prompt,
-                        output_dir / "images" / f"{slot}.jpg",
-                        input_path,
+                    generate_local_product_main_image(
+                        output_dir / "images" / f"{slot}.jpg", input_path,
+                        slot=slot, product_title=product_title, product_name=product_name,
                     )
                     if is_product_main
                     else generate_detail_image(

@@ -132,13 +132,16 @@ class ImageManualRetryTests(unittest.TestCase):
                 upload_to_oss=False,
             )
 
+            def successful_main(output, *_args, **_kwargs):
+                return {"ok": True, "output": str(output), "attempts": 0}
+
             def successful_result(_config, _prompt, output, *_args, **_kwargs):
                 return {"ok": True, "output": str(output), "attempts": 1}
 
             with patch.object(service, "SessionLocal", side_effect=lambda: _Session(job)), patch.object(
                 service, "load_dotenv", return_value={},
             ), patch.object(
-                service, "generate_product_main_image", side_effect=successful_result,
+                service, "generate_local_product_main_image", side_effect=successful_main,
             ) as generate_main, patch.object(
                 service, "generate_detail_image", side_effect=successful_result,
             ) as generate_detail, patch.object(
@@ -180,7 +183,7 @@ class ImageWorkerTimeoutTests(unittest.TestCase):
             with patch.object(service, "SessionLocal", side_effect=lambda: _Session(job)), patch.object(
                 service, "load_dotenv", return_value={},
             ), patch.object(
-                service, "generate_product_main_image", side_effect=TimeLimitExceeded(),
+                service, "generate_local_product_main_image", side_effect=TimeLimitExceeded(),
             ), patch.object(service, "generate_detail_image") as generate_detail:
                 service.execute_single_image_job(job.id)
 
@@ -222,6 +225,9 @@ class ImageWorkerTimeoutTests(unittest.TestCase):
                 result={"images": []}, upload_to_oss=False,
             )
 
+            def successful_main(output, *_args, **_kwargs):
+                return {"ok": True, "output": str(output), "attempts": 0}
+
             def successful_result(_config, _prompt, output, *_args, **_kwargs):
                 return {"ok": True, "output": str(output), "attempts": 1}
 
@@ -237,7 +243,7 @@ class ImageWorkerTimeoutTests(unittest.TestCase):
             with patch.object(service, "SessionLocal", side_effect=lambda: _Session(job)), patch.object(
                 service, "load_dotenv", return_value={},
             ), patch.object(
-                service, "generate_product_main_image", side_effect=successful_result,
+                service, "generate_local_product_main_image", side_effect=successful_main,
             ), patch.object(
                 service, "generate_detail_image", side_effect=detail_result,
             ) as generate_detail, patch.object(
@@ -281,7 +287,7 @@ class ImageWorkerTimeoutTests(unittest.TestCase):
             with patch.object(service, "SessionLocal", side_effect=lambda: _Session(job)), patch.object(
                 service, "load_dotenv", return_value={},
             ), patch.object(
-                service, "generate_product_main_image", side_effect=cancel_while_generating,
+                service, "generate_local_product_main_image", side_effect=cancel_while_generating,
             ), patch.object(service, "generate_detail_image") as generate_detail, patch.object(
                 service, "_register_file",
             ) as register_file:

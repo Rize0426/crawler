@@ -71,6 +71,7 @@ class PipelineContext(BaseModel):
     cancel_check: Callable[[], bool] | None = None
     requested_image_slot: str | None = None
     force_image_generation: bool = False
+    subject_retry_strategy: bool = False
     image_task_attempt: int = 1
 
     @field_validator("output_dir")
@@ -154,6 +155,7 @@ def context_from_product(
     cancel_check: Callable[[], bool] | None = None,
     requested_image_slot: str | None = None,
     force_image_generation: bool = False,
+    subject_retry_strategy: bool = False,
     image_task_attempt: int = 1,
 ) -> PipelineContext:
     """把数据库商品快照转换为旧 CLI 能力所需的显式商品级输入文件。"""
@@ -365,5 +367,6 @@ def context_from_product(
         progress_callback=progress_callback, cancel_check=cancel_check,
         requested_image_slot=requested_image_slot,
         force_image_generation=force_image_generation,
+        subject_retry_strategy=subject_retry_strategy,
         image_task_attempt=max(1, image_task_attempt),
     )

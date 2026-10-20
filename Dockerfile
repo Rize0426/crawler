@@ -14,7 +14,7 @@ RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
         sed -i 's/deb.debian.org/mirrors.tuna.tsinghua.edu.cn/g' /etc/apt/sources.list; \
     fi \
     && apt-get update \
-    && apt-get install -y --no-install-recommends unar \
+    && apt-get install -y --no-install-recommends unar fonts-wqy-zenhei \
     && rm -rf /var/lib/apt/lists/*
 
 # 3. 安裝 Python 依賴

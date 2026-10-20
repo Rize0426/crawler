@@ -63,6 +63,78 @@ class TransferRetryTests(unittest.TestCase):
                 )
         request.assert_not_called()
 
+    def test_image_uploads_are_compressed_reused_and_cleaned(self) -> None:
+        config = {
+            "AIHUB_IMAGE_BASE_URL": "https://example.test/v1", "AIHUB_IMAGE_API_KEY": "test",
+            "AIHUB_TEXT_MODEL": "text", "AIHUB_IMAGE_MODEL": "image",
+        }
+        encoded = base64.b64encode(image_bytes()).decode()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            main = root / "main.png"
+            reference = root / "reference.png"
+            Image.effect_noise((2400, 1200), 100).convert("RGB").save(main, format="PNG")
+            Image.effect_noise((1200, 1800), 100).convert("RGB").save(reference, format="PNG")
+            seen_paths: list[tuple[Path, ...]] = []
+            seen_sizes: list[tuple[tuple[int, int], ...]] = []
+
+            def request(*_args, **kwargs):
+                paths = tuple(path for _field, path in kwargs["files"])
+                seen_paths.append(paths)
+                sizes = []
+                for path in paths:
+                    self.assertTrue(path.is_file())
+                    self.assertEqual(path.suffix, ".jpg")
+                    with Image.open(path) as upload:
+                        sizes.append(upload.size)
+                seen_sizes.append(tuple(sizes))
+                if len(seen_paths) == 1:
+                    raise TimeoutError("read timed out")
+                return {"data": [{"b64_json": encoded}]}
+
+            with patch.object(images, "http_multipart_json", side_effect=request), patch.object(
+                images.time, "sleep",
+            ):
+                result = images.generate_detail_image(
+                    config, "prompt", root / "result.jpg", [main, reference],
+                    external_reference_paths=[reference],
+                )
+
+            self.assertTrue(result["ok"])
+            self.assertEqual(len(seen_paths), 2)
+            self.assertEqual(seen_paths[0], seen_paths[1])
+            self.assertEqual(seen_sizes[0], ((1280, 640), (683, 1024)))
+            self.assertTrue(all(not path.exists() for path in seen_paths[0]))
+            audit = result["upload_audit"]
+            self.assertLess(audit["upload_total_bytes"], audit["original_total_bytes"])
+            self.assertEqual(audit["files"][0]["role"], "input_main")
+            self.assertEqual(audit["files"][1]["role"], "layout_reference")
+
+    def test_failed_image_uploads_are_cleaned(self) -> None:
+        config = {
+            "AIHUB_IMAGE_BASE_URL": "https://example.test/v1", "AIHUB_IMAGE_API_KEY": "test",
+            "AIHUB_TEXT_MODEL": "text", "AIHUB_IMAGE_MODEL": "image",
+            "AIHUB_IMAGE_RETRIES": "0",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.png"
+            Image.new("RGBA", (1600, 800), (0, 0, 255, 128)).save(source)
+            seen_paths: list[Path] = []
+
+            def request(*_args, **kwargs):
+                seen_paths.extend(path for _field, path in kwargs["files"])
+                raise TimeoutError("read timed out")
+
+            with patch.object(images, "http_multipart_json", side_effect=request):
+                result = images.generate_product_main_image(
+                    config, "prompt", root / "result.jpg", source,
+                )
+
+            self.assertFalse(result["ok"])
+            self.assertTrue(seen_paths)
+            self.assertTrue(all(not path.exists() for path in seen_paths))
+
     def test_http_truncated_responses_retry_with_same_key(self) -> None:
         for multipart in (False, True):
             with self.subTest(multipart=multipart), patch.object(

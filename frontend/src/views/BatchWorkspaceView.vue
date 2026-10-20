@@ -100,7 +100,10 @@ const generatedImages = useQuery({
   refetchInterval: (query) => {
     const payload = query.state.data as { products?: GeneratedImageProduct[] } | undefined
     return ['queued', 'running'].includes(batch.data.value?.status ?? '')
-      || payload?.products?.some((product) => product.slots.some((slot) => ['queued', 'waiting_slot', 'running'].includes(slot.task_status ?? 'pending')))
+      || payload?.products?.some((product) => product.slots.some((slot) => (
+        ['queued', 'waiting_slot', 'running', 'review_pending'].includes(slot.task_status ?? 'pending')
+        || ['awaiting_subject_review', 'subject_reviewing', 'subject_review_retry_wait', 'subject_retry_queued'].includes(slot.progress?.state ?? '')
+      )))
       ? 2500 : false
   },
 })
@@ -152,7 +155,10 @@ const canRefreshExport = computed(() => (
   && products.value.length > 0
   && products.value.every((product) => ['completed', 'completed_with_blockers', 'failed', 'cancelled'].includes(product.status))
   && retryingImageKeys.value.size === 0
-  && !generatedProducts.value.some((product) => product.slots.some((slot) => ['queued', 'waiting_slot', 'running', 'blocked'].includes(slot.task_status ?? 'pending')))
+  && !generatedProducts.value.some((product) => product.slots.some((slot) => (
+    ['queued', 'waiting_slot', 'running', 'blocked', 'review_pending'].includes(slot.task_status ?? 'pending')
+    || ['awaiting_subject_review', 'subject_reviewing', 'subject_review_retry_wait', 'subject_retry_queued'].includes(slot.progress?.state ?? '')
+  )))
 ))
 const productById = computed(() => new Map(products.value.map((product) => [product.id, product])))
 const productDisplayName = (productId?: string | null) => {
@@ -169,7 +175,12 @@ const stageSnapshot = (product: unknown) => (product as { stage_snapshot?: Produ
 const stageProgressLabel = (product: unknown) => {
   const row = product as { status?: string; stage_snapshot?: ProductDraft['stage_snapshot'] }
   const snapshot = stageSnapshot(row)
-  if (row.status !== 'generating_images' || !snapshot.current_image_slot) return statusLabel[row.status ?? ''] ?? row.status ?? '-'
+  if (row.status !== 'generating_images') return statusLabel[row.status ?? ''] ?? row.status ?? '-'
+  if (snapshot.state === 'awaiting_subject_review') return '四张详情图已生成，等待主体复核'
+  if (snapshot.state === 'subject_reviewing') return '四张详情图主体复核中'
+  if (snapshot.state === 'subject_review_retry_wait') return '主体复核服务异常，等待重试'
+  if (snapshot.state === 'subject_retry_queued') return `主体错误，等待换策略重生${snapshot.current_image_slot ? ` · ${snapshot.current_image_slot}` : ''}`
+  if (!snapshot.current_image_slot) return statusLabel[row.status ?? ''] ?? row.status ?? '-'
   if (snapshot.state === 'waiting_image_slot') return `等待图片并发位 · ${snapshot.current_image_slot}`
   if (snapshot.state === 'retrying') return `重试 ${snapshot.current_image_slot} · ${snapshot.request_attempt ?? 1}/${snapshot.max_attempts ?? 1}`
   const attempt = snapshot.request_attempt && snapshot.max_attempts
@@ -192,32 +203,57 @@ function generatedCount(productImages: GeneratedImageProduct) {
 function imageSlotCanRetry(productImages: GeneratedImageProduct, slot: GeneratedImageProduct['slots'][number]) {
   return !activeProductStatuses.has(productStatus(productImages.product_id))
     && !retryingImageKeys.value.has(`${productImages.product_id}:${slot.slot}`)
-    && !['queued', 'waiting_slot', 'running', 'blocked'].includes(slot.task_status ?? 'pending')
+    && !['queued', 'waiting_slot', 'running', 'blocked', 'review_pending'].includes(slot.task_status ?? 'pending')
 }
 function imageSlotIsActive(productId: string, slot: GeneratedImageProduct['slots'][number]) {
+  const activeReviewStates = new Set([
+    'awaiting_subject_review', 'subject_reviewing', 'subject_review_retry_wait', 'subject_retry_queued',
+  ])
   return retryingImageKeys.value.has(`${productId}:${slot.slot}`)
-    || ['queued', 'waiting_slot', 'running'].includes(slot.task_status ?? '')
+    || ['queued', 'waiting_slot', 'running', 'review_pending'].includes(slot.task_status ?? '')
+    || activeReviewStates.has(slot.progress?.state ?? '')
+}
+function imageProcessingPreviewLabel(slot: GeneratedImageProduct['slots'][number]) {
+  if (['queued', 'waiting_product_slot', 'preparing_inputs', 'preparing_references', 'waiting_image_slot', 'requesting', 'retrying', 'rate_limit_wait', 'vision_retry_wait', 'subject_retry_queued', 'uploading_retry'].includes(slot.progress?.state ?? '')) {
+    return '当前展示上次生成的图片'
+  }
+  if (slot.progress?.subject_retry_strategy) return '当前展示换策略生成的候选图，尚待复核'
+  return '当前展示已生成图片，尚待主体复核'
 }
 function imageSlotProgressLabel(productId: string, slot: GeneratedImageProduct['slots'][number], hasImage: boolean) {
   if (retryingImageKeys.value.has(`${productId}:${slot.slot}`)) return '正在提交重试'
+  const progress = slot.progress
+  const state = progress?.state
+  const stateLabels: Record<string, string> = {
+    queued: '已排队', waiting_product_slot: '等待同商品其他图片完成',
+    preparing_inputs: '准备商品主图', local_compositing: '本地合成妙手主图', preparing_references: '准备参考图', waiting_image_slot: '等待图片服务并发位',
+    requesting: progress?.subject_retry_strategy ? '主体错误，换策略重新生成' : '模型生成中',
+    retrying: '请求异常，自动重试中', image_generated: '图片已生成，正在处理',
+    awaiting_subject_review: '图片已生成，等待四图主体复核',
+    subject_reviewing: '四张详情图主体复核中',
+    subject_review_retry_wait: '主体复核服务异常，等待重试',
+    subject_retry_queued: '主体错误，等待换策略重生',
+    subject_review_passed: '主体复核通过',
+    subject_review_uncertain: '主体复核不确定，已停止自动上传',
+    subject_review_failed: '换策略重生后主体仍不一致',
+    subject_review_unavailable: '主体复核服务持续不可用',
+    uploading_retry: '上传 OSS 并验证访问', rate_limit_wait: '图片服务繁忙，等待重试',
+    vision_retry_wait: '视觉服务连接失败，等待重试',
+  }
+  if (state && stateLabels[state]) {
+    const request = progress?.request_attempt && progress.max_attempts
+      ? ` · 请求 ${progress.request_attempt}/${progress.max_attempts}` : ''
+    const startedAt = Date.parse(progress?.phase_started_at ?? '')
+    const elapsed = Number.isFinite(startedAt)
+      ? Math.max(0, Math.floor((imageProgressNow.value - startedAt) / 1000))
+      : progress?.request_elapsed_seconds ?? 0
+    return `${stateLabels[state]}${request}${elapsed && imageSlotIsActive(productId, slot) ? ` · ${elapsed}s` : ''}`
+  }
   if (slot.task_status === 'failed') return slot.error_message || '生成失败'
   if (slot.task_status === 'cancelled') return slot.error_message || '已停止'
   if (slot.task_status === 'succeeded') return slot.attempt && slot.attempt > 1 ? '重试已完成' : '生成已完成'
   if (slot.task_status === 'blocked') return '等待前序图片完成'
-  const progress = slot.progress
-  const state = progress?.state
-  const labels: Record<string, string> = {
-    queued: '已排队', waiting_product_slot: '等待同商品其他图片完成',
-    preparing_inputs: '准备商品主图', preparing_references: '准备参考图', waiting_image_slot: '等待图片服务并发位',
-    requesting: progress?.generation_round === 2 ? '换策略重新生成图三' : '模型生成中',
-    retrying: '请求异常，自动重试中', image_generated: '图片已生成，正在处理',
-    reviewing_subject: '图三主体校验中（第1轮）',
-    regenerating_after_review: '主体校验未通过，换策略重新生成',
-    reviewing_subject_again: '图三主体校验中（第2轮）',
-    uploading_retry: '上传 OSS 并验证访问', rate_limit_wait: '图片服务繁忙，等待重试',
-    vision_retry_wait: '视觉复核连接失败，等待重试',
-  }
-  const label = labels[state ?? ''] ?? (
+  const label = (
     slot.task_status === 'queued' ? '已排队'
       : slot.task_status === 'waiting_slot' ? '等待同商品其他图片完成'
         : slot.task_status === 'running' ? '生成中'
@@ -915,15 +951,15 @@ onBeforeUnmount(() => {
                         <strong>{{ slot.label }}</strong>
                         <small>{{ slot.usage }} · {{ imageForSlot(productImages, slot.slot)!.status === 'uploaded' ? '已上传验证' : '已生成待上传' }}</small>
                         <small class="image-task-progress" :class="{ 'image-load-error': slot.task_status === 'failed' }" role="status"><LoaderCircle v-if="imageSlotIsActive(productImages.product_id, slot)" :size="12" class="spinning" />{{ imageSlotProgressLabel(productImages.product_id, slot, true) }}</small>
-                        <small v-if="imageSlotIsActive(productImages.product_id, slot)">当前展示上次生成的图片</small>
+                        <small v-if="imageSlotIsActive(productImages.product_id, slot)">{{ imageProcessingPreviewLabel(slot) }}</small>
                         <small v-if="slot.progress?.review_reason && imageSlotIsActive(productImages.product_id, slot)">{{ slot.progress.review_reason }}</small>
-                        <small v-if="slot.subject_review && !slot.subject_review.passed && !imageSlotIsActive(productImages.product_id, slot)" class="image-load-error">图三主体复核未通过 · 置信度 {{ slot.subject_review.confidence ?? 0 }} · {{ slot.subject_review.reason || '结果不确定' }}</small>
+                        <small v-if="slot.subject_review && slot.subject_review.decision !== 'pass' && !imageSlotIsActive(productImages.product_id, slot)" class="image-load-error">主体复核{{ slot.subject_review.decision === 'fail' ? '失败' : slot.subject_review.decision === 'unavailable' ? '不可用' : '不确定' }} · 置信度 {{ slot.subject_review.confidence ?? 0 }} · {{ slot.subject_review.reason || '结果不确定' }}</small>
                         <small v-if="failedGeneratedImageUrls.has(imageForSlot(productImages, slot.slot)!.preview_url)" class="image-load-error">浏览器加载失败，可下载原图后检查</small>
                       </div>
                       <div class="table-actions"><el-button :icon="Eye" circle title="预览图片" @click="openGeneratedPreview(productImages, slot.slot)" /><el-button :icon="Clipboard" circle title="复制 URL" @click="copyGeneratedUrl(imageForSlot(productImages, slot.slot)!)" /><el-button :icon="Download" circle title="下载原图" tag="a" :href="imageForSlot(productImages, slot.slot)!.download_url" /><el-button :icon="RotateCcw" circle title="重新生成此图片" :loading="imageSlotIsActive(productImages.product_id, slot)" :disabled="!imageSlotCanRetry(productImages, slot)" @click="retryGeneratedImage(productImages.product_id, slot.slot)" /></div>
                     </template>
                     <template v-else>
-                      <div class="image-slot-placeholder"><strong>{{ slot.label }}</strong><small>{{ slot.usage }}</small><small class="image-task-progress" :class="{ 'image-load-error': slot.task_status === 'failed' }" role="status"><LoaderCircle v-if="imageSlotIsActive(productImages.product_id, slot)" :size="12" class="spinning" />{{ imageSlotProgressLabel(productImages.product_id, slot, false) }}</small><small v-if="slot.subject_review && !slot.subject_review.passed && !imageSlotIsActive(productImages.product_id, slot)" class="image-load-error">主体复核未通过 · 置信度 {{ slot.subject_review.confidence ?? 0 }} · {{ slot.subject_review.reason || '结果不确定' }}</small></div>
+                      <div class="image-slot-placeholder"><strong>{{ slot.label }}</strong><small>{{ slot.usage }}</small><small class="image-task-progress" :class="{ 'image-load-error': slot.task_status === 'failed' }" role="status"><LoaderCircle v-if="imageSlotIsActive(productImages.product_id, slot)" :size="12" class="spinning" />{{ imageSlotProgressLabel(productImages.product_id, slot, false) }}</small><small v-if="slot.subject_review && slot.subject_review.decision !== 'pass' && !imageSlotIsActive(productImages.product_id, slot)" class="image-load-error">主体复核{{ slot.subject_review.decision === 'fail' ? '失败' : slot.subject_review.decision === 'unavailable' ? '不可用' : '不确定' }} · 置信度 {{ slot.subject_review.confidence ?? 0 }} · {{ slot.subject_review.reason || '结果不确定' }}</small></div>
                       <el-button class="missing-slot-retry" :icon="RotateCcw" circle title="重新生成此图片" :loading="imageSlotIsActive(productImages.product_id, slot)" :disabled="!imageSlotCanRetry(productImages, slot)" @click="retryGeneratedImage(productImages.product_id, slot.slot)" />
                     </template>
                   </article>

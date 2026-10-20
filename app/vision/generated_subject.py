@@ -14,11 +14,17 @@ from app.config import image_api_connection, vision_description_models
 from app.generation.images import data_url
 from app.http_client import HttpRequestError, http_json
 from app.io_utils import save_json
-from app.vision.contracts import VisionRateLimited
+from app.vision.contracts import VisionRateLimited, VisionTransientFailure
 from app.vision.rate_limit import vision_request_slot
 
 FEATURE_SLOT = "03_features_function"
 MIN_SUBJECT_CONFIDENCE = 0.75
+DETAIL_SUBJECT_SLOTS = (
+    "01_lifestyle_atmosphere", "02_detail_closeup",
+    "03_features_function", "04_dimensions_specs",
+)
+SUBJECT_PASS_CONFIDENCE = 0.78
+SUBJECT_CLEAR_FAIL_CONFIDENCE = 0.45
 
 
 def _response_text(response: dict[str, Any]) -> str:
@@ -76,6 +82,200 @@ def _reference_contact_sheet(paths: list[Path], output: Path) -> Path | None:
     output.parent.mkdir(parents=True, exist_ok=True)
     sheet.save(output, format="JPEG", quality=88, optimize=True)
     return output
+
+
+def _labeled_contact_sheet(
+    images: list[tuple[str, Path]], output: Path, *, tile: tuple[int, int] = (512, 512),
+) -> Path | None:
+    valid = [(slot, path) for slot, path in images if path.is_file()]
+    if not valid:
+        return None
+    columns = 2
+    rows = math.ceil(len(valid) / columns)
+    label_height = 42
+    sheet = Image.new("RGB", (tile[0] * columns, (tile[1] + label_height) * rows), "white")
+    draw = ImageDraw.Draw(sheet)
+    for index, (slot, path) in enumerate(valid):
+        with Image.open(path) as source:
+            oriented = ImageOps.exif_transpose(source).convert("RGB")
+            image = ImageOps.contain(oriented, tile, Image.Resampling.LANCZOS)
+        column, row = index % columns, index // columns
+        base_left = column * tile[0]
+        base_top = row * (tile[1] + label_height)
+        left = base_left + (tile[0] - image.width) // 2
+        top = base_top + (tile[1] - image.height) // 2
+        sheet.paste(image, (left, top))
+        draw.text((base_left + 12, base_top + tile[1] + 12), slot, fill="black")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(output, format="JPEG", quality=84, optimize=True, progressive=True)
+    return output
+
+
+def _compressed_review_image(source: Path, output: Path, *, max_edge: int = 1024) -> Path:
+    with Image.open(source) as opened:
+        oriented = ImageOps.exif_transpose(opened)
+        if "A" in oriented.getbands() or oriented.mode in {"P", "LA"}:
+            rgba = oriented.convert("RGBA")
+            background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            background.alpha_composite(rgba)
+            image = background.convert("RGB")
+        else:
+            image = oriented.convert("RGB")
+        image.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    image.save(output, format="JPEG", quality=86, optimize=True, progressive=True)
+    return output
+
+
+def _normalize_product_review(parsed: dict[str, Any], model: str, response: dict[str, Any]) -> dict[str, Any]:
+    raw_slots = parsed.get("slots")
+    by_slot = {
+        str(item.get("slot") or ""): item
+        for item in raw_slots if isinstance(item, dict)
+    } if isinstance(raw_slots, list) else {}
+    normalized: dict[str, dict[str, Any]] = {}
+    for slot in DETAIL_SUBJECT_SLOTS:
+        item = by_slot.get(slot, {})
+        present = bool(item)
+
+        def score(name: str) -> tuple[float, bool]:
+            try:
+                value = float(item.get(name, 0))
+                if not math.isfinite(value):
+                    return 0.0, False
+                return max(0.0, min(1.0, value)), True
+            except (TypeError, ValueError):
+                return 0.0, False
+
+        identity, identity_valid = score("identity_confidence")
+        visible = item.get("target_subject_visible") is True
+        intrusion = item.get("reference_product_intrusion") is True
+        replaced = item.get("subject_replaced") is True
+        explicit_wrong = item.get("major_structure_match") is False
+        complete_contract = bool(
+            present and identity_valid
+            and isinstance(item.get("target_subject_visible"), bool)
+            and isinstance(item.get("major_structure_match"), bool)
+            and isinstance(item.get("reference_product_intrusion"), bool)
+            and isinstance(item.get("subject_replaced"), bool)
+        )
+        clear_fail = bool(
+            complete_contract and (
+                replaced or intrusion
+                or identity <= SUBJECT_CLEAR_FAIL_CONFIDENCE
+                or (not visible and identity < SUBJECT_PASS_CONFIDENCE)
+                or explicit_wrong
+            )
+        )
+        clear_pass = bool(
+            complete_contract and visible and not intrusion and not replaced and not explicit_wrong
+            and identity >= SUBJECT_PASS_CONFIDENCE
+        )
+        decision = "fail" if clear_fail else "pass" if clear_pass else "uncertain"
+        normalized[slot] = {
+            "available": True, "decision": decision, "passed": decision == "pass",
+            "model": model, "response_id": response.get("id"),
+            "confidence": round(identity, 4), "identity_confidence": round(identity, 4),
+            "target_subject_visible": visible, "major_structure_match": item.get("major_structure_match") is True,
+            "reference_product_intrusion": intrusion, "subject_replaced": replaced,
+            "threshold": SUBJECT_PASS_CONFIDENCE,
+            "reason": str(item.get("reason") or "视觉模型未提供理由")[:1000],
+        }
+    return {
+        "available": True, "model": model, "response_id": response.get("id"),
+        "slots": normalized,
+    }
+
+
+def review_generated_product_subjects(
+    *, original_image: Path, generated_images: dict[str, Path], reference_images: list[Path],
+    config: dict[str, str], destination: Path,
+) -> dict[str, Any]:
+    """Review four detail slots in one compressed vision request."""
+
+    if not original_image.is_file() or any(
+        slot not in generated_images or not generated_images[slot].is_file()
+        for slot in DETAIL_SUBJECT_SLOTS
+    ):
+        audit = {
+            "available": False, "reason": "商品级主体复核缺少原始主图或详情图",
+            "slots": {
+                slot: {"available": False, "decision": "uncertain", "passed": False,
+                       "confidence": 0.0, "reason": "缺少复核输入"}
+                for slot in DETAIL_SUBJECT_SLOTS
+            },
+        }
+        save_json(destination, audit)
+        return audit
+    base_url, api_key = image_api_connection(config)
+    if not base_url or not api_key:
+        raise VisionTransientFailure("商品级主体复核缺少视觉服务配置", retry_after=30)
+    audit_dir = destination.parent
+    original_upload = _compressed_review_image(original_image, audit_dir / "subject-review-original.jpg")
+    generated_sheet = _labeled_contact_sheet(
+        [(slot, generated_images[slot]) for slot in DETAIL_SUBJECT_SLOTS],
+        audit_dir / "subject-review-generated.jpg",
+    )
+    reference_sheet = _labeled_contact_sheet(
+        [(f"layout_reference_{index + 1}", path) for index, path in enumerate(reference_images[:4])],
+        audit_dir / "subject-review-references.jpg", tile=(360, 360),
+    )
+    prompt = (
+        "Review product identity for four generated ecommerce images in one request. Image 1 is the user's original product and the only "
+        "identity source. Image 2 is a labeled contact sheet with exactly four generated slots. The optional final sheet contains layout-only "
+        "reference products and must never define the target. Judge every slot independently. Ignore backgrounds, text, labels, arrows, crop, "
+        "layout, lighting, and camera angle. A close-up may show only part of the correct product. Fail only clear product replacement, reference "
+        "product intrusion, or incompatible major physical structure. Do not fail a correct product merely for a new angle or partial close-up. "
+        "Return exactly one JSON object with slots as an array. Each item must contain slot, target_subject_visible (boolean), "
+        "identity_confidence (0..1), major_structure_match (boolean), reference_product_intrusion (boolean), subject_replaced (boolean), and reason."
+    )
+    content: list[dict[str, Any]] = [
+        {"type": "input_text", "text": prompt},
+        {"type": "input_image", "image_url": data_url(original_upload), "detail": "high"},
+        {"type": "input_image", "image_url": data_url(generated_sheet), "detail": "high"},
+    ]
+    if reference_sheet is not None:
+        content.append({"type": "input_image", "image_url": data_url(reference_sheet), "detail": "low"})
+    attempts: list[dict[str, Any]] = []
+    try:
+        retry_count = min(3, max(0, int(config.get("AIHUB_VISION_RETRIES", "1"))))
+    except (TypeError, ValueError):
+        retry_count = 1
+    try:
+        timeout = min(900, max(30, int(config.get("AIHUB_VISION_TIMEOUT", "240"))))
+    except (TypeError, ValueError):
+        timeout = 240
+    retry_after = 30.0
+    for model in vision_description_models(config):
+        for retry_index in range(retry_count + 1):
+            started = time.monotonic()
+            try:
+                with vision_request_slot("generated-product-subject-review"):
+                    response = http_json(
+                        f"{base_url.rstrip('/')}/responses",
+                        payload={"model": model, "input": [{"role": "user", "content": content}]},
+                        api_key=api_key, timeout=timeout, retries=0,
+                    )
+                audit = _normalize_product_review(_json_object(_response_text(response)), model, response)
+                attempts.append({"model": model, "retry": retry_index, "ok": True,
+                                 "duration_seconds": round(time.monotonic() - started, 3)})
+                audit.update({
+                    "original_image": str(original_image.resolve()),
+                    "generated_images": {slot: str(path.resolve()) for slot, path in generated_images.items()},
+                    "reference_images": [str(path.resolve()) for path in reference_images if path.is_file()],
+                    "attempts": attempts,
+                })
+                save_json(destination, audit)
+                return audit
+            except VisionRateLimited:
+                raise
+            except Exception as error:
+                if isinstance(error, HttpRequestError) and error.retry_after:
+                    retry_after = max(retry_after, error.retry_after)
+                attempts.append({"model": model, "retry": retry_index, "ok": False,
+                                 "duration_seconds": round(time.monotonic() - started, 3),
+                                 "error": str(error)[:500]})
+    raise VisionTransientFailure("商品级主体复核主备模型均失败", retry_after=retry_after)
 
 
 def _normalize(parsed: dict[str, Any], model: str, response: dict[str, Any]) -> dict[str, Any]:

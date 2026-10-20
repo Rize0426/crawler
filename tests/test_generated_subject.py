@@ -12,11 +12,17 @@ from PIL import Image
 from app.domain.contracts import AssetRole, InputAsset, ProductDraft, StepStatus
 from app.pipeline.context import context_from_product
 from app.pipeline.stages import generate_images
-from app.vision.generated_subject import _normalize
+from app.vision.generated_subject import (
+    DETAIL_SUBJECT_SLOTS, _normalize, _normalize_product_review,
+    review_generated_product_subjects,
+)
 
 
 class GeneratedSubjectReviewTests(unittest.TestCase):
-    def _context(self, root: Path, *, slot: str = "03_features_function", force: bool = False):
+    def _context(
+        self, root: Path, *, slot: str = "03_features_function", force: bool = False,
+        subject_retry_strategy: bool = False,
+    ):
         main = root / "main.jpg"
         references = [root / "reference-a.jpg", root / "reference-b.jpg"]
         Image.new("RGB", (80, 80), "white").save(main)
@@ -37,7 +43,8 @@ class GeneratedSubjectReviewTests(unittest.TestCase):
         ])
         context = context_from_product(
             product, root / "output", template_key="amazon-us-v1", image_text_language="zh-CN",
-            requested_image_slot=slot, force_image_generation=force, image_task_attempt=2,
+            requested_image_slot=slot, force_image_generation=force,
+            subject_retry_strategy=subject_retry_strategy, image_task_attempt=2,
         )
         return context, main, references
 
@@ -52,13 +59,11 @@ class GeneratedSubjectReviewTests(unittest.TestCase):
             return references
         return select
 
-    def test_failed_first_review_regenerates_with_fewer_references_and_passes(self) -> None:
+    def test_detail_generation_defers_review_and_keeps_immediate_output(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            context, main, references = self._context(root)
+            context, _main, references = self._context(root)
             generation_calls = []
-            progress = []
-            context.progress_callback = progress.append
 
             def generate(_config, prompt, output, _inputs, **kwargs):
                 generation_calls.append({"prompt": prompt, "output": output, **kwargs})
@@ -66,90 +71,101 @@ class GeneratedSubjectReviewTests(unittest.TestCase):
                 Image.new("RGB", (80, 80), "green").save(output)
                 return {"ok": True, "output": str(output.resolve())}
 
-            review_calls = []
-
-            def review(**kwargs):
-                review_calls.append(kwargs)
-                passed = len(review_calls) == 2
-                return {
-                    "available": True, "passed": passed, "model": "vision-model",
-                    "confidence": 0.91 if passed else 0.42,
-                    "identity_confidence": 0.91 if passed else 0.42,
-                    "subject_completeness": 0.94, "target_subject_visible": True,
-                    "reference_product_intrusion": not passed, "subject_replaced": False,
-                    "reason": "主体与原图一致" if passed else "参考商品与目标商品混淆",
-                    "generation_round": len(review_calls), "threshold": 0.75,
-                }
-
             with patch("app.config.load_dotenv", return_value={"AIHUB_BASE_URL": "https://vision.test/v1"}), patch(
                 "app.vision.reference_service.ensure_generation_references",
                 side_effect=self._reference_selector(references),
-            ), patch("app.generation.images.generate_detail_image", side_effect=generate), patch(
-                "app.vision.generated_subject.review_generated_feature_subject", side_effect=review,
-            ):
+            ), patch("app.generation.images.generate_detail_image", side_effect=generate):
                 result = generate_images(context)
 
             self.assertEqual(result.status, StepStatus.SUCCEEDED)
             image = result.data["images"][0]
             self.assertTrue(image["ok"])
-            self.assertTrue(image["subject_review"]["passed"])
-            self.assertEqual(image["regeneration_count"], 1)
-            self.assertEqual(len(generation_calls), 2)
-            self.assertNotEqual(
-                generation_calls[0]["request_idempotency_key"],
-                generation_calls[1]["request_idempotency_key"],
-            )
+            self.assertNotIn("subject_review", image)
+            self.assertEqual(len(generation_calls), 1)
             self.assertEqual(len(generation_calls[0]["external_reference_paths"]), 2)
-            self.assertEqual(len(generation_calls[1]["external_reference_paths"]), 1)
-            self.assertEqual(review_calls[0]["original_image"], main)
-            self.assertEqual(review_calls[1]["reference_images"], references[:1])
-            audit = json.loads((context.output_dir / "audits" / "03_features_function.subject-review.json").read_text(encoding="utf-8"))
-            self.assertEqual(audit["regeneration_count"], 1)
-            self.assertEqual(len(audit["reference_images_by_round"][0]), 2)
-            self.assertEqual(len(audit["reference_images_by_round"][1]), 1)
-            self.assertEqual(
-                [item["state"] for item in progress if item["state"] in {
-                    "reviewing_subject", "regenerating_after_review", "reviewing_subject_again",
-                }],
-                ["reviewing_subject", "regenerating_after_review", "reviewing_subject_again"],
-            )
+            self.assertTrue(Path(image["output"]).is_file())
 
-    def test_two_failed_reviews_block_slot_and_leave_audit_reason(self) -> None:
+    def test_subject_retry_uses_one_reference_and_stricter_prompt(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            context, _main, references = self._context(root)
+            context, _main, references = self._context(root, subject_retry_strategy=True)
+            generation_calls = []
 
-            def generate(_config, _prompt, output, _inputs, **_kwargs):
+            def generate(_config, prompt, output, _inputs, **kwargs):
+                generation_calls.append({"prompt": prompt, "output": output, **kwargs})
                 output.parent.mkdir(parents=True, exist_ok=True)
                 Image.new("RGB", (80, 80), "green").save(output)
                 return {"ok": True, "output": str(output.resolve())}
 
-            def review(**kwargs):
-                round_number = kwargs["generation_round"]
-                return {
-                    "available": True, "passed": False, "model": "vision-model",
-                    "confidence": 0.5, "identity_confidence": 0.5,
-                    "subject_completeness": 0.88, "target_subject_visible": True,
-                    "reference_product_intrusion": True, "subject_replaced": False,
-                    "reason": f"第 {round_number} 轮参考主体侵入", "generation_round": round_number,
-                    "threshold": 0.75,
-                }
-
             with patch("app.config.load_dotenv", return_value={"AIHUB_BASE_URL": "https://vision.test/v1"}), patch(
                 "app.vision.reference_service.ensure_generation_references",
                 side_effect=self._reference_selector(references),
-            ), patch("app.generation.images.generate_detail_image", side_effect=generate), patch(
-                "app.vision.generated_subject.review_generated_feature_subject", side_effect=review,
-            ):
+            ), patch("app.generation.images.generate_detail_image", side_effect=generate):
                 result = generate_images(context)
 
-            self.assertEqual(result.status, StepStatus.FAILED)
-            self.assertEqual(result.issues[0].code, "IMAGE_SUBJECT_VALIDATION_FAILED")
-            self.assertIn("第 2 轮参考主体侵入", result.issues[0].message)
-            self.assertFalse(result.data["images"][0]["ok"])
-            self.assertEqual(result.data["images"][0]["regeneration_count"], 1)
-            combined_audit = json.loads((context.output_dir / "audits" / "03_features_function.subject-review.json").read_text(encoding="utf-8"))
-            self.assertEqual(combined_audit["attempts"][-1]["reason"], "第 2 轮参考主体侵入")
+            self.assertEqual(result.status, StepStatus.SUCCEEDED)
+            self.assertEqual(len(generation_calls), 1)
+            self.assertEqual(len(generation_calls[0]["external_reference_paths"]), 1)
+            self.assertIn("主体复核失败后的统一重生成约束", generation_calls[0]["prompt"])
+            self.assertIn("subject-retry-2", generation_calls[0]["output"].name)
+
+    def test_product_review_normalization_separates_pass_fail_and_uncertain(self) -> None:
+        parsed = {"slots": [
+            {"slot": DETAIL_SUBJECT_SLOTS[0], "target_subject_visible": True,
+             "identity_confidence": 0.9, "major_structure_match": True,
+             "reference_product_intrusion": False, "subject_replaced": False},
+            {"slot": DETAIL_SUBJECT_SLOTS[1], "target_subject_visible": True,
+             "identity_confidence": 0.8, "major_structure_match": True,
+             "reference_product_intrusion": True, "subject_replaced": False},
+            {"slot": DETAIL_SUBJECT_SLOTS[2], "target_subject_visible": True,
+             "identity_confidence": 0.6, "major_structure_match": True,
+             "reference_product_intrusion": False, "subject_replaced": False},
+        ]}
+        normalized = _normalize_product_review(parsed, "vision-model", {"id": "response"})["slots"]
+        self.assertEqual(normalized[DETAIL_SUBJECT_SLOTS[0]]["decision"], "pass")
+        self.assertEqual(normalized[DETAIL_SUBJECT_SLOTS[1]]["decision"], "fail")
+        self.assertEqual(normalized[DETAIL_SUBJECT_SLOTS[2]]["decision"], "uncertain")
+        self.assertEqual(normalized[DETAIL_SUBJECT_SLOTS[3]]["decision"], "uncertain")
+        structural = _normalize_product_review({"slots": [{
+            "slot": DETAIL_SUBJECT_SLOTS[0], "target_subject_visible": True,
+            "identity_confidence": 0.95, "major_structure_match": False,
+            "reference_product_intrusion": False, "subject_replaced": False,
+        }]}, "vision-model", {})["slots"]
+        self.assertEqual(structural[DETAIL_SUBJECT_SLOTS[0]]["decision"], "fail")
+
+    def test_product_review_uses_one_compressed_request_for_four_slots(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = root / "original.png"
+            reference = root / "reference.png"
+            Image.new("RGB", (1800, 1200), "white").save(original)
+            Image.new("RGB", (900, 1200), "blue").save(reference)
+            generated = {}
+            for index, slot in enumerate(DETAIL_SUBJECT_SLOTS):
+                path = root / f"{slot}.png"
+                Image.new("RGB", (1200, 900), (40 + index, 80, 120)).save(path)
+                generated[slot] = path
+            model_payload = {"slots": [
+                {"slot": slot, "target_subject_visible": True, "identity_confidence": 0.9,
+                 "major_structure_match": True, "reference_product_intrusion": False,
+                 "subject_replaced": False, "reason": "same product"}
+                for slot in DETAIL_SUBJECT_SLOTS
+            ]}
+            with patch("app.vision.generated_subject.image_api_connection", return_value=("https://vision.test/v1", "key")), patch(
+                "app.vision.generated_subject.vision_description_models", return_value=("vision-model",),
+            ), patch("app.vision.generated_subject.http_json", return_value={
+                "id": "response", "output_text": json.dumps(model_payload),
+            }) as request:
+                audit = review_generated_product_subjects(
+                    original_image=original, generated_images=generated, reference_images=[reference],
+                    config={"AIHUB_VISION_RETRIES": "0"}, destination=root / "audit.json",
+                )
+            self.assertEqual(request.call_count, 1)
+            content = request.call_args.kwargs["payload"]["input"][0]["content"]
+            self.assertEqual([item["type"] for item in content], ["input_text", "input_image", "input_image", "input_image"])
+            self.assertTrue(all(item["decision"] == "pass" for item in audit["slots"].values()))
+            with Image.open(root / "subject-review-original.jpg") as compressed:
+                self.assertLessEqual(max(compressed.size), 1024)
 
     def test_invalid_confidence_and_non_boolean_decisions_fail_closed(self) -> None:
         normalized = _normalize({
@@ -167,8 +183,9 @@ class GeneratedSubjectReviewTests(unittest.TestCase):
             context, main, _references = self._context(root, slot="00_product_main_text")
             context.template_key = "douyin-miaoshou-v1"
 
-            def generate(_config, _prompt, output, input_image, **_kwargs):
+            def generate(output, input_image, **kwargs):
                 self.assertEqual(input_image, main)
+                self.assertEqual(kwargs["slot"], "00_product_main_text")
                 output.parent.mkdir(parents=True, exist_ok=True)
                 Image.new("RGB", (80, 80), "green").save(output)
                 return {"ok": True, "output": str(output.resolve()), "reference_mode": "input_main_only"}
@@ -176,7 +193,7 @@ class GeneratedSubjectReviewTests(unittest.TestCase):
             with patch("app.config.load_dotenv", return_value={}), patch(
                 "app.vision.reference_service.ensure_generation_references",
             ) as select_references, patch(
-                "app.generation.images.generate_product_main_image", side_effect=generate,
+                "app.generation.images.generate_local_product_main_image", side_effect=generate,
             ):
                 result = generate_images(context)
 

@@ -114,9 +114,9 @@ class PipelineLogicTests(unittest.TestCase):
             external_reference_count=1,
         )
 
-        self.assertIn("@图片1 是目标商品，只有 @图片1 可以决定商品主体", prompt)
-        self.assertIn("@图片2 至 @图片2 是版式参考图", prompt)
-        self.assertIn("不得从中复制或推断商品主体", prompt)
+        self.assertIn("@图片1 是唯一商品身份来源", prompt)
+        self.assertIn("@图片2 至 @图片2 仅提供布局", prompt)
+        self.assertIn("不得复制、替换或融合其中的商品", prompt)
         self.assertNotIn("参考 @图片2 、 @图片3 、 @图片4", prompt)
         self.assertIn("画布必须按 3:4 竖版构图", prompt)
         self.assertIn("不得自行改写、拼造或生成近似汉字", prompt)
@@ -642,17 +642,25 @@ class PipelineLogicTests(unittest.TestCase):
             reference = Path(directory) / "reference.jpg"
             Image.new("RGB", (32, 32), "blue").save(input_image)
             Image.new("RGB", (32, 32), "green").save(reference)
-            with patch.object(image_generation, "http_multipart_json", return_value={"data": [{"b64_json": encoded}]}) as edits, patch.object(image_generation, "http_json") as json_request:
+            uploaded: list[tuple[str, tuple[int, int]]] = []
+
+            def edits_response(*_args, **kwargs):
+                for _field, path in kwargs["files"]:
+                    self.assertTrue(path.is_file())
+                    with Image.open(path) as uploaded_image:
+                        uploaded.append((path.suffix, uploaded_image.size))
+                return {"data": [{"b64_json": encoded}]}
+
+            with patch.object(image_generation, "http_multipart_json", side_effect=edits_response) as edits, patch.object(image_generation, "http_json") as json_request:
                 result = pipeline_runner.generate_detail_image(
                     config, "prompt", output, [input_image, reference], external_reference_paths=[reference]
                 )
             self.assertTrue(result["ok"])
             self.assertEqual(result["route"], "/images/edits")
             self.assertEqual(result["reference_mode"], "input_main_plus_layout_references")
-            self.assertEqual(
-                edits.call_args.kwargs["files"],
-                [("image[]", input_image), ("image[]", reference)],
-            )
+            self.assertEqual(uploaded, [(".jpg", (32, 32)), (".jpg", (32, 32))])
+            self.assertTrue(all(not path.exists() for _field, path in edits.call_args.kwargs["files"]))
+            self.assertEqual(len(result["upload_audit"]["files"]), 2)
             self.assertTrue(output.is_file())
             json_request.assert_not_called()
 
@@ -818,8 +826,15 @@ class PipelineLogicTests(unittest.TestCase):
             output = root / "product-main.jpg"
             Image.new("RGB", (32, 32), "blue").save(input_image)
             Image.new("RGB", (32, 32), "green").save(unrelated_reference)
+            uploaded_paths: list[Path] = []
+
+            def edits_response(*_args, **kwargs):
+                uploaded_paths.extend(path for _field, path in kwargs["files"])
+                self.assertTrue(all(path.is_file() for path in uploaded_paths))
+                return {"data": [{"b64_json": encoded}]}
+
             with patch.object(
-                image_generation, "http_multipart_json", return_value={"data": [{"b64_json": encoded}]},
+                image_generation, "http_multipart_json", side_effect=edits_response,
             ) as edits:
                 result = image_generation.generate_product_main_image(
                     config, "prompt", output, input_image,
@@ -828,11 +843,15 @@ class PipelineLogicTests(unittest.TestCase):
 
             self.assertTrue(result["ok"])
             self.assertEqual(result["reference_mode"], "input_main_only")
-            self.assertEqual(edits.call_args.kwargs["files"], [("image[]", input_image)])
+            self.assertEqual(len(edits.call_args.kwargs["files"]), 1)
+            self.assertEqual(edits.call_args.kwargs["files"][0][0], "image[]")
+            self.assertNotEqual(edits.call_args.kwargs["files"][0][1], input_image)
+            self.assertEqual(edits.call_args.kwargs["files"][0][1].suffix, ".jpg")
             self.assertEqual(edits.call_args.kwargs["fields"]["size"], "1024x1024")
             self.assertEqual(edits.call_args.kwargs["timeout"], image_generation.IMAGE_EDIT_TIMEOUT_SECONDS)
             self.assertEqual(edits.call_args.kwargs["idempotency_key"], "stable-product-slot")
             self.assertNotIn(unrelated_reference, [item[1] for item in edits.call_args.kwargs["files"]])
+            self.assertTrue(all(not path.exists() for path in uploaded_paths))
             with Image.open(output) as generated:
                 self.assertEqual(generated.size, image_generation.PRODUCT_MAIN_OUTPUT_SIZE)
                 self.assertEqual(generated.getpixel((0, 0)), (255, 255, 255))
@@ -929,7 +948,98 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertIn("不得出现文字", plain)
         self.assertIn("唯一视觉依据", chinese)
         self.assertIn("所有可见文案必须使用简体中文", chinese)
+        self.assertIn("顶部商品标题（固定原样使用，不得改写或与名称互换）：3D打印创意模型", chinese)
         self.assertIn("All visible copy must be in English", english)
+
+    def test_local_miaoshou_main_images_have_exact_contract_and_product_color(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.png"
+            Image.new("RGB", (300, 180), "white").save(source)
+            with Image.open(source) as opened:
+                pixels = opened.copy()
+            for x in range(75, 225):
+                for y in range(25, 165):
+                    pixels.putpixel((x, y), (20, 90, 190))
+            pixels.save(source)
+            plain = image_generation.generate_local_product_main_image(
+                root / "plain.jpg", source, slot=image_generation.PRODUCT_MAIN_PLAIN_SLOT,
+            )
+            text = image_generation.generate_local_product_main_image(
+                root / "text.jpg", source, slot=image_generation.PRODUCT_MAIN_TEXT_SLOT,
+                product_title="创意桌面摆件", product_name="太空火箭摆件",
+            )
+        self.assertTrue(plain["ok"])
+        self.assertTrue(text["ok"])
+        self.assertEqual((plain["width"], plain["height"]), (480, 480))
+        self.assertEqual(text["generation_method"], "local_miaoshou_main")
+        self.assertEqual(text["rendered_title"], "3D打印创意模型")
+        self.assertEqual(text["attempts"], 0)
+        self.assertRegex(text["dominant_color"], r"^#[0-9A-F]{6}$")
+        self.assertLess(plain["file_size_bytes"], image_generation.PRODUCT_MAIN_MAX_BYTES)
+        self.assertLess(text["file_size_bytes"], image_generation.PRODUCT_MAIN_MAX_BYTES)
+
+    def test_transient_image_failure_retries_primary_before_fallback(self) -> None:
+        image_buffer = BytesIO()
+        Image.new("RGB", (32, 32), "red").save(image_buffer, format="PNG")
+        encoded = base64.b64encode(image_buffer.getvalue()).decode("ascii")
+        config = {
+            "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
+            "AIHUB_IMAGE_API_KEY": "test-key", "AIHUB_TEXT_MODEL": "gpt-main",
+            "AIHUB_IMAGE_MODEL": "gpt-image-2.5",
+            "AIHUB_IMAGE_FALLBACK_MODEL": "gpt-image-2",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.jpg"
+            reference = root / "reference.jpg"
+            Image.new("RGB", (32, 32), "blue").save(source)
+            Image.new("RGB", (32, 32), "white").save(reference)
+            with patch.object(image_generation, "http_multipart_json", side_effect=[
+                HttpRequestError("read timed out"),
+                HttpRequestError("read timed out"),
+                {"data": [{"b64_json": encoded}]},
+            ]) as request, patch.object(image_generation.time, "sleep"):
+                result = image_generation.generate_detail_image(
+                    config, "prompt", root / "detail.jpg", [source, reference],
+                    external_reference_paths=[reference],
+                )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["attempts"], 3)
+        self.assertEqual([call.kwargs["fields"]["model"] for call in request.call_args_list], [
+            "gpt-image-2.5", "gpt-image-2.5", "gpt-image-2",
+        ])
+        self.assertEqual(result["image_model"], "gpt-image-2")
+        self.assertEqual([item["model"] for item in result["model_attempts"]], [
+            "gpt-image-2.5", "gpt-image-2.5", "gpt-image-2",
+        ])
+
+    def test_final_retry_uses_fallback_model(self) -> None:
+        config = {
+            "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
+            "AIHUB_IMAGE_API_KEY": "test-key", "AIHUB_TEXT_MODEL": "gpt-main",
+            "AIHUB_IMAGE_MODEL": "gpt-image-2.5",
+            "AIHUB_IMAGE_FALLBACK_MODEL": "gpt-image-2",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.jpg"
+            reference = root / "reference.jpg"
+            Image.new("RGB", (32, 32), "blue").save(source)
+            Image.new("RGB", (32, 32), "white").save(reference)
+            with patch.object(
+                image_generation, "http_multipart_json",
+                side_effect=HttpRequestError("read timed out"),
+            ) as request, patch.object(image_generation.time, "sleep"):
+                result = image_generation.generate_detail_image(
+                    config, "prompt", root / "detail.jpg", [source, reference],
+                    external_reference_paths=[reference],
+                )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["attempts"], 3)
+        self.assertEqual([call.kwargs["fields"]["model"] for call in request.call_args_list], [
+            "gpt-image-2.5", "gpt-image-2.5", "gpt-image-2",
+        ])
 
     def test_excel_mapping_uses_local_paths_and_listing(self) -> None:
         listing = {

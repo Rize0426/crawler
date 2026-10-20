@@ -98,7 +98,7 @@ export interface GeneratedImageSlot {
   usage: string
   width: number
   height: number
-  task_status?: 'pending' | 'blocked' | 'queued' | 'waiting_slot' | 'running' | 'succeeded' | 'failed' | 'cancelled' | string
+  task_status?: 'pending' | 'blocked' | 'queued' | 'waiting_slot' | 'running' | 'review_pending' | 'succeeded' | 'failed' | 'cancelled' | string
   error_message?: string | null
   attempt?: number
   manual_retry?: boolean
@@ -109,19 +109,28 @@ export interface GeneratedImageSlot {
     request_elapsed_seconds?: number
     generation_round?: number
     review_reason?: string
+    review_round?: number
+    subject_retry_strategy?: boolean
+    subject_retry_count?: number
     retry_after_seconds?: number
     phase_started_at?: string
     updated_at?: string
   } | null
   subject_review?: {
     available?: boolean
+    decision?: 'pass' | 'fail' | 'uncertain' | 'unavailable' | string
     passed?: boolean
     model?: string
     confidence?: number
     identity_confidence?: number
     subject_completeness?: number
+    target_subject_visible?: boolean
+    major_structure_match?: boolean
+    reference_product_intrusion?: boolean
+    subject_replaced?: boolean
     reason?: string
     generation_round?: number
+    review_round?: number
     threshold?: number
   } | null
 }

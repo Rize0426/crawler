@@ -21,7 +21,7 @@ from app.generation.images import (
     compose_product_copy,
     detail_image_generation_options,
     generate_detail_image,
-    generate_product_main_image,
+    generate_local_product_main_image,
     image_prompt,
     load_image_modules,
     plain_product_main_image_prompt,
@@ -678,11 +678,9 @@ def run_single_image_generation(
             {"ok": False, "skipped": True, "error": "由 --skip-images 跳过生图请求"}
             if skip_images
             else (
-                generate_product_main_image(
-                    config,
-                    prompt,
-                    destination / "images" / f"{slot}.jpg",
-                    input_image,
+                generate_local_product_main_image(
+                    destination / "images" / f"{slot}.jpg", input_image,
+                    slot=slot, product_title=resolved_title, product_name=resolved_name,
                 )
                 if is_product_main
                 else generate_detail_image(

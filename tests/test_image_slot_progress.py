@@ -15,8 +15,29 @@ from app.worker import actors
 
 
 class ImageSlotProgressTests(TestCase):
+    def test_subject_review_recovery_waits_for_retry_and_recovers_stale_claim(self):
+        now = datetime.now(timezone.utc)
+        self.assertTrue(actors._subject_review_dispatch_ready({
+            "state": "awaiting_subject_review", "subject_review_token": "token",
+        }, now))
+        self.assertFalse(actors._subject_review_dispatch_ready({
+            "state": "subject_review_retry_wait", "subject_review_token": "token",
+            "subject_review_retry_at": (now + timedelta(seconds=30)).isoformat(),
+        }, now))
+        self.assertFalse(actors._subject_review_dispatch_ready({
+            "state": "subject_reviewing", "subject_review_token": "token",
+            "subject_review_started_at": (now - timedelta(minutes=5)).isoformat(),
+        }, now))
+        self.assertTrue(actors._subject_review_dispatch_ready({
+            "state": "subject_reviewing", "subject_review_token": "token",
+            "subject_review_started_at": (now - timedelta(minutes=36)).isoformat(),
+        }, now))
+
     def test_heartbeat_preserves_phase_start_and_does_not_overwrite_sibling(self):
-        task = ImageGenerationTaskRecord(id=uuid4(), step_id=uuid4(), slot="03_features_function", status="running")
+        task = ImageGenerationTaskRecord(
+            id=uuid4(), step_id=uuid4(), slot="03_features_function", status="running",
+            progress={"subject_retry_strategy": True, "subject_retry_count": 1, "review_reason": "wrong subject"},
+        )
         sibling = ImageGenerationTaskRecord(status="waiting_slot", progress={"state": "waiting_product_slot"})
         product = SimpleNamespace(status="completed", stage_snapshot={})
         db = MagicMock()
@@ -30,10 +51,13 @@ class ImageSlotProgressTests(TestCase):
             actors._image_task_progress(task.id, {"state": "requesting", "request_attempt": 1, "request_elapsed_seconds": 15})
             self.assertEqual(task.progress["phase_started_at"], started.isoformat())
             self.assertEqual(task.progress["request_elapsed_seconds"], 15)
-            actors._image_task_progress(task.id, {"state": "reviewing_subject", "generation_round": 1})
+            actors._image_task_progress(task.id, {"state": "subject_reviewing", "review_round": 1})
         self.assertEqual(task.progress["phase_started_at"], (started + timedelta(seconds=30)).isoformat())
         self.assertEqual(sibling.progress, {"state": "waiting_product_slot"})
         self.assertNotIn("request_attempt", task.progress)
+        self.assertTrue(task.progress["subject_retry_strategy"])
+        self.assertEqual(task.progress["subject_retry_count"], 1)
+        self.assertEqual(task.progress["review_reason"], "wrong subject")
         self.assertEqual(db.commit.call_count, 3)
 
     def test_manual_retry_exposes_upload_phase_and_replaces_asset_only_after_verification(self):

@@ -753,22 +753,25 @@ def _export_finished_batch(db, batch: BatchRecord) -> set[str] | None:
     image_tasks = db.scalars(select(ImageGenerationTaskRecord).where(
         ImageGenerationTaskRecord.product_id.in_([item.id for item in products]),
     )).all()
-    subject_review_issues = [
-        ValidationIssue(
-            level=IssueLevel.ERROR,
-            code="IMAGE_SUBJECT_VALIDATION_FAILED",
+    subject_review_issues = []
+    subject_error_labels = {
+        "IMAGE_SUBJECT_VALIDATION_FAILED": "主体明确不一致",
+        "IMAGE_SUBJECT_VALIDATION_UNCERTAIN": "主体复核结果不确定",
+        "IMAGE_SUBJECT_REVIEW_UNAVAILABLE": "主体复核服务不可用",
+    }
+    for task in image_tasks:
+        error_code = str((task.result or {}).get("error_code") or "")
+        if error_code not in subject_error_labels:
+            continue
+        review = (task.result or {}).get("subject_review") or {}
+        subject_review_issues.append(ValidationIssue(
+            level=IssueLevel.ERROR, code=error_code,
             message=(
-                "图三主体复核失败，已阻止该商品进入校验通过的导出文件："
-                + str(((task.result or {}).get("subject_review") or {}).get("reason") or task.error_message or "主体身份不可信")
+                f"图片槽位 {task.slot} {subject_error_labels[error_code]}，已阻止该商品进入校验通过的导出文件："
+                + str(review.get("reason") or task.error_message or "主体身份无法确认")
             )[:1000],
-            product_id=task.product_id,
-            field="assets.03_features_function",
-        )
-        for task in image_tasks
-        if task.slot == "03_features_function"
-        and (task.result or {}).get("error_code") == "IMAGE_SUBJECT_VALIDATION_FAILED"
-        and not ((task.result or {}).get("subject_review") or {}).get("passed")
-    ]
+            product_id=task.product_id, field=f"assets.{task.slot}",
+        ))
 
     output_dir = get_settings().storage_root / "batches" / str(batch.id) / "artifacts"
     platform_template = get_platform_template(batch.template_key)
@@ -1384,6 +1387,38 @@ def _lock_image_task_records(db, task_id: UUID):
     return batch, product, step, task
 
 
+def _lock_image_review_records(db, step_id: UUID):
+    """Lock one image stage and all slot tasks in the global cancellation order."""
+
+    step_hint = db.get(PipelineStepRecord, step_id)
+    if step_hint is None:
+        return None, None, None, []
+    product_hint = db.get(ProductRecord, step_hint.product_id)
+    if product_hint is None:
+        return None, None, None, []
+    batch_id = product_hint.batch_id
+    product_id = product_hint.id
+    db.rollback()
+    batch = db.scalar(select(BatchRecord).where(BatchRecord.id == batch_id).with_for_update())
+    product = db.scalar(select(ProductRecord).where(ProductRecord.id == product_id).with_for_update())
+    step = db.scalar(select(PipelineStepRecord).where(PipelineStepRecord.id == step_id).with_for_update())
+    tasks = db.scalars(select(ImageGenerationTaskRecord).where(
+        ImageGenerationTaskRecord.step_id == step_id,
+    ).order_by(ImageGenerationTaskRecord.position).with_for_update()).all()
+    return batch, product, step, tasks
+
+
+def _preserved_image_progress(progress: dict | None) -> dict[str, object]:
+    """Keep retry/review metadata while request callbacks replace transient phases."""
+
+    source = progress or {}
+    keys = (
+        "vision_transient_retries", "subject_retry_strategy",
+        "subject_retry_count", "review_reason", "review_round",
+    )
+    return {key: source[key] for key in keys if key in source}
+
+
 def _image_task_progress(task_id: UUID, snapshot: dict[str, object]) -> None:
     """Write slot progress in a short transaction so SSE can observe long HTTP calls."""
 
@@ -1410,9 +1445,7 @@ def _image_task_progress(task_id: UUID, snapshot: dict[str, object]) -> None:
             and previous.get("generation_round") == snapshot.get("generation_round")
         )
         task.progress = {
-            **({
-                "vision_transient_retries": previous["vision_transient_retries"],
-            } if "vision_transient_retries" in previous else {}),
+            **_preserved_image_progress(previous),
             **snapshot,
             "phase_started_at": previous.get("phase_started_at", now.isoformat()) if same_phase else now.isoformat(),
             "updated_at": now.isoformat(),
@@ -1454,10 +1487,14 @@ def _finish_image_generation_stage(db, product, step, tasks) -> bool:
     now = _utc_now()
     if failed:
         message = next((task.error_message for task in failed if task.error_message), "图片槽位生成失败")
+        error_code = next((
+            str((task.result or {}).get("error_code"))
+            for task in failed if (task.result or {}).get("error_code")
+        ), "IMAGE_GENERATION_REQUEST_FAILED")
         step.status = "failed"
         step.finished_at = now
         step.duration_seconds = (now - step.started_at).total_seconds() if step.started_at else None
-        step.error_code = "IMAGE_GENERATION_REQUEST_FAILED"
+        step.error_code = error_code
         step.error_message = message[:1000]
         if attempt is not None:
             attempt.status = "failed"
@@ -1519,6 +1556,270 @@ def _finish_image_generation_stage(db, product, step, tasks) -> bool:
     return True
 
 
+def _detail_subject_tasks(tasks) -> list[ImageGenerationTaskRecord]:
+    from app.vision.generated_subject import DETAIL_SUBJECT_SLOTS
+
+    return [task for task in tasks if task.slot in DETAIL_SUBJECT_SLOTS]
+
+
+def _snapshot_datetime(value: object) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def _subject_review_dispatch_ready(snapshot: dict, now: datetime) -> bool:
+    """Allow one fresh review claim, or recover a lost/expired claim."""
+
+    if not snapshot.get("subject_review_token"):
+        return False
+    state = snapshot.get("state")
+    if state == "awaiting_subject_review":
+        return True
+    if state == "subject_review_retry_wait":
+        retry_at = _snapshot_datetime(snapshot.get("subject_review_retry_at"))
+        return retry_at is None or retry_at <= now
+    if state == "subject_reviewing":
+        started_at = _snapshot_datetime(snapshot.get("subject_review_started_at"))
+        return started_at is None or started_at <= now - timedelta(minutes=35)
+    return False
+
+
+def _queue_product_subject_review(db, product, step, tasks) -> tuple[str, str] | None:
+    """Persist one product-level review claim after all four detail images exist."""
+
+    detail_tasks = _detail_subject_tasks(tasks)
+    if not detail_tasks or any(task.status not in {"succeeded", "review_pending"} for task in detail_tasks):
+        return None
+    if all(
+        ((task.result or {}).get("subject_review") or {}).get("decision") == "pass"
+        for task in detail_tasks
+    ):
+        return None
+    token = uuid4().hex
+    now = _utc_now().isoformat()
+    for task in detail_tasks:
+        task.progress = {
+            **(task.progress or {}), "state": "awaiting_subject_review",
+            "updated_at": now,
+        }
+    review_round = max(
+        [int(((task.result or {}).get("subject_review") or {}).get("review_round") or 0) for task in detail_tasks],
+        default=0,
+    ) + 1
+    product.stage_snapshot = {
+        **(product.stage_snapshot or {}), "stage": "generate_images",
+        "state": "awaiting_subject_review", "subject_review_token": token,
+        "subject_review_round": review_round, "updated_at": now,
+        "subject_review_started_at": None, "subject_review_retry_at": None,
+    }
+    return str(step.id), token
+
+
+@dramatiq.actor(queue_name="image-generation", max_retries=0, time_limit=30 * 60 * 1000)
+def review_product_generated_subjects(step_id: str, dispatch_token: str) -> None:
+    """Review all four detail images once, then queue only clear failures for regeneration."""
+
+    step_uuid = UUID(step_id)
+    retry_review: tuple[str, str, int] | None = None
+    image_retries: list[tuple[str, str]] = []
+    resume_product_id: UUID | None = None
+    with SessionLocal() as db:
+        batch, product, step, tasks = _lock_image_review_records(db, step_uuid)
+        if product is None or step is None or batch is None:
+            return
+        if product.status == ProductStatus.CANCELLED.value:
+            return
+        snapshot = dict(product.stage_snapshot or {})
+        if snapshot.get("subject_review_token") != dispatch_token:
+            return
+        if not _subject_review_dispatch_ready(snapshot, _utc_now()):
+            return
+        detail_tasks = _detail_subject_tasks(tasks)
+        if any(task.status not in {"succeeded", "review_pending"} for task in detail_tasks):
+            return
+        for task in detail_tasks:
+            if task.status == "review_pending":
+                task.status = "succeeded"
+        now = _utc_now().isoformat()
+        review_round = int(snapshot.get("subject_review_round") or 1)
+        for task in detail_tasks:
+            task.progress = {
+                **(task.progress or {}), "state": "subject_reviewing",
+                "review_round": review_round, "updated_at": now,
+            }
+        product.stage_snapshot = {
+            **snapshot, "state": "subject_reviewing", "subject_review_started_at": now,
+            "subject_review_retry_at": None, "updated_at": now,
+        }
+        draft = ProductDraft.model_validate(product.draft)
+        output_dir = get_settings().storage_root / "batches" / str(product.batch_id) / "pipeline" / "products" / str(product.id)
+        context = context_from_product(
+            draft, output_dir, config_version=step.config_version,
+            product_source=getattr(batch, "product_source", "amazon"),
+            image_text_language=batch.image_text_language, template_key=batch.template_key,
+        )
+        generated = {task.slot: Path(str((task.result or {}).get("output") or "")) for task in detail_tasks}
+        input_audit_path = output_dir / "image_input_audit.json"
+        try:
+            input_audit = json.loads(input_audit_path.read_text(encoding="utf-8")) if input_audit_path.is_file() else {}
+        except (OSError, json.JSONDecodeError, TypeError):
+            input_audit = {}
+        reference_images = [Path(value) for value in input_audit.get("references", [])]
+        db.commit()
+        try:
+            from app.vision.generated_subject import review_generated_product_subjects
+
+            audit_path = output_dir / "audits" / f"product-subject-review.{review_round}.json"
+            audit = review_generated_product_subjects(
+                original_image=context.seed_images[0] if context.seed_images else Path(""),
+                generated_images=generated, reference_images=reference_images,
+                config=load_dotenv(Path(__file__).resolve().parents[2] / ".env"),
+                destination=audit_path,
+            )
+            audit["review_round"] = review_round
+            audit["subject_retry_counts"] = {
+                task.slot: int((task.progress or {}).get("subject_retry_count") or 0)
+                for task in detail_tasks
+            }
+            save_json(audit_path, audit)
+        except (VisionRateLimited, VisionTransientFailure) as error:
+            batch, product, step, tasks = _lock_image_review_records(db, step_uuid)
+            if product is None or step is None:
+                return
+            if product.status == ProductStatus.CANCELLED.value:
+                return
+            if (product.stage_snapshot or {}).get("subject_review_token") != dispatch_token:
+                return
+            count = int((product.stage_snapshot or {}).get("subject_review_transient_retries") or 0) + 1
+            if count <= get_settings().max_vision_transient_retries:
+                delay = max(1, int(error.retry_after))
+                retry_at = _utc_now() + timedelta(seconds=delay)
+                product.stage_snapshot = {
+                    **(product.stage_snapshot or {}), "state": "subject_review_retry_wait",
+                    "subject_review_transient_retries": count,
+                    "retry_after_seconds": delay, "subject_review_started_at": None,
+                    "subject_review_retry_at": retry_at.isoformat(), "updated_at": _utc_now().isoformat(),
+                }
+                for task in _detail_subject_tasks(tasks):
+                    task.progress = {
+                        **(task.progress or {}), "state": "subject_review_retry_wait",
+                        "retry_after_seconds": delay, "updated_at": _utc_now().isoformat(),
+                    }
+                retry_review = (str(step.id), dispatch_token, delay * 1000)
+            else:
+                for task in _detail_subject_tasks(tasks):
+                    task.status = "failed"
+                    task.error_message = "商品主体复核服务持续不可用，已停止上传"
+                    task.result = {
+                        **(task.result or {}),
+                        "error_code": "IMAGE_SUBJECT_REVIEW_UNAVAILABLE",
+                        "subject_review": {
+                            **((task.result or {}).get("subject_review") or {}),
+                            "available": False, "decision": "unavailable", "passed": False,
+                            "reason": task.error_message,
+                        },
+                    }
+                    task.progress = {
+                        **(task.progress or {}), "state": "subject_review_unavailable",
+                        "updated_at": _utc_now().isoformat(),
+                    }
+                _finish_image_generation_stage(db, product, step, tasks)
+            db.commit()
+        else:
+            batch, product, step, tasks = _lock_image_review_records(db, step_uuid)
+            if product is None or step is None:
+                return
+            if product.status == ProductStatus.CANCELLED.value:
+                return
+            if (product.stage_snapshot or {}).get("subject_review_token") != dispatch_token:
+                return
+            decisions = audit.get("slots") or {}
+            clear_failures: list[ImageGenerationTaskRecord] = []
+            uncertain: list[ImageGenerationTaskRecord] = []
+            for task in _detail_subject_tasks(tasks):
+                decision = dict(decisions.get(task.slot) or {})
+                decision["review_round"] = review_round
+                task.result = {**(task.result or {}), "subject_review": decision}
+                if decision.get("decision") == "fail":
+                    clear_failures.append(task)
+                elif decision.get("decision") != "pass":
+                    uncertain.append(task)
+                else:
+                    task.progress = {
+                        **(task.progress or {}), "state": "subject_review_passed",
+                        "review_round": review_round, "updated_at": _utc_now().isoformat(),
+                    }
+            for task in clear_failures:
+                retry_count = int((task.progress or {}).get("subject_retry_count") or 0)
+                if retry_count < 1:
+                    task.status = "queued"
+                    task.manual_retry = False
+                    task.dispatch_token = uuid4().hex
+                    task.error_message = None
+                    task.progress = {
+                        "state": "subject_retry_queued", "subject_retry_strategy": True,
+                        "subject_retry_count": retry_count + 1,
+                        "review_reason": ((task.result or {}).get("subject_review") or {}).get("reason"),
+                        "updated_at": _utc_now().isoformat(),
+                    }
+                    image_retries.append((str(task.id), task.dispatch_token))
+                else:
+                    task.status = "failed"
+                    task.error_message = "换策略重生后主体复核仍明确失败"
+                    task.result = {
+                        **(task.result or {}), "error_code": "IMAGE_SUBJECT_VALIDATION_FAILED",
+                    }
+                    task.progress = {
+                        **(task.progress or {}), "state": "subject_review_failed",
+                        "updated_at": _utc_now().isoformat(),
+                    }
+            for task in uncertain:
+                if image_retries:
+                    task.status = "review_pending"
+                    task.error_message = None
+                    task.progress = {
+                        **(task.progress or {}), "state": "awaiting_subject_review",
+                        "review_reason": ((task.result or {}).get("subject_review") or {}).get("reason"),
+                        "updated_at": _utc_now().isoformat(),
+                    }
+                else:
+                    task.status = "failed"
+                    task.error_message = "商品主体复核结果不确定，保留本地预览并停止自动上传"
+                    task.result = {
+                        **(task.result or {}), "error_code": "IMAGE_SUBJECT_VALIDATION_UNCERTAIN",
+                    }
+                    task.progress = {
+                        **(task.progress or {}), "state": "subject_review_uncertain",
+                        "updated_at": _utc_now().isoformat(),
+                    }
+            product.stage_snapshot = {
+                **(product.stage_snapshot or {}), "subject_review_token": None,
+                "subject_review_transient_retries": 0, "subject_review_started_at": None,
+                "subject_review_retry_at": None,
+                "state": "subject_retry_queued" if image_retries else (product.stage_snapshot or {}).get("state"),
+                "current_image_slot": (
+                    next((task.slot for task in clear_failures if task.status == "queued"), None)
+                    if image_retries else (product.stage_snapshot or {}).get("current_image_slot")
+                ),
+                "updated_at": _utc_now().isoformat(),
+            }
+            if not image_retries:
+                if _finish_image_generation_stage(db, product, step, tasks):
+                    resume_product_id = product.id
+            db.commit()
+    if retry_review is not None:
+        review_product_generated_subjects.send_with_options(
+            args=(retry_review[0], retry_review[1]), delay=retry_review[2],
+        )
+    for task_id, token in image_retries:
+        run_image_generation_slot.send(task_id, token)
+    if resume_product_id is not None:
+        dispatch_queued_product(resume_product_id)
+
+
 @dramatiq.actor(queue_name="image-generation", max_retries=0, time_limit=20 * 60 * 1000)
 def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
     """Generate one image slot and let the last terminal slot resume its product pipeline."""
@@ -1526,6 +1827,7 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
     identifier = UUID(task_id)
     resume_product_id: UUID | None = None
     retry: tuple[str, int] | None = None
+    subject_review_dispatch: tuple[str, str] | None = None
     with SessionLocal() as db:
         batch, product, step, task = _lock_image_task_records(db, identifier)
         if task is None or task.status != "queued" or task.dispatch_token != dispatch_token:
@@ -1537,9 +1839,13 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
         task.status = "waiting_slot"
         task.attempt += 1
         manual_retry = bool(task.manual_retry)
+        subject_retry_strategy = bool((task.progress or {}).get("subject_retry_strategy"))
+        subject_retry_count = int((task.progress or {}).get("subject_retry_count") or 0)
         vision_transient_retries = int((task.progress or {}).get("vision_transient_retries", 0))
         task.progress = {
             "state": "waiting_product_slot", "vision_transient_retries": vision_transient_retries,
+            **({"subject_retry_strategy": True, "subject_retry_count": subject_retry_count}
+               if subject_retry_strategy else {}),
             "updated_at": _utc_now().isoformat(),
         }
         product.stage_snapshot = {
@@ -1558,6 +1864,7 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
             cancel_check=lambda: _image_task_cancelled(identifier),
             requested_image_slot=task.slot,
             force_image_generation=manual_retry,
+            subject_retry_strategy=subject_retry_strategy,
             image_task_attempt=task.attempt,
         )
         db.commit()
@@ -1576,6 +1883,8 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
                         "00_product_main_plain", "00_product_main_text",
                     } else "preparing_references",
                     "vision_transient_retries": vision_transient_retries,
+                    **({"subject_retry_strategy": True, "subject_retry_count": subject_retry_count}
+                       if subject_retry_strategy else {}),
                     "updated_at": _utc_now().isoformat(),
                 }
                 db.commit()
@@ -1591,6 +1900,7 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
                 retry = (task.dispatch_token, max(1, int(error.retry_after)) * 1000)
                 task.progress = {
                     "state": "rate_limit_wait", "retry_after_seconds": max(1, int(error.retry_after)),
+                    **_preserved_image_progress(task.progress),
                     "updated_at": _utc_now().isoformat(),
                 }
             else:
@@ -1609,6 +1919,7 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
                 retry = (task.dispatch_token, delay_seconds * 1000)
                 task.progress = {
                     "state": "vision_retry_wait",
+                    **_preserved_image_progress(task.progress),
                     "vision_transient_retries": retry_count,
                     "retry_after_seconds": delay_seconds,
                     "message": str(error)[:500],
@@ -1636,6 +1947,8 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
                 task.status = "cancelled"
             elif result.status == StepStatus.SUCCEEDED and result.data.get("images"):
                 task.result = dict(result.data["images"][0])
+                if subject_retry_strategy:
+                    task.result["subject_retry_count"] = subject_retry_count
                 task.error_message = None
                 try:
                     if manual_retry:
@@ -1712,13 +2025,17 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
         if manual_retry and task.status != "queued":
             task.manual_retry = False
         if task.status == "failed" and not manual_retry:
+            subject_validation_terminal = str((task.result or {}).get("error_code") or "").startswith(
+                "IMAGE_SUBJECT_"
+            )
             siblings = db.scalars(select(ImageGenerationTaskRecord).where(
                 ImageGenerationTaskRecord.step_id == task.step_id,
-                ImageGenerationTaskRecord.status.in_(("blocked", "queued", "waiting_slot")),
+                ImageGenerationTaskRecord.status.in_(("blocked", "queued", "waiting_slot", "review_pending")),
             ).with_for_update()).all()
-            for sibling in siblings:
-                sibling.status = "cancelled"
-                sibling.error_message = "同商品其他图片槽位失败，已停止后续生成"
+            if not subject_validation_terminal:
+                for sibling in siblings:
+                    sibling.status = "cancelled"
+                    sibling.error_message = "同商品其他图片槽位失败，已停止后续生成"
         tasks = db.scalars(select(ImageGenerationTaskRecord).where(
             ImageGenerationTaskRecord.step_id == task.step_id,
         ).order_by(ImageGenerationTaskRecord.position).with_for_update()).all()
@@ -1729,8 +2046,14 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
                 next_task.dispatch_token = uuid4().hex
                 retry = (next_task.dispatch_token, 0)
                 task_id = str(next_task.id)
-        if not manual_retry and retry is None and _finish_image_generation_stage(db, product, step, tasks):
-            resume_product_id = product.id
+        if subject_retry_strategy and task.status == "succeeded":
+            for sibling in tasks:
+                if sibling.status == "review_pending":
+                    sibling.status = "succeeded"
+        if not manual_retry and retry is None:
+            subject_review_dispatch = _queue_product_subject_review(db, product, step, tasks)
+            if subject_review_dispatch is None and _finish_image_generation_stage(db, product, step, tasks):
+                resume_product_id = product.id
         db.commit()
     if retry is not None:
         token, delay = retry
@@ -1738,6 +2061,8 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
             run_image_generation_slot.send_with_options(args=(task_id, token), delay=delay)
         else:
             run_image_generation_slot.send(task_id, token)
+    elif subject_review_dispatch is not None:
+        review_product_generated_subjects.send(*subject_review_dispatch)
     elif resume_product_id is not None:
         dispatch_queued_product(resume_product_id)
 
@@ -1775,6 +2100,7 @@ def recover_stale_jobs() -> None:
     import_ids: set[UUID] = set()
     single_job_ids: set[UUID] = set()
     image_task_dispatches: set[tuple[UUID, str]] = set()
+    subject_review_dispatches: set[tuple[UUID, str]] = set()
     with SessionLocal() as db:
         queued_image_tasks = db.scalars(select(ImageGenerationTaskRecord).where(
             ImageGenerationTaskRecord.status == "queued",
@@ -1791,6 +2117,20 @@ def recover_stale_jobs() -> None:
         for task in queued_image_tasks:
             task.dispatch_token = task.dispatch_token or uuid4().hex
             image_task_dispatches.add((task.id, task.dispatch_token))
+        reviewing_products = db.scalars(select(ProductRecord).where(
+            ProductRecord.status == ProductStatus.GENERATING_IMAGES.value,
+        )).all()
+        for product in reviewing_products:
+            snapshot = dict(product.stage_snapshot or {})
+            if not _subject_review_dispatch_ready(snapshot, now):
+                continue
+            step = db.scalar(select(PipelineStepRecord).where(
+                PipelineStepRecord.product_id == product.id,
+                PipelineStepRecord.name == "generate_images",
+                PipelineStepRecord.status == "running",
+            ).order_by(PipelineStepRecord.created_at.desc()).limit(1))
+            if step is not None:
+                subject_review_dispatches.add((step.id, str(snapshot["subject_review_token"])))
         queued_single_jobs = db.scalars(select(SingleImageJobRecord).where(
             SingleImageJobRecord.status == "queued",
         )).all()
@@ -1907,6 +2247,8 @@ def recover_stale_jobs() -> None:
         run_single_image_job.send(str(job_id))
     for task_id, token in image_task_dispatches:
         run_image_generation_slot.send(str(task_id), token)
+    for step_id, token in subject_review_dispatches:
+        review_product_generated_subjects.send(str(step_id), token)
 
 
 # 单图任务包含采集和六张图片生成，必须长于单次 HTTP 超时与图片级重试总和。

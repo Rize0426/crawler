@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import base64
+import colorsys
+import hashlib
 import json
 import math
+import os
 import random
 import threading
 import time
@@ -13,9 +16,10 @@ from contextlib import contextmanager
 from io import BytesIO
 from http.client import IncompleteRead, RemoteDisconnected
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
-from PIL import Image, ImageFilter, ImageOps
+from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from app.domain.contracts import ImageTextLanguage
 from app.generation.rate_limit import (
@@ -47,6 +51,24 @@ IMAGE_QUALITY_VALUES = frozenset({"low", "medium", "high", "auto"})
 DEFAULT_IMAGE_RETRIES = 2
 MAX_IMAGE_RETRIES = 2
 IMAGE_PROGRESS_HEARTBEAT_SECONDS = 15
+LOCAL_MAIN_BAND_HEIGHT = 48
+LOCAL_MAIN_SUBJECT_MARGIN = 36
+DEFAULT_IMAGE_FALLBACK_MODEL = "gpt-image-2"
+LOCAL_MAIN_FIXED_TITLE = "3D打印创意模型"
+IMAGE_UPLOAD_MAIN_MAX_EDGE = 1280
+IMAGE_UPLOAD_REFERENCE_MAX_EDGE = 1024
+IMAGE_UPLOAD_MAIN_QUALITY = 88
+IMAGE_UPLOAD_REFERENCE_QUALITY = 82
+
+
+def image_generation_models(config: dict[str, str]) -> tuple[str, ...]:
+    """Return primary and optional same-channel fallback image models."""
+
+    primary = str(config.get("AIHUB_IMAGE_MODEL", "") or "").strip()
+    fallback = str(config.get("AIHUB_IMAGE_FALLBACK_MODEL", "") or "").strip()
+    if not fallback and primary == "gpt-image-2.5":
+        fallback = DEFAULT_IMAGE_FALLBACK_MODEL
+    return tuple(dict.fromkeys(model for model in (primary, fallback) if model))
 
 
 def image_generation_timeout(config: dict[str, str]) -> int:
@@ -76,6 +98,53 @@ def image_generation_retries(config: dict[str, str], retries: int | None = None)
     except (TypeError, ValueError):
         value = DEFAULT_IMAGE_RETRIES
     return max(0, min(value, MAX_IMAGE_RETRIES))
+
+
+@contextmanager
+def _prepared_multipart_uploads(
+    reference_paths: list[Path],
+):
+    """Create smaller JPEG request copies without modifying stored source images."""
+
+    audit_files: list[dict[str, Any]] = []
+    with TemporaryDirectory(prefix="crawler-image-upload-") as directory:
+        upload_root = Path(directory)
+        upload_paths: list[Path] = []
+        for index, source_path in enumerate(reference_paths):
+            is_main = index == 0
+            max_edge = IMAGE_UPLOAD_MAIN_MAX_EDGE if is_main else IMAGE_UPLOAD_REFERENCE_MAX_EDGE
+            quality = IMAGE_UPLOAD_MAIN_QUALITY if is_main else IMAGE_UPLOAD_REFERENCE_QUALITY
+            upload_path = upload_root / f"image_{index + 1}.jpg"
+            with Image.open(source_path) as source:
+                oriented = ImageOps.exif_transpose(source)
+                original_size = oriented.size
+                if "A" in oriented.getbands() or oriented.mode in {"P", "LA"}:
+                    rgba = oriented.convert("RGBA")
+                    flattened = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                    flattened.alpha_composite(rgba)
+                    upload_image = flattened.convert("RGB")
+                else:
+                    upload_image = oriented.convert("RGB")
+                upload_image.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+                upload_size = upload_image.size
+                upload_image.save(
+                    upload_path, format="JPEG", quality=quality, optimize=True, progressive=True,
+                )
+            upload_paths.append(upload_path)
+            audit_files.append({
+                "role": "input_main" if is_main else "layout_reference",
+                "original_name": source_path.name,
+                "original_bytes": source_path.stat().st_size,
+                "upload_bytes": upload_path.stat().st_size,
+                "original_dimensions": list(original_size),
+                "upload_dimensions": list(upload_size),
+                "jpeg_quality": quality,
+            })
+        yield upload_paths, {
+            "original_total_bytes": sum(item["original_bytes"] for item in audit_files),
+            "upload_total_bytes": sum(item["upload_bytes"] for item in audit_files),
+            "files": audit_files,
+        }
 
 
 @contextmanager
@@ -235,12 +304,10 @@ def image_prompt(
             template_reference_labels,
         )
         reference_instruction = (
-            "【图像角色锁定，最高优先级】\n"
-            "@图片1 是目标商品，只有 @图片1 可以决定商品主体的品类、外形、轮廓、颜色、材质、结构、比例、部件、连接状态和可见细节。\n"
-            f"@图片2 至 @图片{count + 1} 是版式参考图，只允许提取布局、留白、文字层级、信息分区、配色关系和视觉节奏；"
-            "它们不是目标商品，不得从中复制或推断商品主体、颜色、材质、部件、灯光效果、包装、品牌、文字、图标或功能。\n"
-            "如果参考图与 @图片1 有任何冲突，完全忽略参考图中的冲突内容，只保留 @图片1 的商品，并按当前槽位合同重新排版。"
-            "不得把参考图中的商品替换、叠加、拼接或嫁接到 @图片1 上。\n"
+            "【输入图片角色】\n"
+            "@图片1 是唯一商品身份来源，商品外形、结构、部件、颜色和组装状态必须与其一致。\n"
+            f"@图片2 至 @图片{count + 1} 仅提供布局、留白、文字区域和视觉节奏，不得复制、替换或融合其中的商品。\n"
+            "参考图与 @图片1 冲突时忽略参考图商品，只借鉴版式。\n"
         )
     _slot, contract = _module_contract(module_brief)
     colors = [str(color).strip() for color in (component_colors or []) if str(color).strip()]
@@ -363,7 +430,7 @@ def product_main_image_prompt(
     return f"""仅依据随请求提供的唯一一张用户输入白底商品主图，生成一张新的 1:1 电商商品主图。
 这张输入图是唯一视觉依据；不得引用、模仿或引入任何抓取商品图、外部参考图及其构图、场景、配件或元素。严格保持输入商品的外形、结构、颜色、材质和可见细节，不得改变商品身份，不得增加商品部件。
 
-顶部商品标题（必须原样使用，不得改写或与名称互换）：{str(product_title or '').strip()}
+顶部商品标题（固定原样使用，不得改写或与名称互换）：{LOCAL_MAIN_FIXED_TITLE}
 底部商品名称（必须原样使用，不得改写或与标题互换）：{str(product_name or '').strip()}
 商品信息（仅作为商品事实和视觉设计依据）：{str(product_info or '').strip()}
 
@@ -376,6 +443,220 @@ def product_main_image_prompt(
 """
 
 
+_NAMED_COMPONENT_COLORS = {
+    "红": "#C62828", "red": "#C62828",
+    "蓝": "#1565C0", "blue": "#1565C0",
+    "绿": "#2E7D32", "green": "#2E7D32",
+    "黄": "#D69E00", "yellow": "#D69E00",
+    "橙": "#D65A00", "orange": "#D65A00",
+    "紫": "#6A1B9A", "purple": "#6A1B9A",
+    "粉": "#C2185B", "pink": "#C2185B",
+    "黑": "#2B2B2B", "black": "#2B2B2B",
+    "灰": "#59636E", "gray": "#59636E", "grey": "#59636E",
+    "金": "#9A6A13", "gold": "#9A6A13",
+    "银": "#66717D", "silver": "#66717D",
+}
+
+
+def _flatten_input_image(path: Path) -> Image.Image:
+    with Image.open(path) as source:
+        oriented = ImageOps.exif_transpose(source).convert("RGBA")
+        background = Image.new("RGBA", oriented.size, (255, 255, 255, 255))
+        return Image.alpha_composite(background, oriented).convert("RGB")
+
+
+def _subject_crop(image: Image.Image) -> Image.Image:
+    """Crop near-white outer whitespace while preserving the complete product."""
+
+    preview = image.copy()
+    preview.thumbnail((512, 512), Image.Resampling.LANCZOS)
+    mask = Image.new("L", preview.size)
+    mask.putdata([
+        0 if min(pixel) >= 242 and max(pixel) - min(pixel) <= 18 else 255
+        for pixel in preview.getdata()
+    ])
+    bbox = mask.getbbox()
+    if bbox is None:
+        return image.copy()
+    scale_x = image.width / preview.width
+    scale_y = image.height / preview.height
+    left = max(0, math.floor(bbox[0] * scale_x))
+    top = max(0, math.floor(bbox[1] * scale_y))
+    right = min(image.width, math.ceil(bbox[2] * scale_x))
+    bottom = min(image.height, math.ceil(bbox[3] * scale_y))
+    if (right - left) * (bottom - top) < image.width * image.height * 0.01:
+        return image.copy()
+    padding_x = max(2, int((right - left) * 0.035))
+    padding_y = max(2, int((bottom - top) * 0.035))
+    return image.crop((
+        max(0, left - padding_x), max(0, top - padding_y),
+        min(image.width, right + padding_x), min(image.height, bottom + padding_y),
+    ))
+
+
+def _component_color_hint(component_colors: list[str] | None) -> tuple[int, int, int] | None:
+    for raw in component_colors or []:
+        value = str(raw or "").strip().lower()
+        if not value:
+            continue
+        try:
+            color = ImageColor.getrgb(value)
+            if min(color) < 238:
+                return color
+        except ValueError:
+            pass
+        for name, hex_color in _NAMED_COMPONENT_COLORS.items():
+            if name in value:
+                return ImageColor.getrgb(hex_color)
+    return None
+
+
+def dominant_product_color(
+    image: Image.Image, component_colors: list[str] | None = None,
+) -> tuple[int, int, int]:
+    """Estimate a stable product construction color, ignoring white background."""
+
+    configured = _component_color_hint(component_colors)
+    if configured is not None:
+        return configured
+    sample = _subject_crop(image).copy()
+    sample.thumbnail((160, 160), Image.Resampling.LANCZOS)
+    buckets: dict[tuple[int, int, int], list[tuple[int, int, int]]] = {}
+    for red, green, blue in sample.getdata():
+        maximum, minimum = max(red, green, blue), min(red, green, blue)
+        if minimum >= 238 and maximum - minimum <= 18:
+            continue
+        hue, saturation, value = colorsys.rgb_to_hsv(red / 255, green / 255, blue / 255)
+        key = (int(hue * 18) % 18, min(3, int(saturation * 4)), min(3, int(value * 4)))
+        buckets.setdefault(key, []).append((red, green, blue))
+    if not buckets:
+        return (49, 90, 119)
+    winning = max(
+        buckets.values(),
+        key=lambda pixels: len(pixels) * (0.9 + 0.1 * colorsys.rgb_to_hsv(
+            sum(item[0] for item in pixels) / len(pixels) / 255,
+            sum(item[1] for item in pixels) / len(pixels) / 255,
+            sum(item[2] for item in pixels) / len(pixels) / 255,
+        )[1]),
+    )
+    color = tuple(round(sum(item[index] for item in winning) / len(winning)) for index in range(3))
+    hue, saturation, value = colorsys.rgb_to_hsv(*(channel / 255 for channel in color))
+    if saturation < 0.08 and value > 0.82:
+        color = (49, 90, 119)
+        hue, saturation, value = colorsys.rgb_to_hsv(*(channel / 255 for channel in color))
+    saturation = max(saturation, 0.18 if value > 0.55 else saturation)
+    value = min(0.78, max(0.24, value))
+    return tuple(round(channel * 255) for channel in colorsys.hsv_to_rgb(hue, saturation, value))
+
+
+def _local_main_font_path() -> str:
+    candidates = (
+        os.environ.get("LOCAL_MAIN_FONT_PATH", ""),
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "C:/Windows/Fonts/NotoSansSC-VF.ttf",
+        "C:/Windows/Fonts/simhei.ttf",
+    )
+    return next((path for path in candidates if path and Path(path).is_file()), "")
+
+
+def _fit_main_text(
+    draw: ImageDraw.ImageDraw, text: str, *, max_width: int, max_height: int,
+) -> tuple[str, ImageFont.FreeTypeFont]:
+    font_path = _local_main_font_path()
+    if not font_path:
+        raise RuntimeError("本地主图排版缺少可用中文字体")
+    normalized = " ".join(str(text or "").split()) or "商品"
+    for size in range(24, 11, -1):
+        font = ImageFont.truetype(font_path, size=size)
+        bbox = draw.textbbox((0, 0), normalized, font=font)
+        if bbox[2] - bbox[0] <= max_width and bbox[3] - bbox[1] <= max_height:
+            return normalized, font
+    font = ImageFont.truetype(font_path, size=12)
+    shortened = normalized
+    while len(shortened) > 1 and draw.textbbox((0, 0), shortened + "…", font=font)[2] > max_width:
+        shortened = shortened[:-1]
+    return shortened + ("…" if shortened != normalized else ""), font
+
+
+def _save_local_main(image: Image.Image, output: Path) -> int:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with atomic_output_path(output) as temporary:
+        for quality in (95, 90, 85, 80, 75, 70):
+            buffer = BytesIO()
+            image.save(buffer, format="JPEG", quality=quality, optimize=True)
+            if buffer.tell() < PRODUCT_MAIN_MAX_BYTES:
+                temporary.write_bytes(buffer.getvalue())
+                break
+        else:
+            raise RuntimeError("本地主图无法压缩到妙手 3 MB 限制以内")
+    return output.stat().st_size
+
+
+def generate_local_product_main_image(
+    output: Path, input_image: Path, *, slot: str, product_title: str = "",
+    product_name: str = "", component_colors: list[str] | None = None,
+    progress_callback: Any | None = None, cancel_check: Any | None = None,
+) -> dict[str, Any]:
+    """Create both Miaoshou square main images without an upstream image request."""
+
+    if slot not in PRODUCT_MAIN_SLOTS:
+        return {"ok": False, "error": f"不支持的本地主图槽位：{slot}", "attempts": 0}
+    if not input_image.is_file():
+        return {"ok": False, "error": "用户输入白底主图文件缺失", "attempts": 0}
+    if cancel_check and cancel_check():
+        raise ImageGenerationCancelled("图片任务已取消")
+    if progress_callback:
+        progress_callback({"state": "local_compositing", "request_attempt": 0, "max_attempts": 0})
+    source = _flatten_input_image(input_image)
+    subject = _subject_crop(source)
+    canvas = Image.new("RGB", PRODUCT_MAIN_OUTPUT_SIZE, "white")
+    if slot == PRODUCT_MAIN_PLAIN_SLOT:
+        area = (
+            LOCAL_MAIN_SUBJECT_MARGIN, LOCAL_MAIN_SUBJECT_MARGIN,
+            PRODUCT_MAIN_OUTPUT_SIZE[0] - LOCAL_MAIN_SUBJECT_MARGIN,
+            PRODUCT_MAIN_OUTPUT_SIZE[1] - LOCAL_MAIN_SUBJECT_MARGIN,
+        )
+        band_color = None
+    else:
+        area = (
+            LOCAL_MAIN_SUBJECT_MARGIN, LOCAL_MAIN_BAND_HEIGHT + 12,
+            PRODUCT_MAIN_OUTPUT_SIZE[0] - LOCAL_MAIN_SUBJECT_MARGIN,
+            PRODUCT_MAIN_OUTPUT_SIZE[1] - LOCAL_MAIN_BAND_HEIGHT - 12,
+        )
+        band_color = dominant_product_color(source, component_colors)
+        draw = ImageDraw.Draw(canvas)
+        draw.rectangle((0, 0, PRODUCT_MAIN_OUTPUT_SIZE[0], LOCAL_MAIN_BAND_HEIGHT), fill=band_color)
+        draw.rectangle((
+            0, PRODUCT_MAIN_OUTPUT_SIZE[1] - LOCAL_MAIN_BAND_HEIGHT,
+            PRODUCT_MAIN_OUTPUT_SIZE[0], PRODUCT_MAIN_OUTPUT_SIZE[1],
+        ), fill=band_color)
+        luminance = (0.2126 * band_color[0] + 0.7152 * band_color[1] + 0.0722 * band_color[2]) / 255
+        text_color = "#111111" if luminance > 0.58 else "#FFFFFF"
+        for text, top in ((LOCAL_MAIN_FIXED_TITLE, 0), (product_name, PRODUCT_MAIN_OUTPUT_SIZE[1] - LOCAL_MAIN_BAND_HEIGHT)):
+            fitted, font = _fit_main_text(draw, text, max_width=448, max_height=36)
+            bbox = draw.textbbox((0, 0), fitted, font=font)
+            x = (PRODUCT_MAIN_OUTPUT_SIZE[0] - (bbox[2] - bbox[0])) / 2
+            y = top + (LOCAL_MAIN_BAND_HEIGHT - (bbox[3] - bbox[1])) / 2 - bbox[1]
+            draw.text((x, y), fitted, font=font, fill=text_color)
+    target_width = area[2] - area[0]
+    target_height = area[3] - area[1]
+    fitted_subject = ImageOps.contain(subject, (target_width, target_height), Image.Resampling.LANCZOS)
+    left = area[0] + (target_width - fitted_subject.width) // 2
+    top = area[1] + (target_height - fitted_subject.height) // 2
+    canvas.paste(fitted_subject, (left, top))
+    file_size = _save_local_main(canvas, output)
+    if progress_callback:
+        progress_callback({"state": "completed", "request_attempt": 0, "progress": 100})
+    return {
+        "ok": True, "route": "local", "reference_mode": "input_main_only",
+        "generation_method": "local_miaoshou_main", "image_model": None,
+        "output": str(output.resolve()), "width": PRODUCT_MAIN_OUTPUT_SIZE[0],
+        "height": PRODUCT_MAIN_OUTPUT_SIZE[1], "file_size_bytes": file_size, "attempts": 0,
+        **({"rendered_title": LOCAL_MAIN_FIXED_TITLE} if slot == PRODUCT_MAIN_TEXT_SLOT else {}),
+        **({"dominant_color": "#%02X%02X%02X" % band_color} if band_color else {}),
+    }
+
+
 def data_url(path: Path) -> str:
     """把本地参考图编码为 Responses API 可接收的 Data URL。"""
 
@@ -385,6 +666,7 @@ def data_url(path: Path) -> str:
 
 def build_image_payload(
     config: dict[str, str], prompt: str, reference_paths: list[Path], request_size: str = REQUEST_SIZE,
+    *, image_model: str | None = None,
 ) -> dict[str, Any]:
     """创建明确区分文案模型和图片模型的 Responses API 请求体。"""
 
@@ -398,7 +680,7 @@ def build_image_payload(
         "input": [{"role": "user", "content": content}],
         "tools": [{
             "type": "image_generation",
-            "model": config.get("AIHUB_IMAGE_MODEL", ""),
+            "model": image_model or config.get("AIHUB_IMAGE_MODEL", ""),
             "action": "generate",
             "quality": image_generation_quality(config),
             "size": request_size,
@@ -427,7 +709,8 @@ def _generate_image_from_references(
     base_url = config.get("AIHUB_IMAGE_BASE_URL", config.get("AIHUB_BASE_URL", "")).rstrip("/")
     api_key = config.get("AIHUB_IMAGE_API_KEY", config.get("AIHUB_API_KEY", ""))
     text_model = config.get("AIHUB_TEXT_MODEL", "")
-    image_model = config.get("AIHUB_IMAGE_MODEL", "")
+    image_models = image_generation_models(config)
+    image_model = image_models[0] if image_models else ""
     if not reference_paths or not all(path.is_file() for path in reference_paths):
         return {"ok": False, "error": "生图输入图片文件缺失，禁止发起请求", "attempts": 0}
     retries = image_generation_retries(config, retries)
@@ -465,11 +748,34 @@ def _generate_image_from_references(
 
     endpoint = "/images/edits" if config.get("AIHUB_IMAGE_BASE_URL") else "/responses"
     timeout_seconds = image_generation_timeout(config)
+    upload_context: Any | None = None
+    uploads_closed = False
+    request_reference_paths = reference_paths
+    upload_audit: dict[str, Any] | None = None
+    if endpoint == "/images/edits":
+        upload_context = _prepared_multipart_uploads(reference_paths)
+        request_reference_paths, upload_audit = upload_context.__enter__()
+
+    def close_uploads() -> None:
+        nonlocal uploads_closed
+        if upload_context is not None and not uploads_closed:
+            upload_context.__exit__(None, None, None)
+            uploads_closed = True
+
     # worker 重启与本轮自动重试复用同一幂等键；未提供时保留独立调用的随机键行为。
     idempotency_key = request_idempotency_key or uuid.uuid4().hex
     last_error = ""
     last_error_code = "IMAGE_GENERATION_REQUEST_FAILED"
+    model_attempts: list[dict[str, Any]] = []
     for attempt in range(1, retries + 2):
+        # Give the preferred model one normal retry before using the fallback for
+        # the final request in the existing three-attempt budget.
+        use_fallback = len(image_models) > 1 and attempt == retries + 1
+        current_model = image_models[1] if use_fallback else image_models[0]
+        model_key = (
+            idempotency_key if current_model == image_model else
+            hashlib.sha256(f"{idempotency_key}:{current_model}".encode()).hexdigest()
+        )
         try:
             if cancel_check and cancel_check():
                 raise ImageGenerationCancelled("图片任务已取消")
@@ -481,17 +787,20 @@ def _generate_image_from_references(
                     with image_request_slot(timeout=timeout_seconds, cancel_check=cancel_check):
                         request_started.set()
                         if progress_callback:
-                            progress_callback({"state": "requesting", "request_attempt": attempt, "max_attempts": retries + 1})
+                            progress_callback({
+                                "state": "requesting", "request_attempt": attempt,
+                                "max_attempts": retries + 1, "image_model": current_model,
+                            })
                         response = http_multipart_json(
                             f"{base_url}/images/edits",
                             fields={
-                                "model": image_model, "prompt": prompt,
+                                "model": current_model, "prompt": prompt,
                                 "quality": image_generation_quality(config),
                                 "size": request_size, "response_format": "b64_json",
                             },
-                            files=[("image[]", path) for path in reference_paths],
+                            files=[("image[]", path) for path in request_reference_paths],
                             api_key=api_key, timeout=timeout_seconds, retries=0,
-                            idempotency_key=idempotency_key,
+                            idempotency_key=model_key,
                         )
                     data = response.get("data") or []
                     encoded = data[0].get("b64_json", "") if data and isinstance(data[0], dict) else ""
@@ -501,12 +810,17 @@ def _generate_image_from_references(
                     with image_request_slot(timeout=timeout_seconds, cancel_check=cancel_check):
                         request_started.set()
                         if progress_callback:
-                            progress_callback({"state": "requesting", "request_attempt": attempt, "max_attempts": retries + 1})
+                            progress_callback({
+                                "state": "requesting", "request_attempt": attempt,
+                                "max_attempts": retries + 1, "image_model": current_model,
+                            })
                         response = http_json(
                             f"{base_url}/responses",
-                            payload=build_image_payload(config, prompt, reference_paths, request_size),
+                        payload=build_image_payload(
+                            config, prompt, reference_paths, request_size, image_model=current_model,
+                        ),
                             api_key=api_key, timeout=timeout_seconds, retries=0,
-                            idempotency_key=idempotency_key,
+                        idempotency_key=model_key,
                         )
                     call = next((item for item in response.get("output", []) if item.get("type") == "image_generation_call"), None)
                     encoded = call.get("result", "") if isinstance(call, dict) else ""
@@ -515,23 +829,34 @@ def _generate_image_from_references(
                         raise RuntimeError(f"No image_generation_call result; output types={output_types}")
             width, height, file_size_bytes = save_encoded(encoded)
             record_image_service_success()
+            model_attempts.append({"attempt": attempt, "model": current_model, "ok": True})
             if progress_callback:
                 progress_callback({"state": "completed", "request_attempt": attempt, "progress": 100})
-            return {
+            result = {
                 "ok": True, "route": endpoint, "reference_mode": reference_mode,
-                "image_model": image_model, "output": str(output.resolve()), "width": width,
+                "image_model": current_model, "primary_image_model": image_model,
+                "model_attempts": model_attempts, "output": str(output.resolve()), "width": width,
                 "height": height, "file_size_bytes": file_size_bytes, "attempts": attempt,
+                **({"upload_audit": upload_audit} if upload_audit else {}),
             }
+            close_uploads()
+            return result
         except (VisionRateLimited, ImageGenerationCancelled):
+            close_uploads()
             raise
         except Exception as error:
-            last_error_code, last_error = _image_request_error(error, endpoint, image_model)
+            last_error_code, last_error = _image_request_error(error, endpoint, current_model)
+            model_attempts.append({
+                "attempt": attempt, "model": current_model, "ok": False,
+                "transient": _is_transient_image_error(error), "error": str(error)[:500],
+            })
             if _is_transient_image_error(error):
                 record_image_service_failure()
             if progress_callback:
                 progress_callback({
                     "state": "retrying" if attempt < retries + 1 and _is_transient_image_error(error) else "failed",
                     "request_attempt": attempt, "max_attempts": retries + 1,
+                    "image_model": current_model,
                     "last_error": str(error)[:500],
                 })
             print(f"[!] 图片生成失败 ({attempt}/{retries + 1}): {last_error[:200]}")
@@ -546,17 +871,22 @@ def _generate_image_from_references(
                 deadline = time.monotonic() + delay
                 while time.monotonic() < deadline:
                     if cancel_check():
+                        close_uploads()
                         raise ImageGenerationCancelled("图片任务已取消")
                     time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
-    return {
+    result = {
         "ok": False,
         "orchestrator_model": text_model,
         "image_model": image_model,
+        "model_attempts": model_attempts,
         "error": f"{endpoint} failed after {attempt} attempt(s): {last_error}"[:1200],
         "error_code": last_error_code,
         "degraded": False,
         "attempts": attempt,
+        **({"upload_audit": upload_audit} if upload_audit else {}),
     }
+    close_uploads()
+    return result
 
 
 def _image_request_error(
