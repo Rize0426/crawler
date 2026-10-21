@@ -105,6 +105,7 @@ def generation_contract_text(generation_facts: dict[str, Any] | None = None) -> 
         ))
     return "\n".join(f"- {line}" for line in lines)
 
+
 def extract_json_object(text: str) -> dict[str, Any] | None:
     """从普通文本或代码块形式的模型响应中提取 JSON 对象。"""
 
@@ -121,6 +122,29 @@ def extract_json_object(text: str) -> dict[str, Any] | None:
             return value if isinstance(value, dict) else None
         except json.JSONDecodeError:
             return None
+
+
+def _response_text(response: dict[str, Any]) -> str:
+    """Read model text from either Chat Completions or Responses API output."""
+
+    direct = response.get("output_text")
+    if isinstance(direct, str) and direct.strip():
+        return direct
+    choices = response.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        message = choices[0].get("message")
+        if isinstance(message, dict) and isinstance(message.get("content"), str):
+            return message["content"]
+    texts: list[str] = []
+    for item in response.get("output", []):
+        if not isinstance(item, dict) or not isinstance(item.get("content"), list):
+            continue
+        texts.extend(
+            str(part.get("text") or "")
+            for part in item["content"]
+            if isinstance(part, dict) and part.get("type") == "output_text"
+        )
+    return "".join(texts)
 
 
 def listing_fallback(seed: dict[str, str]) -> dict[str, Any]:
@@ -162,15 +186,16 @@ def optimize_listing(
         "channel": "same_channel_fallback", "base_url": base_url, "api_key": api_key, "model": model,
     } for model in same_channel_models)
     alternate_model = config.get("AIHUB_TEXT_FALLBACK_MODEL", "").strip()
-    alternate_base = (
-        config.get("AIHUB_TEXT_FALLBACK_BASE_URL") or config.get("AIHUB_IMAGE_BASE_URL") or ""
-    ).rstrip("/")
+    explicit_alternate_base = config.get("AIHUB_TEXT_FALLBACK_BASE_URL", "").rstrip("/")
+    alternate_base = (explicit_alternate_base or config.get("AIHUB_IMAGE_BASE_URL") or "").rstrip("/")
     alternate_key = config.get("AIHUB_TEXT_FALLBACK_API_KEY") or config.get("AIHUB_IMAGE_API_KEY") or ""
+    alternate_style = config.get("AIHUB_TEXT_FALLBACK_API_STYLE", "").strip().lower() or (
+        "chat_completions" if explicit_alternate_base else "responses"
+    )
     if alternate_model and alternate_base and alternate_key:
-        # 备用文本通道可以复用独立生图服务的地址和密钥，但仍调用文本模型。
         routes.append({
             "channel": "alternate_fallback", "base_url": alternate_base,
-            "api_key": alternate_key, "model": alternate_model,
+            "api_key": alternate_key, "model": alternate_model, "api_style": alternate_style,
         })
     references = [
         {
@@ -216,23 +241,46 @@ Mandatory generation contract:
     attempts: list[dict[str, Any]] = []
     for route in routes:
         model = route["model"]
+        endpoint_path = "/chat/completions"
         try:
-            messages = [
-                {"role": "system", "content": f"Return one valid JSON object only. Target language: {language.value}."},
-                {"role": "user", "content": prompt},
-            ]
+            api_style = route.get("api_style", "chat_completions")
+            if api_style not in {"chat_completions", "responses"}:
+                raise ValueError(f"Unsupported text fallback API style: {api_style}")
+            endpoint_path = "/responses" if api_style == "responses" else "/chat/completions"
+            correction = ""
             for contract_attempt in range(2):
-                response = http_json(
-                    f"{route['base_url']}/chat/completions",
-                    payload={
+                request_prompt = prompt + correction
+                if api_style == "responses":
+                    payload = {
                         "model": model,
-                        "messages": messages,
+                        "input": [
+                            {"role": "system", "content": [{
+                                "type": "input_text",
+                                "text": f"Return one valid JSON object only. Target language: {language.value}.",
+                            }]},
+                            {"role": "user", "content": [{
+                                "type": "input_text", "text": request_prompt,
+                            }]},
+                        ],
+                    }
+                else:
+                    payload = {
+                        "model": model,
+                        "messages": [
+                            {
+                                "role": "system",
+                                "content": f"Return one valid JSON object only. Target language: {language.value}.",
+                            },
+                            {"role": "user", "content": request_prompt},
+                        ],
                         "temperature": 0.25,
-                    },
+                    }
+                response = http_json(
+                    f"{route['base_url']}{endpoint_path}", payload=payload,
                     api_key=route["api_key"],
                     timeout=240,
                 )
-                content = response["choices"][0]["message"]["content"]
+                content = _response_text(response)
                 parsed = extract_json_object(content)
                 if not parsed or not isinstance(parsed.get("bullet_points"), list):
                     raise RuntimeError("Text model did not return the required JSON structure")
@@ -242,11 +290,11 @@ Mandatory generation contract:
                 if not violations:
                     attempts.append({
                         "channel": route["channel"], "model": model, "ok": True,
-                        "contract_correction": bool(contract_attempt),
+                        "endpoint": endpoint_path, "contract_correction": bool(contract_attempt),
                     })
                     return parsed, {
                         "ok": True,
-                        "endpoint": "/chat/completions",
+                        "endpoint": endpoint_path,
                         "channel": route["channel"],
                         "model": response.get("model", model),
                         "response_id": response.get("id"),
@@ -257,21 +305,19 @@ Mandatory generation contract:
                     }
                 if contract_attempt == 1:
                     raise RuntimeError("Generation contract failed after correction: " + "; ".join(violations))
-                messages.extend((
-                    {"role": "assistant", "content": content},
-                    {"role": "user", "content": (
-                        "The JSON violates the mandatory generation contract. Correct it and return the full JSON only. "
-                        "Violations: " + "; ".join(violations)
-                    )},
-                ))
+                correction = (
+                    "\n\nThe previous JSON response was:\n" + content
+                    + "\nThe JSON violates the mandatory generation contract. Correct it and return the full JSON only. "
+                    "Violations: " + "; ".join(violations)
+                )
         except Exception as error:
             attempts.append({
                 "channel": route["channel"], "model": model,
+                "endpoint": endpoint_path,
                 "ok": False, "error": str(error)[:500],
             })
     return fallback, {
         "ok": False,
-        "endpoint": "/chat/completions",
         "fallback": True,
         "error": "All configured text models failed",
         "attempts": attempts,

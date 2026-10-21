@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import tempfile
 import unittest
@@ -9,7 +10,11 @@ from unittest.mock import patch
 
 from app.domain.contracts import ImageTextLanguage, ProductDraft
 from app.pipeline import stages as pipeline_stages
-from app.pipeline.retrieval_seed import resolve_retrieval_seed
+from app.pipeline.retrieval_seed import (
+    RETRIEVAL_SEED_VERSION,
+    RetrievalSeedError,
+    resolve_retrieval_seed,
+)
 from app.product_sources import ProductSourceKind, source_route_for_source
 
 
@@ -64,7 +69,24 @@ class RetrievalSeedTests(unittest.TestCase):
             })}}],
         }
 
-    def test_amazon_route_resolves_common_chinese_category_locally_and_caches_it(self) -> None:
+    @staticmethod
+    def _responses_translation_response() -> dict:
+        return {
+            "id": "resp-fallback",
+            "output": [{
+                "type": "message",
+                "content": [{
+                    "type": "output_text",
+                    "text": json.dumps({
+                        "title": "Star Wish Stardust Magic Wand",
+                        "core_phrase": "stardust magic wand",
+                        "search_terms": "star wish stardust magic wand",
+                    }),
+                }],
+            }],
+        }
+
+    def test_amazon_route_translates_chinese_category_and_caches_it(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             context = self._context(Path(directory))
             route = source_route_for_source(ProductSourceKind.AMAZON)
@@ -82,10 +104,12 @@ class RetrievalSeedTests(unittest.TestCase):
         self.assertEqual(first["source"], "amazon")
         self.assertEqual(first["language"], "en")
         self.assertEqual(first["core_phrase"], "windmill house model")
-        self.assertEqual(first["resolution_source"], "local_chinese_glossary")
-        self.assertEqual(first["translation"]["strategy"], "local_category_glossary")
+        self.assertEqual(first["resolution_source"], "translated_chinese_facts")
+        self.assertEqual(first["resolver_version"], RETRIEVAL_SEED_VERSION)
+        self.assertTrue(first["translation"]["called"])
+        self.assertTrue(first["translation"]["ok"])
         self.assertEqual(second["core_phrase"], first["core_phrase"])
-        request.assert_not_called()
+        request.assert_called_once()
 
     def test_candidate_collection_keeps_amazon_route_for_chinese_miaoshou_title(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -117,29 +141,167 @@ class RetrievalSeedTests(unittest.TestCase):
         self.assertEqual(result["core_phrase"], "windmill house model")
         self.assertEqual(result["combined_count"], 10)
         self.assertEqual(len(saved), 10)
-        translation.assert_not_called()
+        translation.assert_called_once()
         browser.assert_not_called()
 
-    def test_common_3d_printed_products_resolve_without_model_calls(self) -> None:
-        cases = (
-            ("3D打印可动关节龙解压玩具", "articulated dragon toy"),
-            ("3D打印机器人创意桌面摆件", "robot desk decor"),
-            ("3D打印多肉植物花盆", "succulent planter"),
-            ("3D打印火箭模型摆件", "rocket model"),
-            ("3D打印笔筒收纳盒", "pen holder organizer"),
-            ("3D打印万圣节南瓜灯", "Halloween pumpkin lamp"),
-            ("3D打印游戏手柄支架", "controller stand"),
+    def test_translation_uses_independent_fallback_channel_after_primary_network_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            context = self._context(
+                Path(directory), title="创意星愿配件", attributes="星形顶部，手持长杆造型",
+            )
+            route = source_route_for_source(ProductSourceKind.AMAZON)
+            config = {
+                "AIHUB_BASE_URL": "https://primary.example/v1",
+                "AIHUB_API_KEY": "primary-key",
+                "AIHUB_TEXT_MODEL": "primary-model",
+                "AIHUB_IMAGE_BASE_URL": "https://fallback.example/v1",
+                "AIHUB_IMAGE_API_KEY": "fallback-key",
+                "AIHUB_TEXT_FALLBACK_MODEL": "gpt-5.6-luna",
+            }
+            with patch(
+                "app.pipeline.retrieval_seed.http_json",
+                side_effect=[OSError("Network is unreachable"), self._responses_translation_response()],
+            ) as request:
+                result = resolve_retrieval_seed(context, route, config)
+
+        self.assertEqual(result["resolution_source"], "translated_chinese_facts")
+        self.assertEqual(result["translation"]["channel"], "alternate_fallback")
+        self.assertEqual(result["translation"]["model"], "gpt-5.6-luna")
+        self.assertEqual([item["ok"] for item in result["translation"]["attempts"]], [False, True])
+        self.assertEqual(request.call_args_list[0].args[0], "https://primary.example/v1/chat/completions")
+        self.assertEqual(request.call_args_list[1].args[0], "https://fallback.example/v1/responses")
+        self.assertEqual(request.call_args_list[1].kwargs["payload"]["model"], "gpt-5.6-luna")
+        self.assertEqual(request.call_args_list[1].kwargs["retries"], 1)
+
+    def test_translation_uses_sol_rescue_after_luna_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            context = self._context(Path(directory), title="星愿星尘魔法棒")
+            route = source_route_for_source(ProductSourceKind.AMAZON)
+            config = {
+                "AIHUB_BASE_URL": "https://primary.example/v1",
+                "AIHUB_API_KEY": "primary-key",
+                "AIHUB_TEXT_MODEL": "primary-model",
+                "AIHUB_IMAGE_BASE_URL": "https://fallback.example/v1",
+                "AIHUB_IMAGE_API_KEY": "fallback-key",
+                "AIHUB_TEXT_FALLBACK_MODEL": "gpt-5.6-luna",
+                "AIHUB_VISION_PRIMARY_MODEL": "gpt-5.6-sol",
+                "AIHUB_VISION_FALLBACK_MODEL": "gpt-5.6-luna",
+            }
+            with patch(
+                "app.pipeline.retrieval_seed.http_json",
+                side_effect=[
+                    OSError("Network is unreachable"),
+                    RuntimeError("HTTP 502"),
+                    self._responses_translation_response(),
+                ],
+            ) as request:
+                result = resolve_retrieval_seed(context, route, config)
+
+        self.assertEqual(result["translation"]["model"], "gpt-5.6-sol")
+        self.assertEqual(
+            [item["model"] for item in result["translation"]["attempts"]],
+            ["primary-model", "gpt-5.6-luna", "gpt-5.6-sol"],
         )
+        self.assertEqual(
+            [call.kwargs["payload"]["model"] for call in request.call_args_list],
+            ["primary-model", "gpt-5.6-luna", "gpt-5.6-sol"],
+        )
+        self.assertEqual(request.call_args_list[2].args[0], "https://fallback.example/v1/responses")
+
+    def test_translation_rejects_malformed_or_generic_english_fields(self) -> None:
+        invalid_results = (
+            {
+                "title": "Star Wish Magic Wand", "core_phrase": "magic wand",
+                "search_terms": ["star wish magic wand"],
+            },
+            {
+                "title": "星愿 Magic Wand", "core_phrase": "magic wand",
+                "search_terms": "star wish magic wand",
+            },
+            {
+                "title": "Star Wish Magic Wand", "core_phrase": "product",
+                "search_terms": "star wish magic wand",
+            },
+        )
+        config = {
+            "AIHUB_BASE_URL": "https://primary.example/v1",
+            "AIHUB_API_KEY": "primary-key",
+            "AIHUB_TEXT_MODEL": "primary-model",
+        }
         route = source_route_for_source(ProductSourceKind.AMAZON)
-        with patch("app.pipeline.retrieval_seed.http_json") as request:
-            for index, (title, expected) in enumerate(cases):
-                with self.subTest(title=title), tempfile.TemporaryDirectory() as directory:
-                    context = self._context(Path(directory), title=title, attributes="")
-                    result = resolve_retrieval_seed(context, route, {})
-                    self.assertEqual(result["core_phrase"], expected)
-                    self.assertEqual(result["resolution_source"], "local_chinese_glossary")
-                    self.assertEqual(result["translation"]["category_source"], "title")
+        for parsed in invalid_results:
+            response = {
+                "id": "invalid-response",
+                "choices": [{"message": {"content": json.dumps(parsed)}}],
+            }
+            with self.subTest(parsed=parsed), tempfile.TemporaryDirectory() as directory, patch(
+                "app.pipeline.retrieval_seed.http_json", return_value=response,
+            ):
+                context = self._context(Path(directory), title="星愿星尘魔法棒")
+                with self.assertRaises(RetrievalSeedError):
+                    resolve_retrieval_seed(context, route, config)
+                failed = json.loads(
+                    (Path(directory) / "retrieval_seed.json").read_text(encoding="utf-8")
+                )
+                self.assertFalse(failed["translation"]["ok"])
+                self.assertFalse(failed["translation"]["attempts"][0]["ok"])
+
+    def test_old_dictionary_cache_is_invalidated_by_resolver_version(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            context = self._context(root, title="星愿星尘魔法棒")
+            route = source_route_for_source(ProductSourceKind.AMAZON)
+            old_digest = hashlib.sha256()
+            old_digest.update(route.source.value.encode("utf-8"))
+            old_digest.update(route.language.value.encode("utf-8"))
+            old_digest.update(context.seed_listing_path.read_bytes())
+            old_digest.update(context.product_draft_path.read_bytes())
+            (root / "retrieval_seed.json").write_text(json.dumps({
+                "status": "resolved",
+                "input_fingerprint": old_digest.hexdigest(),
+                "source": "amazon",
+                "language": "en",
+                "title": "Generic Product",
+                "search_terms": "generic product",
+                "core_phrase": "product",
+                "resolution_source": "local_chinese_glossary",
+            }), encoding="utf-8")
+            config = {
+                "AIHUB_BASE_URL": "https://primary.example/v1",
+                "AIHUB_API_KEY": "primary-key",
+                "AIHUB_TEXT_MODEL": "primary-model",
+            }
+            with patch(
+                "app.pipeline.retrieval_seed.http_json",
+                return_value=self._responses_translation_response(),
+            ) as request:
+                result = resolve_retrieval_seed(context, route, config)
+
+        request.assert_called_once()
+        self.assertNotEqual(result["input_fingerprint"], old_digest.hexdigest())
+        self.assertEqual(result["resolver_version"], RETRIEVAL_SEED_VERSION)
+        self.assertEqual(result["core_phrase"], "stardust magic wand")
+
+    def test_confirmed_english_fields_bypass_translation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            context = self._context(root, title="星愿星尘魔法棒")
+            draft = ProductDraft.model_validate_json(
+                context.product_draft_path.read_text(encoding="utf-8")
+            )
+            draft.form_data.update({
+                "product_title_en": "Star Wish Stardust Magic Wand",
+                "search_keyword_en": "stardust magic wand",
+            })
+            context.product_draft_path.write_text(draft.model_dump_json(indent=2), encoding="utf-8")
+            route = source_route_for_source(ProductSourceKind.AMAZON)
+            with patch("app.pipeline.retrieval_seed.http_json") as request:
+                result = resolve_retrieval_seed(context, route, {})
+
         request.assert_not_called()
+        self.assertEqual(result["resolution_source"], "confirmed_source_fields")
+        self.assertEqual(result["title"], "Star Wish Stardust Magic Wand")
+        self.assertEqual(result["core_phrase"], "magic wand")
 
 
 if __name__ == "__main__":

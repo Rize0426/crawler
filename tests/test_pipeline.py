@@ -224,6 +224,27 @@ class PipelineLogicTests(unittest.TestCase):
         )
         self.assertFalse(any(issue["level"] == "error" for issue in issues))
 
+    def test_invalid_text_fallback_api_style_fails_config_validation(self) -> None:
+        issues = validate_service_config(
+            {
+                "AIHUB_BASE_URL": "https://general.example/v1",
+                "AIHUB_API_KEY": "general-key",
+                "AIHUB_TEXT_MODEL": "gpt-primary",
+                "AIHUB_TEXT_FALLBACK_BASE_URL": "https://fallback.example/v1",
+                "AIHUB_TEXT_FALLBACK_API_KEY": "fallback-key",
+                "AIHUB_TEXT_FALLBACK_MODEL": "gpt-5.6-luna",
+                "AIHUB_TEXT_FALLBACK_API_STYLE": "invalid-style",
+            },
+            require_text=True,
+            require_image=False,
+            require_oss=False,
+        )
+
+        self.assertTrue(any(
+            issue["area"] == "text_fallback_api" and "must be" in issue["message"]
+            for issue in issues
+        ))
+
     def test_visual_description_model_override_does_not_change_image_generation_model(self) -> None:
         """视觉描述模型覆盖不得污染独立的图片生成模型配置。"""
 
@@ -549,7 +570,7 @@ class PipelineLogicTests(unittest.TestCase):
             "AIHUB_BASE_URL": "https://primary.example/v1",
             "AIHUB_API_KEY": "primary-key",
             "AIHUB_TEXT_MODEL": "gpt-primary",
-            "AIHUB_TEXT_FALLBACK_MODEL": "gpt-5.5",
+            "AIHUB_TEXT_FALLBACK_MODEL": "gpt-5.6-luna",
             "AIHUB_IMAGE_BASE_URL": "https://alternate.example/v1",
             "AIHUB_IMAGE_API_KEY": "alternate-key",
         }
@@ -558,8 +579,11 @@ class PipelineLogicTests(unittest.TestCase):
             "description": "Description", "search_terms": "search terms",
         }
         response = {
-            "id": "response-1", "model": "gpt-5.5",
-            "choices": [{"message": {"content": '{"title":"Title","bullet_points":["1","2","3","4","5"],"description":"Description","search_terms":"terms"}'}}],
+            "id": "response-1", "model": "gpt-5.6-luna",
+            "output": [{"type": "message", "content": [{
+                "type": "output_text",
+                "text": '{"title":"Title","bullet_points":["1","2","3","4","5"],"description":"Description","search_terms":"terms"}',
+            }]}],
         }
         with patch.object(
             text_generation, "http_json", side_effect=[RuntimeError("HTTP 429"), response],
@@ -571,8 +595,9 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertEqual([item["channel"] for item in meta["attempts"]], ["primary", "alternate_fallback"])
         self.assertEqual(request.call_args_list[0].args[0], "https://primary.example/v1/chat/completions")
         self.assertEqual(request.call_args_list[0].kwargs["api_key"], "primary-key")
-        self.assertEqual(request.call_args_list[1].args[0], "https://alternate.example/v1/chat/completions")
+        self.assertEqual(request.call_args_list[1].args[0], "https://alternate.example/v1/responses")
         self.assertEqual(request.call_args_list[1].kwargs["api_key"], "alternate-key")
+        self.assertEqual(request.call_args_list[1].kwargs["payload"]["model"], "gpt-5.6-luna")
 
     def test_chinese_copy_prompt_uses_douyin_target_without_amazon_constraints(self) -> None:
         config = {

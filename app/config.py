@@ -101,6 +101,12 @@ def validate_service_config(
                     "level": "error", "area": "text_fallback_api",
                     "message": f"Missing configuration: {', '.join(missing)}",
                 })
+        fallback_style = config.get("AIHUB_TEXT_FALLBACK_API_STYLE", "").strip().lower()
+        if fallback_style and fallback_style not in {"chat_completions", "responses"}:
+            issues.append({
+                "level": "error", "area": "text_fallback_api",
+                "message": "AIHUB_TEXT_FALLBACK_API_STYLE must be responses or chat_completions",
+            })
     image_base, image_key = image_api_connection(config)
     if require_image:
         if not image_base or not image_key or not config.get("AIHUB_IMAGE_MODEL"):

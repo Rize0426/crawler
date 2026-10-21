@@ -20,150 +20,7 @@ class RetrievalSeedError(RuntimeError):
     """The selected source cannot be queried from the available product facts."""
 
 
-_LOCAL_ENGLISH_TERMS = (
-    ("3d打印", "3D printed"),
-    ("风车小屋", "windmill house"),
-    ("可动关节龙", "articulated dragon toy"),
-    ("关节龙", "articulated dragon toy"),
-    ("可动龙", "articulated dragon toy"),
-    ("机械龙", "mechanical dragon model"),
-    ("机械昆虫", "mechanical insect model"),
-    ("动物模型", "animal model"),
-    ("人物模型", "character model"),
-    ("机械模型", "mechanical model"),
-    ("拼装模型", "assembly model"),
-    ("建筑模型", "architectural model"),
-    ("火箭模型", "rocket model"),
-    ("机器人模型", "robot model"),
-    ("恐龙模型", "dinosaur model"),
-    ("微缩场景", "miniature scene"),
-    ("沙盘模型", "diorama model"),
-    ("建筑摆件", "architectural decor"),
-    ("动物摆件", "animal figurine"),
-    ("人物摆件", "character figurine"),
-    ("桌面建筑摆件", "architectural desk decor"),
-    ("桌面摆件", "desk decor"),
-    ("解压玩具", "fidget toy"),
-    ("益智玩具", "puzzle toy"),
-    ("拼装玩具", "assembly toy"),
-    ("多肉植物花盆", "succulent planter"),
-    ("多肉花盆", "succulent planter"),
-    ("笔筒收纳盒", "pen holder organizer"),
-    ("笔筒", "pen holder"),
-    ("首饰盒", "jewelry box"),
-    ("耳机支架", "headphone stand"),
-    ("手机支架", "phone stand"),
-    ("平板支架", "tablet stand"),
-    ("游戏手柄支架", "controller stand"),
-    ("书挡", "bookend"),
-    ("灯罩", "lamp shade"),
-    ("小夜灯", "night light"),
-    ("氛围灯", "ambient lamp"),
-    ("杯垫", "coaster"),
-    ("钥匙扣", "keychain"),
-    ("冰箱贴", "fridge magnet"),
-    ("花瓶", "vase"),
-    ("香薰座", "incense holder"),
-    ("烛台", "candle holder"),
-    ("收纳托盘", "organizer tray"),
-    ("万圣节南瓜灯", "Halloween pumpkin lamp"),
-    ("万圣节摆件", "Halloween decor"),
-    ("圣诞树摆件", "Christmas tree decor"),
-    ("圣诞摆件", "Christmas decor"),
-    ("复活节彩蛋", "Easter egg decor"),
-    ("龙蛋", "dragon egg decor"),
-    ("城堡", "castle model"),
-    ("机器人", "robot model"),
-    ("火箭", "rocket model"),
-    ("恐龙", "dinosaur model"),
-    ("保温旅行杯", "insulated travel tumbler"),
-    ("保温杯", "insulated tumbler"),
-    ("旅行杯", "travel tumbler"),
-    ("水杯", "water bottle"),
-    ("收纳盒", "organizer box"),
-    ("置物架", "storage rack"),
-    ("手机壳", "phone case"),
-    ("充电器", "charger"),
-    ("数据线", "charging cable"),
-    ("花盆", "planter"),
-    ("台灯", "desk lamp"),
-    ("玩具", "toy"),
-    ("模型", "model"),
-    ("摆件", "decor"),
-    ("支架", "stand"),
-    ("挂钩", "hook"),
-)
-
-_LOCAL_CATEGORY_RULES = (
-    (("风车小屋",), "windmill house model"),
-    (("可动关节龙",), "articulated dragon toy"),
-    (("关节龙",), "articulated dragon toy"),
-    (("可动龙",), "articulated dragon toy"),
-    (("机械龙",), "mechanical dragon model"),
-    (("机械昆虫",), "mechanical insect model"),
-    (("火箭模型",), "rocket model"),
-    (("机器人模型",), "robot model"),
-    (("恐龙模型",), "dinosaur model"),
-    (("动物模型",), "animal model"),
-    (("人物模型",), "character model"),
-    (("机械模型",), "mechanical model"),
-    (("拼装模型",), "assembly model"),
-    (("建筑模型",), "architectural model"),
-    (("沙盘模型",), "diorama model"),
-    (("微缩场景",), "miniature scene model"),
-    (("机器人", "摆件"), "robot desk decor"),
-    (("火箭", "摆件"), "rocket desk decor"),
-    (("恐龙", "摆件"), "dinosaur desk decor"),
-    (("桌面建筑摆件",), "architectural desk decor"),
-    (("建筑摆件",), "architectural decor"),
-    (("动物摆件",), "animal figurine"),
-    (("人物摆件",), "character figurine"),
-    (("桌面摆件",), "desk decor"),
-    (("解压玩具",), "fidget toy"),
-    (("益智玩具",), "puzzle toy"),
-    (("拼装玩具",), "assembly toy"),
-    (("多肉植物花盆",), "succulent planter"),
-    (("多肉花盆",), "succulent planter"),
-    (("笔筒收纳盒",), "pen holder organizer"),
-    (("笔筒",), "pen holder"),
-    (("首饰盒",), "jewelry box"),
-    (("耳机支架",), "headphone stand"),
-    (("手机支架",), "phone stand"),
-    (("平板支架",), "tablet stand"),
-    (("游戏手柄支架",), "controller stand"),
-    (("书挡",), "bookend"),
-    (("灯罩",), "lamp shade"),
-    (("小夜灯",), "night light"),
-    (("氛围灯",), "ambient lamp"),
-    (("杯垫",), "coaster"),
-    (("钥匙扣",), "keychain"),
-    (("冰箱贴",), "fridge magnet"),
-    (("香薰座",), "incense holder"),
-    (("烛台",), "candle holder"),
-    (("收纳托盘",), "organizer tray"),
-    (("万圣节南瓜灯",), "Halloween pumpkin lamp"),
-    (("万圣节摆件",), "Halloween decor"),
-    (("圣诞树摆件",), "Christmas tree decor"),
-    (("圣诞摆件",), "Christmas decor"),
-    (("复活节彩蛋",), "Easter egg decor"),
-    (("龙蛋",), "dragon egg decor"),
-    (("3d打印", "模型"), "3D printed model"),
-    (("3d打印", "玩具"), "3D printed toy"),
-    (("3d打印", "摆件"), "3D printed decor"),
-    (("保温旅行杯",), "insulated travel tumbler"),
-    (("保温杯",), "insulated tumbler"),
-    (("旅行杯",), "travel tumbler"),
-    (("水杯",), "water bottle"),
-    (("收纳盒",), "organizer box"),
-    (("置物架",), "storage rack"),
-    (("手机壳",), "phone case"),
-    (("充电器",), "charger"),
-    (("数据线",), "charging cable"),
-    (("花盆",), "planter"),
-    (("台灯",), "desk lamp"),
-    (("支架",), "stand"),
-    (("挂钩",), "hook"),
-)
+RETRIEVAL_SEED_VERSION = "model-translation-v2"
 
 
 def _contains_cjk(value: object) -> bool:
@@ -198,6 +55,19 @@ def _response_object(response: dict[str, Any]) -> dict[str, Any]:
             message = choices[0].get("message")
             if isinstance(message, dict):
                 content = message.get("content")
+    if not content:
+        output = response.get("output")
+        if isinstance(output, list):
+            texts = []
+            for item in output:
+                if not isinstance(item, dict) or not isinstance(item.get("content"), list):
+                    continue
+                texts.extend(
+                    str(part.get("text") or "")
+                    for part in item["content"]
+                    if isinstance(part, dict) and part.get("type") == "output_text"
+                )
+            content = "".join(texts)
     text = str(content or "").strip()
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I | re.S)
     try:
@@ -213,49 +83,32 @@ def _response_object(response: dict[str, Any]) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _local_english_retrieval(facts: dict[str, Any]) -> tuple[dict[str, str], dict[str, Any]]:
-    """Resolve common physical-product categories locally before considering a model call."""
-
-    title_source = str(facts.get("title") or "").lower()
-    all_source = " ".join(str(value or "") for value in facts.values()).lower()
-    core_phrase = ""
-    category_source = ""
-    for source_name, source_text in (("title", title_source), ("all_facts", all_source)):
-        core_phrase = next((
-            english for required, english in _LOCAL_CATEGORY_RULES
-            if all(term in source_text for term in required)
-        ), "")
-        if core_phrase:
-            category_source = source_name
-            break
-
-    matched: list[str] = []
-    matched_chinese: list[str] = []
-    for chinese, english in _LOCAL_ENGLISH_TERMS:
-        if chinese not in all_source or any(chinese in selected for selected in matched_chinese):
-            continue
-        matched_chinese.append(chinese)
-        if english not in matched:
-            matched.append(english)
-    audit: dict[str, Any] = {
-        "called": False,
-        "ok": bool(core_phrase),
-        "strategy": "local_category_glossary",
-        "matched_terms": matched,
-        "category_source": category_source or None,
-    }
-    if not core_phrase:
-        return {}, audit
-    title = " ".join(matched) or core_phrase
-    return {
-        "title": title,
-        "core_phrase": core_phrase,
-        "search_terms": " ".join(dict.fromkeys((core_phrase, *matched))),
-    }, audit
+def _validated_english_retrieval(parsed: dict[str, Any]) -> dict[str, str]:
+    resolved: dict[str, str] = {}
+    limits = {"title": 200, "core_phrase": 100, "search_terms": 250}
+    for key, limit in limits.items():
+        raw = parsed.get(key)
+        if not isinstance(raw, str):
+            raise ValueError(f"转换结果 {key} 必须是英文字符串")
+        value = " ".join(raw.split())
+        if (
+            not value or len(value) > limit
+            or not re.fullmatch(r"[\x20-\x7e]+", value)
+            or not re.search(r"[A-Za-z]", value)
+        ):
+            raise ValueError(f"转换结果 {key} 不是有效的 ASCII 英文文本")
+        resolved[key] = value
+    category_tokens = re.findall(r"[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)?", resolved["core_phrase"])
+    if not 1 <= len(category_tokens) <= 8:
+        raise ValueError("转换结果 core_phrase 必须是 1-8 个英文单词的具体商品品类")
+    if resolved["core_phrase"].lower() in {"product", "item", "object", "goods"}:
+        raise ValueError("转换结果 core_phrase 过于泛化")
+    return resolved
 
 
 def _fingerprint(context: PipelineContext, route: ProductSourceRoute) -> str:
     digest = hashlib.sha256()
+    digest.update(RETRIEVAL_SEED_VERSION.encode("utf-8"))
     digest.update(route.source.value.encode("utf-8"))
     digest.update(route.language.value.encode("utf-8"))
     for path in (context.seed_listing_path, getattr(context, "product_draft_path", None)):
@@ -278,8 +131,44 @@ def _translate_english_retrieval(
     base_url = (config.get("AIHUB_BASE_URL") or config.get("AIHUB_IMAGE_BASE_URL") or "").rstrip("/")
     api_key = config.get("AIHUB_API_KEY") or config.get("AIHUB_IMAGE_API_KEY") or ""
     model = (config.get("AIHUB_LIGHT_TEXT_MODEL") or config.get("AIHUB_TEXT_MODEL") or "").strip()
-    audit: dict[str, Any] = {"called": False, "ok": False, "model": model or None}
-    if not base_url or not api_key or not model:
+    routes: list[dict[str, str]] = []
+    if base_url and api_key and model:
+        routes.append({
+            "channel": "primary", "base_url": base_url, "api_key": api_key, "model": model,
+        })
+        routes.extend({
+            "channel": "same_channel_fallback", "base_url": base_url,
+            "api_key": api_key, "model": fallback_model,
+        } for fallback_model in dict.fromkeys(
+            value.strip() for value in config.get("AIHUB_TEXT_FALLBACK_MODELS", "").split(",")
+            if value.strip() and value.strip() != model
+        ))
+    explicit_alternate_base = config.get("AIHUB_TEXT_FALLBACK_BASE_URL", "").rstrip("/")
+    alternate_base = (explicit_alternate_base or config.get("AIHUB_IMAGE_BASE_URL") or "").rstrip("/")
+    alternate_key = config.get("AIHUB_TEXT_FALLBACK_API_KEY") or config.get("AIHUB_IMAGE_API_KEY") or ""
+    alternate_style = config.get("AIHUB_TEXT_FALLBACK_API_STYLE", "").strip().lower() or (
+        "chat_completions" if explicit_alternate_base else "responses"
+    )
+    alternate_models = [
+        config.get("AIHUB_TEXT_FALLBACK_MODEL", "").strip(),
+        config.get("AIHUB_VISION_PRIMARY_MODEL", "").strip(),
+        config.get("AIHUB_VISION_FALLBACK_MODEL", "").strip(),
+    ]
+    for alternate_model in dict.fromkeys(model for model in alternate_models if model):
+        if alternate_base and alternate_key and not any(
+            (route["base_url"], route["api_key"], route["model"])
+            == (alternate_base, alternate_key, alternate_model)
+            for route in routes
+        ):
+            routes.append({
+                "channel": "alternate_fallback", "base_url": alternate_base,
+                "api_key": alternate_key, "model": alternate_model,
+                "api_style": alternate_style,
+            })
+    audit: dict[str, Any] = {
+        "called": False, "ok": False, "model": model or None, "attempts": [],
+    }
+    if not routes:
         audit["error"] = "英文检索词转换服务未配置"
         return {}, audit
 
@@ -292,36 +181,58 @@ def _translate_english_retrieval(
         + json.dumps(facts, ensure_ascii=False)
     )
     audit["called"] = True
-    try:
-        response = http_json(
-            f"{base_url}/chat/completions",
-            payload={
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": "Return one valid JSON object only."},
-                    {"role": "user", "content": prompt},
-                ],
-                "temperature": 0,
-                "max_tokens": 500,
-            },
-            api_key=api_key,
-            timeout=60,
-            retries=0,
-        )
-        parsed = _response_object(response)
-        resolved = {
-            key: _usable(parsed.get(key), ImageTextLanguage.EN)
-            for key in ("title", "core_phrase", "search_terms")
-        }
-        if not resolved["title"] or not resolved["core_phrase"]:
-            raise ValueError("转换结果缺少英文 title 或 core_phrase")
-        if not resolved["search_terms"]:
-            resolved["search_terms"] = resolved["core_phrase"]
-        audit.update({"ok": True, "response_id": response.get("id")})
-        return resolved, audit
-    except Exception as error:
-        audit["error"] = str(error)[:500]
-        return {}, audit
+    for route in routes:
+        try:
+            api_style = route.get("api_style", "chat_completions")
+            if api_style not in {"chat_completions", "responses"}:
+                raise ValueError(f"Unsupported text fallback API style: {api_style}")
+            if api_style == "responses":
+                endpoint = f"{route['base_url']}/responses"
+                payload = {
+                    "model": route["model"],
+                    "input": [
+                        {"role": "system", "content": [
+                            {"type": "input_text", "text": "Return one valid JSON object only."},
+                        ]},
+                        {"role": "user", "content": [
+                            {"type": "input_text", "text": prompt},
+                        ]},
+                    ],
+                }
+            else:
+                endpoint = f"{route['base_url']}/chat/completions"
+                payload = {
+                    "model": route["model"],
+                    "messages": [
+                        {"role": "system", "content": "Return one valid JSON object only."},
+                        {"role": "user", "content": prompt},
+                    ],
+                    "temperature": 0,
+                    "max_tokens": 500,
+                }
+            response = http_json(
+                endpoint, payload=payload,
+                api_key=route["api_key"],
+                timeout=60,
+                retries=1,
+            )
+            parsed = _response_object(response)
+            resolved = _validated_english_retrieval(parsed)
+            audit["attempts"].append({
+                "channel": route["channel"], "model": route["model"], "ok": True,
+            })
+            audit.update({
+                "ok": True, "model": route["model"], "channel": route["channel"],
+                "response_id": response.get("id"),
+            })
+            return resolved, audit
+        except Exception as error:
+            audit["attempts"].append({
+                "channel": route["channel"], "model": route["model"],
+                "ok": False, "error": str(error)[:500],
+            })
+    audit["error"] = str(audit["attempts"][-1]["error"])
+    return {}, audit
 
 
 def resolve_retrieval_seed(
@@ -384,12 +295,8 @@ def resolve_retrieval_seed(
                 form_data.get("description_zh") or form_data.get("vision_source_description") or ""
             )[:1500],
         }
-        translated, translation_audit = _local_english_retrieval(chinese_facts)
-        if translated:
-            source = "local_chinese_glossary"
-        else:
-            translated, translation_audit = _translate_english_retrieval(chinese_facts, config or {})
-            source = "translated_chinese_facts"
+        translated, translation_audit = _translate_english_retrieval(chinese_facts, config or {})
+        source = "translated_chinese_facts"
         if translated:
             title = translated["title"]
             keyword = translated["search_terms"]
@@ -407,6 +314,7 @@ def resolve_retrieval_seed(
     if not title or not core_phrase:
         failed = {
             "status": "failed", "input_fingerprint": fingerprint,
+            "resolver_version": RETRIEVAL_SEED_VERSION,
             "source": route.source.value, "language": route.language.value,
             "translation": translation_audit,
         }
@@ -418,6 +326,7 @@ def resolve_retrieval_seed(
 
     resolved = {
         "status": "resolved", "input_fingerprint": fingerprint,
+        "resolver_version": RETRIEVAL_SEED_VERSION,
         "source": route.source.value, "language": route.language.value,
         "title": title, "search_terms": keyword, "core_phrase": core_phrase,
         "resolution_source": source, "translation": translation_audit,
