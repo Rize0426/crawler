@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import select
 
-from app.db.models import ProductRecord
+from app.db.models import BatchRecord, ProductRecord
 from app.db.session import SessionLocal
 
 
@@ -54,6 +54,13 @@ def dispatch_queued_product(product_id: UUID) -> bool:
             ProductRecord.id == product_id,
         ).with_for_update())
         if product is None:
+            return False
+        batch = db.get(BatchRecord, product.batch_id)
+        cancel_requested_at = getattr(batch, "cancel_requested_at", None)
+        if batch is None or isinstance(cancel_requested_at, datetime):
+            product.dispatch_token = None
+            product.dispatch_expires_at = None
+            db.commit()
             return False
         token = prepare_product_dispatch(product)
         if token is None:

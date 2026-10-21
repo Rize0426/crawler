@@ -10,11 +10,157 @@ from uuid import uuid4
 
 from app.db.models import ImageGenerationTaskRecord
 from app.domain.contracts import ProductDraft, StepStatus
+from app.vision.generated_subject import DETAIL_SUBJECT_SLOTS
+from app.generation.rate_limit import ImageGenerationCancelled
 from app.vision.contracts import VisionTransientFailure
 from app.worker import actors
 
 
 class ImageSlotProgressTests(TestCase):
+    def test_image_cancellation_exception_stays_cancelled(self):
+        draft = ProductDraft(status="generating_images")
+        product = SimpleNamespace(
+            id=draft.id, batch_id=draft.batch_id, draft=draft.model_dump(mode="json"),
+            status="generating_images", stage_snapshot={},
+        )
+        batch = SimpleNamespace(cancel_requested_at=datetime.now(timezone.utc))
+        step = SimpleNamespace(id=uuid4(), attempt=1, config_version="v1", status="running")
+        task = ImageGenerationTaskRecord(
+            id=uuid4(), product_id=product.id, step_id=step.id,
+            slot="01_lifestyle_atmosphere", position=1, status="queued", attempt=0,
+            manual_retry=False, dispatch_token="token", progress={},
+        )
+        attempt = SimpleNamespace(status="waiting_children", lease_expires_at=None)
+        db = MagicMock()
+        db.__enter__.return_value = db
+        db.scalar.return_value = attempt
+        with patch.object(actors, "SessionLocal", return_value=db), patch.object(
+            actors, "_lock_image_task_records", side_effect=[
+                (None, product, step, task), (None, product, step, task),
+                (batch, product, step, task),
+            ],
+        ), patch.object(actors, "get_settings", return_value=SimpleNamespace(storage_root=Path("storage"))), patch.object(
+            actors, "context_from_product", return_value=SimpleNamespace(cancel_check=None),
+        ), patch("app.generation.rate_limit.product_image_generation_lock", return_value=nullcontext()), patch.object(
+            actors, "generate_images", side_effect=ImageGenerationCancelled("图片任务已取消"),
+        ):
+            actors.run_image_generation_slot.fn(str(task.id), "token")
+
+        self.assertEqual(task.status, "cancelled")
+        self.assertEqual(task.error_message, "批次已取消")
+        self.assertEqual(product.status, "cancelled")
+
+    def test_resumed_retry_queues_only_later_blocked_slot(self):
+        draft = ProductDraft(status="generating_images")
+        product = SimpleNamespace(
+            id=draft.id, batch_id=draft.batch_id, draft=draft.model_dump(mode="json"),
+            status="generating_images", stage_snapshot={},
+        )
+        step = SimpleNamespace(id=uuid4(), config_version="v1")
+        earlier = ImageGenerationTaskRecord(
+            id=uuid4(), product_id=product.id, step_id=step.id,
+            slot="01_lifestyle_atmosphere", position=1, status="succeeded", attempt=1,
+        )
+        task = ImageGenerationTaskRecord(
+            id=uuid4(), product_id=product.id, step_id=step.id,
+            slot="02_detail_closeup", position=2, status="queued", attempt=1,
+            manual_retry=True, dispatch_token="token",
+            progress={"resume_pipeline_after_retry": True},
+        )
+        later = ImageGenerationTaskRecord(
+            id=uuid4(), product_id=product.id, step_id=step.id,
+            slot="03_features_function", position=3, status="blocked", attempt=0,
+        )
+        db = MagicMock()
+        db.__enter__.return_value = db
+        db.scalars.return_value.all.return_value = [earlier, task, later]
+        with patch.object(actors, "SessionLocal", return_value=db), patch.object(
+            actors, "_lock_image_task_records", return_value=(None, product, step, task),
+        ), patch.object(actors, "get_settings", return_value=SimpleNamespace(storage_root=Path("storage"))), patch.object(
+            actors, "context_from_product", return_value=SimpleNamespace(cancel_check=None),
+        ), patch("app.generation.rate_limit.product_image_generation_lock", return_value=nullcontext()), patch.object(
+            actors, "generate_images", return_value=SimpleNamespace(
+                status=StepStatus.SUCCEEDED, data={"images": [{"ok": True, "output": "new.jpg", "slot": task.slot}]},
+            ),
+        ), patch.object(actors, "_apply_stage_data"), patch.object(
+            actors.run_image_generation_slot, "send",
+        ) as send:
+            actors.run_image_generation_slot.fn(str(task.id), "token")
+
+        self.assertEqual(earlier.status, "succeeded")
+        self.assertEqual(task.status, "succeeded")
+        self.assertEqual(later.status, "queued")
+        send.assert_called_once_with(str(later.id), later.dispatch_token)
+
+    def test_resumed_last_slot_retry_never_restarts_earlier_slots(self):
+        draft = ProductDraft(status="generating_images")
+        product = SimpleNamespace(
+            id=draft.id, batch_id=draft.batch_id, draft=draft.model_dump(mode="json"),
+            status="generating_images", stage_snapshot={},
+        )
+        step = SimpleNamespace(id=uuid4(), config_version="v1")
+        earlier = [ImageGenerationTaskRecord(
+            id=uuid4(), product_id=product.id, step_id=step.id,
+            slot=f"0{position}_slot", position=position, status="succeeded", attempt=1,
+            result={"ok": True, "slot": f"0{position}_slot", "output": f"{position}.jpg"},
+        ) for position in range(1, 4)]
+        task = ImageGenerationTaskRecord(
+            id=uuid4(), product_id=product.id, step_id=step.id,
+            slot="04_usage_scenario", position=4, status="queued", attempt=1,
+            manual_retry=True, dispatch_token="token",
+            progress={"resume_pipeline_after_retry": True},
+        )
+        tasks = [*earlier, task]
+        db = MagicMock()
+        db.__enter__.return_value = db
+        db.scalars.return_value.all.return_value = tasks
+        with patch.object(actors, "SessionLocal", return_value=db), patch.object(
+            actors, "_lock_image_task_records", return_value=(None, product, step, task),
+        ), patch.object(actors, "get_settings", return_value=SimpleNamespace(storage_root=Path("storage"))), patch.object(
+            actors, "context_from_product", return_value=SimpleNamespace(cancel_check=None),
+        ), patch("app.generation.rate_limit.product_image_generation_lock", return_value=nullcontext()), patch.object(
+            actors, "generate_images", return_value=SimpleNamespace(
+                status=StepStatus.SUCCEEDED, data={"images": [{"ok": True, "output": "4.jpg", "slot": task.slot}]},
+            ),
+        ), patch.object(actors, "_apply_stage_data"), patch.object(
+            actors, "_queue_product_subject_review", return_value=None,
+        ), patch.object(actors, "_finish_image_generation_stage", return_value=True), patch.object(
+            actors.run_image_generation_slot, "send",
+        ) as send, patch.object(actors, "dispatch_queued_product") as resume:
+            actors.run_image_generation_slot.fn(str(task.id), "token")
+
+        self.assertTrue(all(item.status == "succeeded" for item in earlier))
+        self.assertEqual(task.status, "succeeded")
+        send.assert_not_called()
+        resume.assert_called_once_with(product.id)
+
+    def test_manual_subject_approval_clears_blockers_and_finishes_image_stage(self):
+        product = SimpleNamespace(stage_snapshot={}, id=uuid4())
+        step = SimpleNamespace(id=uuid4())
+        tasks = [ImageGenerationTaskRecord(
+            id=uuid4(), product_id=product.id, step_id=step.id,
+            slot=slot, position=position, status="failed", attempt=1,
+            manual_retry=False, dispatch_token="token", error_message="blocked",
+            progress={"state": "subject_review_uncertain"},
+            result={
+                "ok": True, "error_code": "IMAGE_SUBJECT_VALIDATION_UNCERTAIN",
+                "subject_review": {
+                    "decision": "uncertain", "confidence": 0.0,
+                    "reason": "missing contract",
+                },
+            },
+        ) for position, slot in enumerate(DETAIL_SUBJECT_SLOTS)]
+        with patch.object(actors, "_finish_image_generation_stage", return_value=True) as finish:
+            resumed = actors.approve_product_generated_subjects(
+                MagicMock(), product, step, tasks, "test-user",
+            )
+        self.assertTrue(resumed)
+        finish.assert_called_once()
+        self.assertTrue(all(task.status == "succeeded" for task in tasks))
+        self.assertTrue(all("error_code" not in task.result for task in tasks))
+        self.assertTrue(all(task.result["subject_review"]["manual_override"] for task in tasks))
+        self.assertEqual(product.stage_snapshot["state"], "subject_review_manually_approved")
+
     def test_subject_review_recovery_waits_for_retry_and_recovers_stale_claim(self):
         now = datetime.now(timezone.utc)
         self.assertTrue(actors._subject_review_dispatch_ready({

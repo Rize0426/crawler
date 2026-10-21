@@ -29,7 +29,7 @@ import {
   type UploadFile,
   type UploadInstance,
 } from 'element-plus'
-import { AlertCircle, ArrowLeft, Check, ChevronLeft, ChevronRight, Clipboard, Download, Eye, FileCheck2, LoaderCircle, Play, Plus, RotateCcw, Save, Trash2, Upload, X } from 'lucide-vue-next'
+import { AlertCircle, ArrowLeft, Check, CheckCircle2, ChevronLeft, ChevronRight, Clipboard, Download, Eye, FileCheck2, LoaderCircle, Play, Plus, RotateCcw, Save, Trash2, Upload, X } from 'lucide-vue-next'
 import { api, type ArtifactPreview, type GeneratedImage, type GeneratedImageProduct, type ImportRecord, type ProductDraft } from '../api/client'
 import { useWorkspaceStore } from '../stores/workspace'
 
@@ -45,6 +45,7 @@ const uploadRef = ref<UploadInstance | null>(null)
 const conflictMessage = ref('')
 const retryingProductId = ref('')
 const retryingImageKeys = ref(new Set<string>())
+const approvingSubjectProductId = ref('')
 const imageProgressNow = ref(Date.now())
 const imageProgressTimer = setInterval(() => { imageProgressNow.value = Date.now() }, 1000)
 const refreshingExport = ref(false)
@@ -96,7 +97,7 @@ const blockers = useQuery({ queryKey: computed(() => ['blockers', batchId.value]
 const generatedImages = useQuery({
   queryKey: computed(() => ['generated-images', batchId.value]),
   queryFn: () => api.listGeneratedImages(batchId.value),
-  enabled: computed(() => hasBatchId.value && store.activeTab === 'results'),
+  enabled: hasBatchId,
   refetchInterval: (query) => {
     const payload = query.state.data as { products?: GeneratedImageProduct[] } | undefined
     return ['queued', 'running'].includes(batch.data.value?.status ?? '')
@@ -201,9 +202,16 @@ function generatedCount(productImages: GeneratedImageProduct) {
   return productImages.slots.filter((slot) => imageForSlot(productImages, slot.slot)).length
 }
 function imageSlotCanRetry(productImages: GeneratedImageProduct, slot: GeneratedImageProduct['slots'][number]) {
-  return !activeProductStatuses.has(productStatus(productImages.product_id))
+  return batch.data.value?.status !== 'cancelled'
+    && !activeProductStatuses.has(productStatus(productImages.product_id))
     && !retryingImageKeys.value.has(`${productImages.product_id}:${slot.slot}`)
     && !['queued', 'waiting_slot', 'running', 'blocked', 'review_pending'].includes(slot.task_status ?? 'pending')
+}
+function subjectReviewCanApprove(productImages: GeneratedImageProduct) {
+  if (batch.data.value?.status === 'cancelled' || activeProductStatuses.has(productStatus(productImages.product_id))) return false
+  const decisions = productImages.slots.map((slot) => slot.subject_review?.decision).filter(Boolean)
+  return decisions.some((decision) => decision === 'uncertain' || decision === 'unavailable')
+    && !decisions.some((decision) => decision === 'fail')
 }
 function imageSlotIsActive(productId: string, slot: GeneratedImageProduct['slots'][number]) {
   const activeReviewStates = new Set([
@@ -290,9 +298,16 @@ function markGeneratedImageFailed(url: string) {
 const selected = computed(() => products.value.find((item) => item.id === store.selectedProductId) ?? products.value[0])
 // 排队与执行期间保持本次确认输入不变，防止后续保存使不同阶段读取不同版本。
 const activeProductStatuses = new Set(['queued', 'collecting', 'ranking', 'generating_copy', 'generating_images', 'uploading_assets', 'exporting'])
+const activeImageTaskStatuses = new Set(['queued', 'waiting_slot', 'running', 'review_pending'])
+const activeImageReviewStates = new Set(['awaiting_subject_review', 'subject_reviewing', 'subject_review_retry_wait', 'subject_retry_queued'])
+const imageExecutionActive = computed(() => generatedProducts.value.some((product) => (
+  product.slots.some((slot) => activeImageTaskStatuses.has(slot.task_status ?? ''))
+  || product.slots.some((slot) => activeImageReviewStates.has(slot.progress?.state ?? ''))
+)))
 const executionActive = computed(() => (
   ['queued', 'running'].includes(batch.data.value?.status ?? '')
   || products.value.some((product) => activeProductStatuses.has(product.status))
+  || imageExecutionActive.value
 ))
 const editingLocked = computed(() => runPending.value || executionActive.value || assetPending.value)
 const incompleteImports = computed(() => (importJobs.data.value ?? []).filter((item) => item.status !== 'completed'))
@@ -678,9 +693,10 @@ function connectEvents() {
 }
 
 async function cancelBatch() {
-  await ElMessageBox.confirm('取消后只会阻止未开始阶段，正在执行的调用将在安全点结束。', '取消批次')
+  await ElMessageBox.confirm('取消后会终止本批次正在执行、已排队和等待重试的任务。', '取消批次')
   await api.cancelBatch(batchId.value)
   await batch.refetch()
+  await queryClient.invalidateQueries({ queryKey: ['generated-images', batchId.value] })
 }
 
 // 重试后立即刷新批次，让进度表和按钮状态与服务端快照保持一致。
@@ -702,7 +718,7 @@ async function retryGeneratedImage(productId: string, slot: string) {
   if (retryingImageKeys.value.has(key)) return
   retryingImageKeys.value = new Set([...retryingImageKeys.value, key])
   try {
-    await api.retryGeneratedImage(productId, slot)
+    const response = await api.retryGeneratedImage(productId, slot)
     queryClient.setQueryData<{ products: GeneratedImageProduct[] }>(['generated-images', batchId.value], (previous) => previous && ({
       ...previous,
       products: previous.products.map((product) => product.product_id === productId ? {
@@ -714,7 +730,7 @@ async function retryGeneratedImage(productId: string, slot: string) {
       } : product),
     }))
     await queryClient.invalidateQueries({ queryKey: ['generated-images', batchId.value] })
-    ElMessage.success('该图片已单独重新入队；完成后需手动刷新 XLSX')
+    ElMessage.success(response.message)
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '单图重试失败')
     await queryClient.invalidateQueries({ queryKey: ['generated-images', batchId.value] })
@@ -722,6 +738,30 @@ async function retryGeneratedImage(productId: string, slot: string) {
     const pending = new Set(retryingImageKeys.value)
     pending.delete(key)
     retryingImageKeys.value = pending
+  }
+}
+
+async function approveGeneratedSubjectReview(productId: string) {
+  if (approvingSubjectProductId.value) return
+  await ElMessageBox.confirm(
+    '确认后将以人工判断覆盖本次“不确定/服务不可用”的自动复核结果，并从后续上传与导出阶段继续。请先逐张核对商品主体。',
+    '人工确认商品主体',
+    { confirmButtonText: '确认主体一致并继续', type: 'warning' },
+  )
+  approvingSubjectProductId.value = productId
+  try {
+    await api.approveGeneratedSubjectReview(productId)
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['batch', batchId.value] }),
+      queryClient.invalidateQueries({ queryKey: ['generated-images', batchId.value] }),
+      queryClient.invalidateQueries({ queryKey: ['blockers', batchId.value] }),
+      queryClient.invalidateQueries({ queryKey: ['artifacts', batchId.value] }),
+    ])
+    ElMessage.success('已记录人工主体确认，商品继续执行中')
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '人工确认失败')
+  } finally {
+    approvingSubjectProductId.value = ''
   }
 }
 
@@ -910,14 +950,14 @@ onBeforeUnmount(() => {
           <div><span>已完成商品</span><strong>{{ products.filter((p) => p.status.startsWith('completed')).length }} / {{ products.length }}</strong></div>
           <div><span>SKU 行数</span><strong>{{ batch.data.value?.sku_count ?? 0 }}</strong></div>
           <div><span>批次状态</span><strong>{{ statusLabel[batch.data.value?.status ?? ''] ?? '-' }}</strong></div>
-          <el-button type="danger" plain @click="cancelBatch">取消批次</el-button>
+          <el-button type="danger" plain :disabled="batch.data.value?.status === 'cancelled' || !executionActive" @click="cancelBatch">取消批次</el-button>
         </div>
         <el-table :data="products" class="data-table">
           <el-table-column label="商品"><template #default="scope">{{ scope.row.spu.value || scope.row.title.value || `未命名商品 ${scope.$index + 1}` }}</template></el-table-column>
           <el-table-column label="当前阶段" min-width="250"><template #default="scope"><el-tag effect="plain">{{ stageProgressLabel(scope.row) }}</el-tag></template></el-table-column>
           <el-table-column label="执行信息" min-width="260"><template #default="scope"><span :class="{ 'error-text': scope.row.last_error }">{{ scope.row.last_error || '暂无异常' }}</span></template></el-table-column>
           <el-table-column label="SKU" width="100"><template #default="scope">{{ scope.row.skus.length }}</template></el-table-column>
-          <el-table-column width="90" align="right"><template #default="scope"><el-button :icon="RotateCcw" circle title="重试商品" :loading="retryingProductId === scope.row.id" :disabled="!['failed','completed_with_blockers'].includes(scope.row.status)" @click="retryProduct(scope.row.id)" /></template></el-table-column>
+          <el-table-column width="90" align="right"><template #default="scope"><el-button :icon="RotateCcw" circle title="重试商品" :loading="retryingProductId === scope.row.id" :disabled="batch.data.value?.status === 'cancelled' || !['failed','completed_with_blockers'].includes(scope.row.status)" @click="retryProduct(scope.row.id)" /></template></el-table-column>
         </el-table>
       </el-tab-pane>
 
@@ -938,7 +978,7 @@ onBeforeUnmount(() => {
               <template #title>
                 <div class="generated-product-heading">
                   <div class="generated-product-title"><h3>{{ productDisplayName(productImages.product_id) }}</h3><p>{{ productSpu(productImages.product_id) }} · 已生成 {{ generatedCount(productImages) }}/{{ productImages.expected_count }} 张 · {{ imageStrategyLabel(productImages.strategy_version) }}</p></div>
-                  <div class="generated-product-summary"><el-tag v-if="productImages.slots.some(slot => imageSlotIsActive(productImages.product_id, slot))" type="warning" effect="plain">{{ productImages.slots.filter(slot => imageSlotIsActive(productImages.product_id, slot)).length }} 张图片处理中</el-tag><el-tag v-if="productBlockerCount(productImages.product_id)" type="danger" effect="plain">{{ productBlockerCount(productImages.product_id) }} 个阻塞</el-tag><el-tag effect="plain">{{ statusLabel[productStatus(productImages.product_id)] ?? productStatus(productImages.product_id) }}</el-tag></div>
+                  <div class="generated-product-summary"><el-button v-if="subjectReviewCanApprove(productImages)" :icon="CheckCircle2" type="warning" plain size="small" :loading="approvingSubjectProductId === productImages.product_id" @click.stop="approveGeneratedSubjectReview(productImages.product_id)">人工确认主体并继续</el-button><el-tag v-if="productImages.slots.some(slot => imageSlotIsActive(productImages.product_id, slot))" type="warning" effect="plain">{{ productImages.slots.filter(slot => imageSlotIsActive(productImages.product_id, slot)).length }} 张图片处理中</el-tag><el-tag v-if="productBlockerCount(productImages.product_id)" type="danger" effect="plain">{{ productBlockerCount(productImages.product_id) }} 个阻塞</el-tag><el-tag effect="plain">{{ statusLabel[productStatus(productImages.product_id)] ?? productStatus(productImages.product_id) }}</el-tag></div>
                 </div>
               </template>
               <template v-if="expandedResultProducts.includes(productImages.product_id)">

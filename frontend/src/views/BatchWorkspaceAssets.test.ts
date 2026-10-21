@@ -22,6 +22,7 @@ vi.mock('../api/client', () => ({ api: {
   uploadProductAssets: vi.fn(), deleteProductAsset: vi.fn(),
   listArtifacts: vi.fn(), listBlockers: vi.fn(), listGeneratedImages: vi.fn(),
   retryGeneratedImage: vi.fn(), refreshBatchExport: vi.fn(),
+  approveGeneratedSubjectReview: vi.fn(),
 } }))
 
 const copy = <T,>(value: T): T => JSON.parse(JSON.stringify(value))
@@ -99,6 +100,7 @@ beforeEach(() => {
   vi.mocked(api.listBlockers).mockResolvedValue([])
   vi.mocked(api.listGeneratedImages).mockResolvedValue({ products: [] })
   vi.mocked(api.retryGeneratedImage).mockResolvedValue({ message: 'Queued' })
+  vi.mocked(api.approveGeneratedSubjectReview).mockResolvedValue({ message: 'Approved' })
   confirm.mockResolvedValue(undefined)
   vi.mocked(api.uploadProductAssets).mockImplementation(async (_id, _version, _files, role) => {
     server.products[0].assets.push(image('new', role))
@@ -204,6 +206,37 @@ function retryableImages(): GeneratedImageProduct {
 }
 
 describe('image retry progress', () => {
+  it('offers human approval only for uncertain reviews and continues the product', async () => {
+    server.products[0].status = 'failed'
+    const result = retryableImages()
+    result.slots.forEach((slot) => {
+      slot.task_status = 'failed'
+      slot.subject_review = { decision: 'uncertain', confidence: 0, reason: '视觉模型未提供理由' }
+    })
+    vi.mocked(api.listGeneratedImages).mockResolvedValue({ products: [result] })
+    await mountPage()
+    useWorkspaceStore().activeTab = 'results'
+    await flushPromises()
+    const approve = wrapper.findAll('button').find((button) => button.text() === '人工确认主体并继续')!
+    expect(approve.exists()).toBe(true)
+    await approve.trigger('click')
+    await flushPromises()
+    expect(confirm).toHaveBeenCalled()
+    expect(api.approveGeneratedSubjectReview).toHaveBeenCalledWith('product-1')
+  })
+
+  it('does not offer human approval for an explicit subject mismatch', async () => {
+    server.products[0].status = 'failed'
+    const result = retryableImages()
+    result.slots[0].subject_review = { decision: 'fail', confidence: 0.2, reason: 'wrong product' }
+    result.slots[1].subject_review = { decision: 'uncertain', confidence: 0.5, reason: 'uncertain' }
+    vi.mocked(api.listGeneratedImages).mockResolvedValue({ products: [result] })
+    await mountPage()
+    useWorkspaceStore().activeTab = 'results'
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('人工确认主体并继续')
+  })
+
   it('tracks two submissions independently and keeps queued slots disabled', async () => {
     server.products[0].status = 'completed'
     const result = retryableImages()

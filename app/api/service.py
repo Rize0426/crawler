@@ -127,6 +127,9 @@ def refresh_batch_status(db: Session, batch_id: UUID) -> BatchStatus:
     batch = db.get(BatchRecord, batch_id)
     if not batch:
         raise HTTPException(status_code=404, detail="批次不存在")
+    if getattr(batch, "cancel_requested_at", None) is not None:
+        batch.status = BatchStatus.CANCELLED.value
+        return BatchStatus.CANCELLED
     statuses = [ProductStatus(value) for value in db.scalars(
         select(ProductRecord.status).where(ProductRecord.batch_id == batch_id)
     ).all()]

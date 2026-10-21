@@ -132,6 +132,12 @@ export interface GeneratedImageSlot {
     generation_round?: number
     review_round?: number
     threshold?: number
+    manual_override?: boolean
+    manual_reviewer?: string
+    manual_reviewed_at?: string
+    automated_decision?: string
+    automated_reason?: string
+    automated_confidence?: number
   } | null
 }
 export interface GeneratedImageProduct {
@@ -233,6 +239,9 @@ export const api = {
   listGeneratedImages: (id: string) => request<GeneratedImagesResponse>(`/api/v1/batches/${id}/generated-images`),
   retryGeneratedImage: (productId: string, slot: string) => request<{ message: string }>(
     `/api/v1/products/${productId}/generated-images/${encodeURIComponent(slot)}/retry`, { method: 'POST' },
+  ),
+  approveGeneratedSubjectReview: (productId: string) => request<{ message: string }>(
+    `/api/v1/products/${productId}/generated-images/subject-review/approve`, { method: 'POST' },
   ),
   refreshBatchExport: (batchId: string) => request<{ message: string }>(
     `/api/v1/batches/${batchId}/refresh-export`, { method: 'POST' },

@@ -41,6 +41,7 @@ class BatchRecord(TimestampMixin, Base):
     product_source: Mapped[str] = mapped_column(String(20), default="amazon")
     image_text_language: Mapped[str] = mapped_column(String(10), default="en")
     template_key: Mapped[str] = mapped_column(String(80), default="amazon-us-v1")
+    cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     products: Mapped[list["ProductRecord"]] = relationship(back_populates="batch", cascade="all, delete-orphan")
 
 

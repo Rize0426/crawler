@@ -127,48 +127,69 @@ def _compressed_review_image(source: Path, output: Path, *, max_edge: int = 1024
     return output
 
 
+def _canonical_product_review_slot(raw_slot: Any) -> str:
+    slot = str(raw_slot or "").strip()
+    if slot in DETAIL_SUBJECT_SLOTS:
+        return slot
+    numeric_aliases = {
+        alias: canonical
+        for index, canonical in enumerate(DETAIL_SUBJECT_SLOTS, start=1)
+        for alias in (str(index), f"{index:02d}")
+    }
+    return numeric_aliases.get(slot, slot)
+
+
 def _normalize_product_review(parsed: dict[str, Any], model: str, response: dict[str, Any]) -> dict[str, Any]:
     raw_slots = parsed.get("slots")
-    by_slot = {
-        str(item.get("slot") or ""): item
-        for item in raw_slots if isinstance(item, dict)
-    } if isinstance(raw_slots, list) else {}
+    if not isinstance(raw_slots, list):
+        raise ValueError("商品级主体复核缺少 slots 数组")
+    by_slot: dict[str, dict[str, Any]] = {}
+    for item in raw_slots:
+        if not isinstance(item, dict):
+            raise ValueError("商品级主体复核 slots 必须全部是对象")
+        slot = _canonical_product_review_slot(item.get("slot"))
+        if slot not in DETAIL_SUBJECT_SLOTS:
+            raise ValueError(f"商品级主体复核返回未知槽位: {slot or 'empty'}")
+        if slot in by_slot:
+            raise ValueError(f"商品级主体复核重复返回槽位: {slot}")
+        by_slot[slot] = item
+    missing = [slot for slot in DETAIL_SUBJECT_SLOTS if slot not in by_slot]
+    if missing:
+        raise ValueError(f"商品级主体复核缺少槽位: {', '.join(missing)}")
     normalized: dict[str, dict[str, Any]] = {}
     for slot in DETAIL_SUBJECT_SLOTS:
-        item = by_slot.get(slot, {})
-        present = bool(item)
+        item = by_slot[slot]
 
         def score(name: str) -> tuple[float, bool]:
-            try:
-                value = float(item.get(name, 0))
-                if not math.isfinite(value):
-                    return 0.0, False
-                return max(0.0, min(1.0, value)), True
-            except (TypeError, ValueError):
+            raw = item.get(name)
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
                 return 0.0, False
+            value = float(raw)
+            if not math.isfinite(value) or not 0 <= value <= 1:
+                return 0.0, False
+            return value, True
 
         identity, identity_valid = score("identity_confidence")
+        required_booleans = (
+            "target_subject_visible", "major_structure_match",
+            "reference_product_intrusion", "subject_replaced",
+        )
+        invalid_fields = [name for name in required_booleans if not isinstance(item.get(name), bool)]
+        if not identity_valid or invalid_fields:
+            fields = [*([] if identity_valid else ["identity_confidence"]), *invalid_fields]
+            raise ValueError(f"商品级主体复核槽位 {slot} 字段无效: {', '.join(fields)}")
         visible = item.get("target_subject_visible") is True
         intrusion = item.get("reference_product_intrusion") is True
         replaced = item.get("subject_replaced") is True
         explicit_wrong = item.get("major_structure_match") is False
-        complete_contract = bool(
-            present and identity_valid
-            and isinstance(item.get("target_subject_visible"), bool)
-            and isinstance(item.get("major_structure_match"), bool)
-            and isinstance(item.get("reference_product_intrusion"), bool)
-            and isinstance(item.get("subject_replaced"), bool)
-        )
         clear_fail = bool(
-            complete_contract and (
-                replaced or intrusion
-                or identity <= SUBJECT_CLEAR_FAIL_CONFIDENCE
-                or (not visible and identity < SUBJECT_PASS_CONFIDENCE)
-                or explicit_wrong
-            )
+            replaced or intrusion
+            or identity <= SUBJECT_CLEAR_FAIL_CONFIDENCE
+            or (not visible and identity < SUBJECT_PASS_CONFIDENCE)
+            or explicit_wrong
         )
         clear_pass = bool(
-            complete_contract and visible and not intrusion and not replaced and not explicit_wrong
+            visible and not intrusion and not replaced and not explicit_wrong
             and identity >= SUBJECT_PASS_CONFIDENCE
         )
         decision = "fail" if clear_fail else "pass" if clear_pass else "uncertain"
@@ -226,7 +247,9 @@ def review_generated_product_subjects(
         "reference products and must never define the target. Judge every slot independently. Ignore backgrounds, text, labels, arrows, crop, "
         "layout, lighting, and camera angle. A close-up may show only part of the correct product. Fail only clear product replacement, reference "
         "product intrusion, or incompatible major physical structure. Do not fail a correct product merely for a new angle or partial close-up. "
-        "Return exactly one JSON object with slots as an array. Each item must contain slot, target_subject_visible (boolean), "
+        "Return exactly one JSON object with slots as an array. The slot field must use exactly one of these strings: "
+        "01_lifestyle_atmosphere, 02_detail_closeup, 03_features_function, 04_dimensions_specs; never use numeric slot IDs. "
+        "Each item must contain slot, target_subject_visible (boolean), "
         "identity_confidence (0..1), major_structure_match (boolean), reference_product_intrusion (boolean), subject_replaced (boolean), and reason."
     )
     content: list[dict[str, Any]] = [
@@ -275,6 +298,14 @@ def review_generated_product_subjects(
                 attempts.append({"model": model, "retry": retry_index, "ok": False,
                                  "duration_seconds": round(time.monotonic() - started, 3),
                                  "error": str(error)[:500]})
+    save_json(destination, {
+        "available": False,
+        "reason": "商品级主体复核主备模型均失败",
+        "original_image": str(original_image.resolve()),
+        "generated_images": {slot: str(path.resolve()) for slot, path in generated_images.items()},
+        "reference_images": [str(path.resolve()) for path in reference_images if path.is_file()],
+        "attempts": attempts,
+    })
     raise VisionTransientFailure("商品级主体复核主备模型均失败", retry_after=retry_after)
 
 

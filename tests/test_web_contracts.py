@@ -524,21 +524,25 @@ class BatchFormRunTests(unittest.TestCase):
         )
         db.records.append(completed)
 
-        def aggregate(_db, _batch_id):
-            batch.status = "completed_with_blockers"
-
-        with patch.object(api_routes, "refresh_batch_status", side_effect=aggregate), patch.object(
-            api_routes, "finalize_batch_if_terminal", return_value=True,
-        ) as finalize:
-            api_routes.cancel_batch(batch.id, db, "test-user")
+        api_routes.cancel_batch(batch.id, db, "test-user")
 
         self.assert_batch_then_product_locked(db)
         self.assertEqual(active.status, "cancelled")
         self.assertEqual(ProductDraft.model_validate(active.draft).status, ProductStatus.CANCELLED)
         self.assertEqual(completed.status, "completed")
-        self.assertEqual(batch.status, "completed_with_blockers")
-        finalize.assert_called_once_with(db, batch.id)
+        self.assertEqual(batch.status, "cancelled")
+        self.assertIsNotNone(batch.cancel_requested_at)
         self.assertTrue(db.committed)
+
+    def test_cancel_batch_rejects_finished_batch_without_active_image_retry(self) -> None:
+        batch, record, _, db = self.make_state(batch_status="completed", product_status="completed")
+
+        with self.assertRaises(HTTPException) as raised:
+            api_routes.cancel_batch(batch.id, db, "test-user")
+
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertEqual(batch.status, "completed")
+        self.assertFalse(db.committed)
 
 
 class ContractTests(unittest.TestCase):

@@ -120,6 +120,9 @@ class GeneratedSubjectReviewTests(unittest.TestCase):
             {"slot": DETAIL_SUBJECT_SLOTS[2], "target_subject_visible": True,
              "identity_confidence": 0.6, "major_structure_match": True,
              "reference_product_intrusion": False, "subject_replaced": False},
+            {"slot": DETAIL_SUBJECT_SLOTS[3], "target_subject_visible": True,
+             "identity_confidence": 0.7, "major_structure_match": True,
+             "reference_product_intrusion": False, "subject_replaced": False},
         ]}
         normalized = _normalize_product_review(parsed, "vision-model", {"id": "response"})["slots"]
         self.assertEqual(normalized[DETAIL_SUBJECT_SLOTS[0]]["decision"], "pass")
@@ -127,11 +130,77 @@ class GeneratedSubjectReviewTests(unittest.TestCase):
         self.assertEqual(normalized[DETAIL_SUBJECT_SLOTS[2]]["decision"], "uncertain")
         self.assertEqual(normalized[DETAIL_SUBJECT_SLOTS[3]]["decision"], "uncertain")
         structural = _normalize_product_review({"slots": [{
-            "slot": DETAIL_SUBJECT_SLOTS[0], "target_subject_visible": True,
-            "identity_confidence": 0.95, "major_structure_match": False,
+            "slot": slot, "target_subject_visible": True,
+            "identity_confidence": 0.95, "major_structure_match": index != 0,
             "reference_product_intrusion": False, "subject_replaced": False,
-        }]}, "vision-model", {})["slots"]
+        } for index, slot in enumerate(DETAIL_SUBJECT_SLOTS)]}, "vision-model", {})["slots"]
         self.assertEqual(structural[DETAIL_SUBJECT_SLOTS[0]]["decision"], "fail")
+
+    def test_product_review_rejects_incomplete_contract_instead_of_zero_scoring(self) -> None:
+        with self.assertRaisesRegex(ValueError, "缺少槽位"):
+            _normalize_product_review({"slots": []}, "vision-model", {})
+        with self.assertRaisesRegex(ValueError, "字段无效"):
+            _normalize_product_review({"slots": [
+                {
+                    "slot": slot, "target_subject_visible": True,
+                    "identity_confidence": 0.9, "major_structure_match": True,
+                    "reference_product_intrusion": False, "subject_replaced": False,
+                } if index else {
+                    "slot": slot, "target_subject_visible": "true",
+                    "identity_confidence": "0.9", "major_structure_match": True,
+                    "reference_product_intrusion": False, "subject_replaced": False,
+                }
+                for index, slot in enumerate(DETAIL_SUBJECT_SLOTS)
+            ]}, "vision-model", {})
+
+    def test_product_review_accepts_numeric_slot_aliases(self) -> None:
+        parsed = {"slots": [{
+            "slot": index, "target_subject_visible": True,
+            "identity_confidence": 0.9, "major_structure_match": True,
+            "reference_product_intrusion": False, "subject_replaced": False,
+            "reason": "same product",
+        } for index in range(1, 5)]}
+        normalized = _normalize_product_review(parsed, "vision-model", {})["slots"]
+        self.assertEqual(set(normalized), set(DETAIL_SUBJECT_SLOTS))
+        self.assertTrue(all(item["decision"] == "pass" for item in normalized.values()))
+
+        parsed["slots"] = [
+            {**item, "slot": f"{index:02d}"}
+            for index, item in enumerate(parsed["slots"], start=1)
+        ]
+        normalized = _normalize_product_review(parsed, "vision-model", {})["slots"]
+        self.assertTrue(all(item["decision"] == "pass" for item in normalized.values()))
+
+    def test_product_review_retries_when_first_response_breaks_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = root / "original.png"
+            Image.new("RGB", (100, 100), "white").save(original)
+            generated = {}
+            for slot in DETAIL_SUBJECT_SLOTS:
+                path = root / f"{slot}.png"
+                Image.new("RGB", (100, 100), "green").save(path)
+                generated[slot] = path
+            valid = {"slots": [{
+                "slot": slot, "target_subject_visible": True, "identity_confidence": 0.9,
+                "major_structure_match": True, "reference_product_intrusion": False,
+                "subject_replaced": False, "reason": "same product",
+            } for slot in DETAIL_SUBJECT_SLOTS]}
+            responses = [
+                {"id": "broken", "output_text": "{}"},
+                {"id": "valid", "output_text": json.dumps(valid)},
+            ]
+            with patch("app.vision.generated_subject.image_api_connection", return_value=("https://vision.test/v1", "key")), patch(
+                "app.vision.generated_subject.vision_description_models", return_value=("vision-model",),
+            ), patch("app.vision.generated_subject.http_json", side_effect=responses) as request:
+                audit = review_generated_product_subjects(
+                    original_image=original, generated_images=generated, reference_images=[],
+                    config={"AIHUB_VISION_RETRIES": "1"}, destination=root / "audit.json",
+                )
+            self.assertEqual(request.call_count, 2)
+            self.assertFalse(audit["attempts"][0]["ok"])
+            self.assertIn("缺少 slots", audit["attempts"][0]["error"])
+            self.assertTrue(all(item["decision"] == "pass" for item in audit["slots"].values()))
 
     def test_product_review_uses_one_compressed_request_for_four_slots(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

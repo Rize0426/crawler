@@ -32,7 +32,7 @@ from app.db.models import (
     JobAttemptRecord, PipelineStepRecord, ProductRecord, SingleImageJobRecord, ValidationIssueRecord,
 )
 from app.db.session import get_db
-from app.worker.dispatch import prepare_product_dispatch, publish_product_dispatch
+from app.worker.dispatch import dispatch_queued_product, prepare_product_dispatch, publish_product_dispatch
 from app.domain.contracts import AssetRole, BatchStatus, FieldSource, ImageTextLanguage, InputAsset, ProductDraft, ProductStatus, SourceField
 from app.domain.state_machine import ensure_product_transition
 from app.export.templates import TEMPLATES, get_platform_template
@@ -42,8 +42,8 @@ from app.product_sources.contracts import ProductSourceKind
 from app.product_sources.routing import source_route_for_language, source_route_for_source
 from app.settings import get_settings
 from app.worker.actors import (
-    finalize_batch_if_terminal, parse_import, recover_stale_jobs, run_image_generation_slot,
-    run_product, run_single_image_job,
+    approve_product_generated_subjects, finalize_batch_if_terminal, parse_import, recover_stale_jobs,
+    run_image_generation_slot, run_product, run_single_image_job,
 )
 
 
@@ -882,6 +882,7 @@ def run_batch(batch_id: UUID, payload: BatchRunRequest, db: Db, user_id: User) -
         draft.last_error = None
         record.draft = draft.model_dump(mode="json")
         dispatches.append((record.id, prepare_product_dispatch(record, new_run=True)))
+    batch.cancel_requested_at = None
     batch.status = BatchStatus.QUEUED.value
     db.commit()
     for identifier, token in dispatches:
@@ -898,6 +899,8 @@ def retry_product(product_id: UUID, db: Db, user_id: User) -> MessageResponse:
         raise HTTPException(status_code=404, detail="商品不存在")
     # 重试不写批次；只读鉴权后仅锁目标商品，避免与 worker 的商品写锁形成反向等待。
     batch = _owned_batch(db, reference.batch_id, user_id)
+    if getattr(batch, "cancel_requested_at", None) is not None:
+        raise HTTPException(status_code=409, detail="批次已取消，不能重新入队")
     record = db.scalar(select(ProductRecord).where(
         ProductRecord.id == product_id,
     ).with_for_update().execution_options(populate_existing=True))
@@ -936,55 +939,80 @@ def cancel_batch(batch_id: UUID, db: Db, user_id: User) -> MessageResponse:
         .with_for_update()
         .execution_options(populate_existing=True)
     ).all()
-    terminal = {
-        ProductStatus.COMPLETED.value, ProductStatus.COMPLETED_WITH_BLOCKERS.value,
-        ProductStatus.FAILED.value, ProductStatus.CANCELLED.value,
-    }
-    if records and all(record.status == ProductStatus.CANCELLED.value for record in records):
-        finalize_batch_if_terminal(db, batch.id)
-        db.commit()
+    if getattr(batch, "cancel_requested_at", None) is not None:
         return MessageResponse(message="批次已取消")
-    if records and all(record.status in terminal for record in records):
+    terminal_success = {
+        ProductStatus.COMPLETED.value, ProductStatus.COMPLETED_WITH_BLOCKERS.value,
+    }
+    terminal = {
+        *terminal_success, ProductStatus.FAILED.value, ProductStatus.CANCELLED.value,
+    }
+    active_tasks = [item for item in db.scalars(select(ImageGenerationTaskRecord).where(
+        ImageGenerationTaskRecord.product_id.in_([record.id for record in records]),
+        ImageGenerationTaskRecord.status.in_(("blocked", "queued", "waiting_slot", "running", "review_pending")),
+    ).order_by(ImageGenerationTaskRecord.product_id, ImageGenerationTaskRecord.position).with_for_update()).all()
+                    if isinstance(item, ImageGenerationTaskRecord)]
+    if records and all(record.status in terminal for record in records) and not active_tasks:
         raise HTTPException(status_code=409, detail="批次已结束，不能取消")
+    active_tasks_by_product: dict[UUID, list[ImageGenerationTaskRecord]] = {}
+    for image_task in active_tasks:
+        active_tasks_by_product.setdefault(image_task.product_id, []).append(image_task)
+    now = _utc_now()
+    batch.cancel_requested_at = now
+    batch.status = BatchStatus.CANCELLED.value
     for record in records:
-        if record.status not in terminal:
+        draft = product_from_record(record)
+        active_image_tasks = active_tasks_by_product.get(record.id, [])
+        cancellation_messages = {"任务已取消", "图片任务已取消", "批次已取消"}
+        cancellation_like_failure = (
+            record.status == ProductStatus.FAILED.value
+            and (draft.last_error or "").strip() in cancellation_messages
+        )
+        should_cancel_product = record.status not in terminal_success and (
+            record.status != ProductStatus.FAILED.value
+            or bool(active_image_tasks)
+            or cancellation_like_failure
+        )
+        if should_cancel_product:
             record.status = ProductStatus.CANCELLED.value
-            draft = product_from_record(record)
             draft.status = ProductStatus.CANCELLED
+            draft.last_error = "批次已取消"
             record.draft = draft.model_dump(mode="json")
+            record.dispatch_token = None
+            record.dispatch_expires_at = None
             record.stage_snapshot = {
                 **(getattr(record, "stage_snapshot", None) or {}),
-                "state": "cancelled", "stage": "cancelled", "updated_at": _utc_now().isoformat(),
+                "state": "cancelled", "stage": "cancelled",
+                "last_error": "批次已取消", "updated_at": now.isoformat(),
             }
-            steps = [step for step in db.scalars(select(PipelineStepRecord).where(
-                PipelineStepRecord.product_id == record.id,
-                PipelineStepRecord.status.in_(("pending", "running")),
-            ).with_for_update()).all() if isinstance(step, PipelineStepRecord)]
-            for step in steps:
-                step.status = "cancelled"
-                step.finished_at = _utc_now()
-                step.error_code = "TASK_CANCELLED"
-                step.error_message = "任务在阶段执行期间被取消"
-                image_tasks = db.scalars(select(ImageGenerationTaskRecord).where(
-                    ImageGenerationTaskRecord.step_id == step.id,
-                    ImageGenerationTaskRecord.status.in_(("blocked", "queued", "waiting_slot", "running")),
-                ).with_for_update()).all()
-                for image_task in image_tasks:
-                    image_task.status = "cancelled"
-                    image_task.error_message = "批次已取消"
-                attempts = db.scalars(select(JobAttemptRecord).where(
-                    JobAttemptRecord.step_id == step.id,
-                    JobAttemptRecord.status.in_(("running", "waiting_rate_limit", "waiting_children")),
-                ).with_for_update()).all()
-                for attempt in attempts:
-                    attempt.status = "cancelled"
-                    attempt.lease_expires_at = None
-                    attempt.error = {"type": "TASK_CANCELLED", "message": "任务在阶段执行期间被取消"}
-    refresh_batch_status(db, batch.id)
+        for image_task in active_image_tasks:
+            image_task.status = "cancelled"
+            image_task.dispatch_token = None
+            image_task.manual_retry = False
+            image_task.error_message = "批次已取消"
+            image_task.progress = {
+                **(image_task.progress or {}), "state": "cancelled",
+                "message": "批次已取消", "updated_at": now.isoformat(),
+            }
+        steps = [item for item in db.scalars(select(PipelineStepRecord).where(
+            PipelineStepRecord.product_id == record.id,
+            PipelineStepRecord.status.in_(("pending", "running")),
+        ).with_for_update()).all() if isinstance(item, PipelineStepRecord)]
+        for step in steps:
+            step.status = "cancelled"
+            step.finished_at = now
+            step.error_code = "TASK_CANCELLED"
+            step.error_message = "批次已取消"
+            attempts = [item for item in db.scalars(select(JobAttemptRecord).where(
+                JobAttemptRecord.step_id == step.id,
+                JobAttemptRecord.status.in_(("running", "waiting_rate_limit", "waiting_children")),
+            ).with_for_update()).all() if isinstance(item, JobAttemptRecord)]
+            for attempt in attempts:
+                attempt.status = "cancelled"
+                attempt.lease_expires_at = None
+                attempt.error = {"type": "TASK_CANCELLED", "message": "批次已取消"}
     db.commit()
-    finalize_batch_if_terminal(db, batch.id)
-    db.commit()
-    return MessageResponse(message="批次取消请求已记录")
+    return MessageResponse(message="批次已取消；在途与延迟任务将停止")
 
 
 @router.post("/maintenance/recover", response_model=MessageResponse, status_code=202)
@@ -1257,12 +1285,14 @@ def list_generated_images(batch_id: UUID, db: Db, user_id: User) -> dict[str, ob
     status_code=202,
 )
 def retry_generated_image(product_id: UUID, slot: str, db: Db, user_id: User) -> MessageResponse:
-    """仅重新生成一个已终结槽位，不恢复商品流水线，也不重建批次 XLSX。"""
+    """Retry one slot; a failed image stage resumes only unfinished slots at or after it."""
 
     reference = db.get(ProductRecord, product_id)
     if reference is None:
         raise HTTPException(status_code=404, detail="商品不存在")
-    _owned_batch(db, reference.batch_id, user_id, for_update=True)
+    batch = _owned_batch(db, reference.batch_id, user_id, for_update=True)
+    if getattr(batch, "cancel_requested_at", None) is not None:
+        raise HTTPException(status_code=409, detail="批次已取消，不能重试图片")
     product = db.scalar(select(ProductRecord).where(
         ProductRecord.id == product_id,
     ).with_for_update().execution_options(populate_existing=True))
@@ -1285,16 +1315,108 @@ def retry_generated_image(product_id: UUID, slot: str, db: Db, user_id: User) ->
         raise HTTPException(status_code=404, detail="图片槽位不存在")
     if task.status in {"queued", "waiting_slot", "running"}:
         raise HTTPException(status_code=409, detail="该图片槽位已在队列中或正在生成")
+    resume_failed_stage = (
+        product.status == ProductStatus.FAILED.value
+        and step.status == "failed"
+        and task.status in {"failed", "cancelled"}
+    )
+    now = _utc_now()
+    if resume_failed_stage:
+        tasks = db.scalars(select(ImageGenerationTaskRecord).where(
+            ImageGenerationTaskRecord.step_id == step.id,
+        ).order_by(ImageGenerationTaskRecord.position).with_for_update()).all()
+        for sibling in tasks:
+            if (
+                sibling.position > task.position
+                and sibling.status == "cancelled"
+                and sibling.error_message == "同商品其他图片槽位失败，已停止后续生成"
+            ):
+                sibling.status = "blocked"
+                sibling.dispatch_token = None
+                sibling.error_message = None
+                sibling.progress = None
+        step.attempt += 1
+        step.status = "running"
+        step.started_at = now
+        step.finished_at = None
+        step.duration_seconds = None
+        step.error_code = None
+        step.error_message = None
+        db.add(JobAttemptRecord(
+            step_id=step.id, attempt=step.attempt, status="waiting_children",
+            lease_expires_at=None,
+        ))
+        product.status = ProductStatus.GENERATING_IMAGES.value
+        draft = product_from_record(product)
+        draft.status = ProductStatus.GENERATING_IMAGES
+        draft.last_error = None
+        product.draft = draft.model_dump(mode="json")
+        product.stage_snapshot = {
+            **(product.stage_snapshot or {}), "stage": "generate_images",
+            "state": "queued_slots", "current_image_slot": task.slot,
+            "completed_image_slots": sum(item.status == "succeeded" for item in tasks),
+            "total_image_slots": len(tasks), "updated_at": now.isoformat(),
+        }
+        batch.status = BatchStatus.RUNNING.value
     task.status = "queued"
     task.manual_retry = True
     task.dispatch_token = uuid4().hex
     task.error_message = None
-    task.progress = {"state": "queued", "updated_at": datetime.now(timezone.utc).isoformat()}
+    task.progress = {
+        "state": "queued", "resume_pipeline_after_retry": resume_failed_stage,
+        "updated_at": now.isoformat(),
+    }
     token = task.dispatch_token
     task_id = str(task.id)
     db.commit()
     run_image_generation_slot.send(task_id, token)
-    return MessageResponse(message="图片已单独重新入队；完成后不会自动重建 XLSX")
+    return MessageResponse(message=(
+        "失败图片已重新入队；成功后将从后续未完成槽位继续"
+        if resume_failed_stage else "图片已单独重新入队；完成后不会自动重建 XLSX"
+    ))
+
+
+@router.post(
+    "/products/{product_id}/generated-images/subject-review/approve",
+    response_model=MessageResponse,
+    status_code=202,
+)
+def approve_generated_subject_review(product_id: UUID, db: Db, user_id: User) -> MessageResponse:
+    """Allow a human to approve uncertain/unavailable review results and resume the pipeline."""
+
+    reference = db.get(ProductRecord, product_id)
+    if reference is None:
+        raise HTTPException(status_code=404, detail="商品不存在")
+    batch = _owned_batch(db, reference.batch_id, user_id, for_update=True)
+    if getattr(batch, "cancel_requested_at", None) is not None:
+        raise HTTPException(status_code=409, detail="批次已取消，不能人工放行主体复核")
+    product = db.scalar(select(ProductRecord).where(
+        ProductRecord.id == product_id,
+    ).with_for_update().execution_options(populate_existing=True))
+    if product is None:
+        raise HTTPException(status_code=404, detail="商品不存在")
+    if product.status in _ACTIVE_PRODUCT_STATUSES:
+        raise HTTPException(status_code=409, detail="商品仍在执行，不能人工放行主体复核")
+    step = db.scalar(select(PipelineStepRecord).where(
+        PipelineStepRecord.product_id == product_id,
+        PipelineStepRecord.name == "generate_images",
+    ).order_by(PipelineStepRecord.attempt.desc()).limit(1).with_for_update())
+    if step is None:
+        raise HTTPException(status_code=409, detail="商品尚无图片生成阶段")
+    tasks = db.scalars(select(ImageGenerationTaskRecord).where(
+        ImageGenerationTaskRecord.product_id == product_id,
+        ImageGenerationTaskRecord.step_id == step.id,
+    ).order_by(ImageGenerationTaskRecord.position).with_for_update()).all()
+    try:
+        resumed = approve_product_generated_subjects(db, product, step, tasks, user_id)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    if not resumed:
+        raise HTTPException(status_code=409, detail="人工确认后图片阶段仍未满足继续条件")
+    refresh_batch_status(db, batch.id)
+    db.commit()
+    dispatch_queued_product(product.id)
+    return MessageResponse(message="已记录人工主体确认，商品将从后续阶段继续执行")
 
 
 @router.post("/batches/{batch_id}/refresh-export", response_model=MessageResponse)
