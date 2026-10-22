@@ -138,6 +138,7 @@ def collect_candidates(context: PipelineContext) -> StageResult:
             build_search_queries, dedupe_products,
             fetch_es_candidates, is_digital_product,
             needs_browser_fallback, strict_relevance,
+            MIN_BROWSER_CANDIDATES,
         )
         from app.product_sources.amazon.cli import run_browser_collection
         from app.vision.candidate_retrieval import RetrievalIntent, candidate_is_eligible
@@ -208,13 +209,17 @@ def collect_candidates(context: PipelineContext) -> StageResult:
         taobao_collection_failed = False
         if (
             route.source == ProductSourceKind.AMAZON
-            and needs_browser_fallback(len(dedupe_products(es_relevant)))
+            and needs_browser_fallback(
+                sum(bool(normalize_product(item).image_urls) for item in dedupe_products(es_relevant)),
+                minimum=MIN_BROWSER_CANDIDATES,
+            )
             and not current.service_options.offline
         ):
             try:
                 browser_raw, search_audit = run_browser_collection(
                     current.output_dir, browser_queries, details=0,
                     pages=BROWSER_SEARCH_PAGES_PER_QUERY, headed=False,
+                    eligibility={**intent.__dict__, "language": intent.language.value, "seed_is_digital": seed_is_digital},
                 )
                 browser_audits.append(search_audit)
                 browser_source_raw.extend(browser_raw)
@@ -290,11 +295,8 @@ def rank_candidates(context: PipelineContext) -> StageResult:
         from app.config import load_dotenv
         from app.product_sources import TOP_PRODUCT_COUNT, source_route_for_language, source_route_for_source
         from app.product_utils import normalize_product
-        from app.pipeline.detail_budget import DetailNavigationBudget
-        from app.pipeline.detail_enrichment import enrich_top1_details
         from app.pipeline.ranking import rank_products
         from app.pipeline.retrieval_seed import RetrievalSeedError, resolve_retrieval_seed
-        from app.pipeline.search import canonical_key
 
         issues: list[ValidationIssue] = []
         product_source = getattr(current, "product_source", None)
@@ -325,6 +327,7 @@ def rank_candidates(context: PipelineContext) -> StageResult:
             current.seed_images,
             use_visuals=not current.service_options.skip_visuals and not current.service_options.offline,
             language=route.language,
+            cache_dir=current.output_dir / ".reference_image_cache",
         )
         reference_candidates: list[dict[str, Any]] = []
         for item in ranked:
@@ -342,39 +345,6 @@ def rank_candidates(context: PipelineContext) -> StageResult:
             })
             reference_candidates.append(reference_candidate)
         top = ranked[:TOP_PRODUCT_COUNT]
-        detail_budget_audit = DetailNavigationBudget(limit=1).audit()
-        if reference_candidates and not current.service_options.offline:
-            selected = reference_candidates[0]
-            enriched, detail_audit, detail_budget_audit, detail_error = enrich_top1_details(
-                selected,
-                source=route.source,
-                output_dir=current.output_dir,
-                headed=False,
-            )
-            for field in (
-                "_public_rank_score", "_retrieval_score", "final_score",
-                "image_similarity", "image_similarity_audit",
-            ):
-                enriched[field] = selected.get(field)
-            reference_candidates[0] = enriched
-            selected_key = canonical_key(selected)
-            raw = [enriched if canonical_key(item) == selected_key else item for item in raw]
-            save_json(source, raw)
-            if detail_audit is not None:
-                audit_path = current.output_dir / "browser_audits.json"
-                try:
-                    browser_audits = json.loads(audit_path.read_text(encoding="utf-8"))
-                except (FileNotFoundError, json.JSONDecodeError):
-                    browser_audits = []
-                browser_audits.append(detail_audit)
-                save_json(audit_path, browser_audits)
-            if detail_error:
-                issues.append(ValidationIssue(
-                    level=IssueLevel.WARNING, code="DETAIL_COLLECTION_FAILED",
-                    message=f"Top1 详情采集失败：{detail_error}", product_id=current.product_id,
-                ))
-
-        save_json(current.output_dir / "detail_navigation_audit.json", detail_budget_audit)
         # 生图前由共享视觉语义服务在 Top10 中重新确认 Top1，不能只传公开排名首项。
         save_json(current.output_dir / "reference_candidate_pool.json", reference_candidates[:TOP_PRODUCT_COUNT])
         write_top_csv(top, current.output_dir / "top10_current_public_signals.csv")
@@ -527,6 +497,7 @@ def generate_images(context: PipelineContext) -> StageResult:
                 config=config,
                 source=route.source,
                 input_images=current.seed_images,
+                cancel_check=current.cancel_check,
             )
             selection = json.loads((current.output_dir / "reference_selection.json").read_text(encoding="utf-8"))
             external_reference_paths = [

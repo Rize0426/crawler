@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from app.domain.contracts import ImageTextLanguage, ProductDraft
+from app.domain.contracts import ImageTextLanguage, ProductDraft, ProductStatus
 from app.pipeline import stages as pipeline_stages
 from app.pipeline.retrieval_seed import (
     RETRIEVAL_SEED_VERSION,
@@ -19,6 +19,31 @@ from app.product_sources import ProductSourceKind, source_route_for_source
 
 
 class RetrievalSeedTests(unittest.TestCase):
+    def test_stage_transitions_reuse_translation_but_changed_facts_invalidate_it(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            context = self._context(Path(directory))
+            route = source_route_for_source(ProductSourceKind.AMAZON)
+            config = {
+                "AIHUB_BASE_URL": "https://text.example/v1",
+                "AIHUB_API_KEY": "secret", "AIHUB_TEXT_MODEL": "text-model",
+            }
+            with patch(
+                "app.pipeline.retrieval_seed.http_json", return_value=self._translation_response(),
+            ) as request:
+                first = resolve_retrieval_seed(context, route, config)
+                draft = ProductDraft.model_validate_json(context.product_draft_path.read_text(encoding="utf-8"))
+                draft.status = ProductStatus.RANKING
+                draft.last_error = None
+                context.product_draft_path.write_text(draft.model_dump_json(indent=2), encoding="utf-8")
+                second = resolve_retrieval_seed(context, route, config)
+                self.assertEqual(first["input_fingerprint"], second["input_fingerprint"])
+                request.assert_called_once()
+                draft.form_data["attributes"] = "Changed physical construction"
+                context.product_draft_path.write_text(draft.model_dump_json(indent=2), encoding="utf-8")
+                third = resolve_retrieval_seed(context, route, config)
+                self.assertNotEqual(first["input_fingerprint"], third["input_fingerprint"])
+                self.assertEqual(request.call_count, 2)
+
     def _context(
         self, root: Path,
         title: str = "3D打印风车小屋拼装模型 / 创意桌面建筑摆件",
@@ -115,7 +140,10 @@ class RetrievalSeedTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             context = self._context(Path(directory))
             candidates = [
-                {"id": f"ASIN-{index}", "title": f"Windmill House Model Desk Decor {index}"}
+                {
+                    "id": f"ASIN-{index}", "title": f"Windmill House Model Desk Decor {index}",
+                    "image_urls": [f"https://example.test/{index}.jpg"],
+                }
                 for index in range(10)
             ]
             config = {

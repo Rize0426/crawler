@@ -23,6 +23,7 @@ vi.mock('../api/client', () => ({ api: {
   listArtifacts: vi.fn(), listBlockers: vi.fn(), listGeneratedImages: vi.fn(),
   retryGeneratedImage: vi.fn(), refreshBatchExport: vi.fn(),
   approveGeneratedSubjectReview: vi.fn(),
+  validateBatch: vi.fn(), confirmProduct: vi.fn(), runBatch: vi.fn(),
 } }))
 
 const copy = <T,>(value: T): T => JSON.parse(JSON.stringify(value))
@@ -54,6 +55,13 @@ const passthrough = { template: '<div><slot /></div>' }
 let server: BatchDetail
 let wrapper: VueWrapper
 let queryClient: QueryClient
+class TestEventSource {
+  static instances: TestEventSource[] = []
+  onerror: (() => Promise<void>) | null = null
+  close = vi.fn()
+  addEventListener = vi.fn()
+  constructor(public url: string) { TestEventSource.instances.push(this) }
+}
 
 async function mountPage() {
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -68,7 +76,7 @@ async function mountPage() {
       ElTabs: passthrough, ElTabPane: passthrough, ElForm: passthrough, ElTooltip: passthrough,
       ElCollapse: passthrough,
       ElCollapseItem: { props: ['name'], template: '<section class="generated-product-results"><header><slot name="title" /></header><slot /></section>' },
-      ElSegmented: true, ElAlert: true, ElTag: true, ElInputNumber: true, ElCheckbox: true,
+      ElSegmented: true, ElAlert: true, ElTag: passthrough, ElInputNumber: true, ElCheckbox: true,
       ElEmpty: true, ElTable: true, ElTableColumn: true, ElIcon: true, ElUpload: true,
       ElDialog: { props: ['modelValue'], template: '<div v-if="modelValue" class="test-dialog"><slot /></div>' },
       ElFormItem: { props: ['label'], template: '<label :data-label="label"><slot /></label>' },
@@ -85,6 +93,8 @@ async function mountPage() {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  TestEventSource.instances = []
+  vi.stubGlobal('EventSource', TestEventSource)
   server = { id: 'batch-1', name: 'Batch', status: 'draft', sku_count: 1, template_key: 'amazon-us-v1',
     image_text_language: 'en', products: [product()] } as BatchDetail
   vi.mocked(api.getBatch).mockImplementation(async () => copy(server))
@@ -122,6 +132,56 @@ beforeEach(() => {
 afterEach(() => {
   wrapper?.unmount()
   queryClient?.clear()
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+})
+
+describe('live result updates', () => {
+  it('starts result polling after confirmation without reloading the page', async () => {
+    await mountPage()
+    vi.useFakeTimers()
+    const result = retryableImages()
+    result.images = []
+    result.slots.forEach((slot) => { slot.task_status = 'pending' })
+    vi.mocked(api.validateBatch).mockResolvedValue({
+      valid: true, product_count: 1, sku_count: 1, import_ready_count: 0, issues: [],
+    })
+    vi.mocked(api.runBatch).mockImplementation(async () => {
+      server.status = 'running'
+      server.products[0].status = 'collecting'
+      vi.mocked(api.listGeneratedImages).mockImplementation(async () => ({ products: [copy(result)] }))
+      return { message: 'Queued' }
+    })
+    await wrapper.findAll('button').find((button) => button.text() === '确认并运行')!.trigger('click')
+    await flushPromises()
+    useWorkspaceStore().activeTab = 'results'
+    await flushPromises()
+    expect(wrapper.find('.generated-product-summary').text()).toContain('采集')
+    const calls = vi.mocked(api.listGeneratedImages).mock.calls.length
+    result.slots[0].task_status = 'running'
+    await vi.advanceTimersByTimeAsync(2500)
+    await flushPromises()
+    expect(api.listGeneratedImages).toHaveBeenCalledTimes(calls + 1)
+    expect(queryClient.getQueryData<{ products: GeneratedImageProduct[] }>(['generated-images', 'batch-1'])!
+      .products[0].slots[0].task_status).toBe('running')
+  })
+
+  it('reconnects events in results and cancels reconnect on unmount', async () => {
+    server.status = 'running'
+    await mountPage()
+    vi.useFakeTimers()
+    useWorkspaceStore().activeTab = 'results'
+    await flushPromises()
+    const first = TestEventSource.instances.at(-1)!
+    await first.onerror!()
+    await vi.advanceTimersByTimeAsync(2500)
+    expect(TestEventSource.instances).toHaveLength(2)
+    const second = TestEventSource.instances.at(-1)!
+    await second.onerror!()
+    wrapper.unmount()
+    await vi.advanceTimersByTimeAsync(2500)
+    expect(TestEventSource.instances).toHaveLength(2)
+  })
 })
 
 async function selectImage(sectionIndex = 2) {

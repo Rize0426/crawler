@@ -11,6 +11,7 @@ from app.product_sources.contracts import TOP_PRODUCT_COUNT
 from app.vision.candidate_retrieval import query_tokens
 
 MIN_TOP_COUNT = TOP_PRODUCT_COUNT
+MIN_BROWSER_CANDIDATES = 5
 PHRASE_STOPWORDS = {
     "a", "an", "and", "for", "of", "the", "with", "new", "colorful",
     "printed", "printable", "custom", "handmade",

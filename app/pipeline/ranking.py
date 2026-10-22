@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -49,13 +50,25 @@ def download_robust_vector(url: str, timeout: int = 15) -> list[float] | None:
     except Exception:
         return None
 
-def download_image_features(url: str, timeout: int = 15) -> ImageFeatures | None:
+def download_image_features(
+    url: str, timeout: int = 15, *, cache_dir: Path | None = None,
+) -> ImageFeatures | None:
     """下载候选单张图片并提取可审计的同版本轻量特征。"""
 
     from io import BytesIO
     from urllib.request import Request, urlopen
 
     try:
+        if cache_dir is not None:
+            from app.product_sources.amazon.image_urls import original_image_url
+            from app.vision.image_download import cached_image_payload
+            from app.vision.reference_download import _download_reference_payload
+
+            if "media-amazon.com/" in url:
+                url = original_image_url(url)
+            payload, _, _ = cached_image_payload(url, cache_dir, _download_reference_payload)
+            with Image.open(BytesIO(payload)) as image:
+                return extract_image_features(image)
         req = Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "image/*"})
         with urlopen(req, timeout=timeout) as response:
             with Image.open(BytesIO(response.read())) as image:
@@ -77,6 +90,7 @@ def rank_products(
     *,
     use_visuals: bool,
     language: ImageTextLanguage | str = ImageTextLanguage.EN,
+    cache_dir: Path | None = None,
 ) -> list[Product]:
     """结合公开详情指标、文本相关性和图片相似度计算本次综合排名。"""
 
@@ -127,14 +141,25 @@ def rank_products(
                 seed_failures.append({"path": str(path), "reason": str(error)[:300]})
         # 先由热度与文本相关性锁定 Top10，视觉只负责在该集合内选择更合适的参考商品。
         candidates = public_ranked[:MAX_VISUAL_CANDIDATES]
-        for item in candidates:
+        def fetch_feature(item: Product) -> ImageFeatures | None:
+            if not item.image_urls:
+                return None
+            if cache_dir is None:
+                return download_image_features(item.image_urls[0])
+            return download_image_features(item.image_urls[0], cache_dir=cache_dir)
+
+        from app.vision.image_download import THUMBNAIL_CONCURRENCY
+
+        with ThreadPoolExecutor(max_workers=THUMBNAIL_CONCURRENCY) as executor:
+            features_by_candidate = list(executor.map(fetch_feature, candidates))
+        for item, downloaded_feature in zip(candidates, features_by_candidate):
             public_score = item.final_score
             pair_audit: list[dict[str, Any]] = []
             candidate_features: list[tuple[str, ImageFeatures]] = []
             image_failures: list[dict[str, str]] = []
             # 搜索阶段每个候选只比较一张卡片首图，避免为了排序扩大下载与请求量。
             for url in item.image_urls[:1]:
-                feature = download_image_features(url)
+                feature = downloaded_feature
                 if feature is None:
                     image_failures.append({"url": url, "reason": "download_or_feature_failed"})
                 else:

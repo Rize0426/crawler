@@ -31,6 +31,7 @@ from app.worker import actors, dispatch
 def response(payload: bytes) -> MagicMock:
     result = MagicMock()
     result.__enter__.return_value.read.return_value = payload
+    result.__enter__.return_value.read1.side_effect = [payload, b""]
     return result
 
 

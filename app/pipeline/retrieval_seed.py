@@ -111,9 +111,24 @@ def _fingerprint(context: PipelineContext, route: ProductSourceRoute) -> str:
     digest.update(RETRIEVAL_SEED_VERSION.encode("utf-8"))
     digest.update(route.source.value.encode("utf-8"))
     digest.update(route.language.value.encode("utf-8"))
-    for path in (context.seed_listing_path, getattr(context, "product_draft_path", None)):
-        if path and path.is_file():
-            digest.update(path.read_bytes())
+    if context.seed_listing_path.is_file():
+        digest.update(context.seed_listing_path.read_bytes())
+    draft = _load_draft(getattr(context, "product_draft_path", None))
+    if draft is not None:
+        # Runtime status, timestamps and generated assets change between stages.
+        # Only fields consumed by this resolver determine the retrieval identity.
+        form_keys = {
+            route.search_keyword_field, route.exact_queries_field, route.title_field,
+            "title_en", "title_zh", "attributes", "description_zh", "vision_source_description",
+        }
+        evidence = {
+            "title": draft.title.value,
+            "core_keyword": draft.core_keyword.value,
+            "english_title": draft.listing.english_title.value,
+            "search_terms": draft.listing.search_terms.value,
+            "form_data": {key: draft.form_data.get(key) for key in sorted(form_keys)},
+        }
+        digest.update(json.dumps(evidence, ensure_ascii=False, sort_keys=True).encode("utf-8"))
     return digest.hexdigest()
 
 

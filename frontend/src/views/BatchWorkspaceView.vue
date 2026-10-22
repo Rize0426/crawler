@@ -66,6 +66,8 @@ const deletingAssetId = ref('')
 const assetInput = ref<HTMLInputElement | null>(null)
 const assetUploadTarget = ref<{ productId: string; role: string } | null>(null)
 let eventSource: EventSource | null = null
+let eventReconnectTimer: ReturnType<typeof setTimeout> | undefined
+let disposed = false
 
 function cloneDraft(product: ProductDraft): ProductDraft {
   // Vue Query 返回的响应可能被包装为 Proxy，JSON 契约克隆可避免 structuredClone 的 DataCloneError。
@@ -98,15 +100,18 @@ const generatedImages = useQuery({
   queryKey: computed(() => ['generated-images', batchId.value]),
   queryFn: () => api.listGeneratedImages(batchId.value),
   enabled: hasBatchId,
-  refetchInterval: (query) => {
-    const payload = query.state.data as { products?: GeneratedImageProduct[] } | undefined
-    return ['queued', 'running'].includes(batch.data.value?.status ?? '')
-      || payload?.products?.some((product) => product.slots.some((slot) => (
-        ['queued', 'waiting_slot', 'running', 'review_pending'].includes(slot.task_status ?? 'pending')
-        || ['awaiting_subject_review', 'subject_reviewing', 'subject_review_retry_wait', 'subject_retry_queued'].includes(slot.progress?.state ?? '')
-      )))
-      ? 2500 : false
-  },
+  refetchInterval: computed(() => {
+    const batchActive = ['queued', 'running'].includes(batch.data.value?.status ?? '')
+    return (query: { state: { data: unknown } }) => {
+      const payload = query.state.data as { products?: GeneratedImageProduct[] } | undefined
+      return batchActive
+        || payload?.products?.some((product) => product.slots.some((slot) => (
+          ['queued', 'waiting_slot', 'running', 'review_pending'].includes(slot.task_status ?? 'pending')
+          || ['awaiting_subject_review', 'subject_reviewing', 'subject_review_retry_wait', 'subject_retry_queued'].includes(slot.progress?.state ?? '')
+        )))
+        ? 2500 : false
+    }
+  }),
 })
 const importJobs = useQuery({
   queryKey: computed(() => ['imports', batchId.value]),
@@ -345,6 +350,22 @@ watch(products, (items) => {
   if (!items.length) return
   if (!items.some((item) => item.id === store.selectedProductId)) store.selectedProductId = items[0].id
 }, { immediate: true })
+
+watch(() => products.value.map((item) => item.id).join(','), () => {
+  void queryClient.invalidateQueries({ queryKey: ['generated-images', batchId.value] })
+})
+
+watch(() => batch.data.value?.status, () => {
+  void refreshResults()
+})
+
+watch([batchId, () => store.activeTab], () => {
+  clearTimeout(eventReconnectTimer)
+  eventSource?.close()
+  eventSource = null
+  if (['progress', 'results'].includes(store.activeTab)) connectEvents()
+  if (store.activeTab === 'results') void refreshResults()
+})
 
 watch(selected, (product) => {
   // 同版本轮询以及图片操作后的刷新不能覆盖尚未保存的表单修改。
@@ -659,8 +680,8 @@ async function confirmAndRun() {
     for (const product of products.value.filter((item) => item.status === 'draft')) await api.confirmProduct(product.id)
     await api.runBatch(batchId.value)
     await batch.refetch()
+    await refreshResults()
     store.activeTab = 'progress'
-    connectEvents()
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '运行失败')
   } finally {
@@ -668,7 +689,16 @@ async function confirmAndRun() {
   }
 }
 
+async function refreshResults() {
+  const id = batchId.value
+  if (!id.trim()) return
+  await Promise.all(['generated-images', 'artifacts', 'blockers'].map((key) => (
+    queryClient.invalidateQueries({ queryKey: [key, id] })
+  )))
+}
+
 function connectEvents() {
+  if (disposed) return
   const id = batchId.value.trim()
   if (!id) {
     eventSource?.close()
@@ -679,15 +709,19 @@ function connectEvents() {
   const source = new EventSource(`/api/v1/batches/${encodeURIComponent(id)}/events`)
   eventSource = source
   source.addEventListener('batch', async () => {
-    await queryClient.invalidateQueries({ queryKey: ['batch', batchId.value] })
+    if (eventSource !== source || batchId.value !== id) return
+    await queryClient.invalidateQueries({ queryKey: ['batch', id] })
   })
   source.onerror = async () => {
     source.close()
     if (eventSource !== source || batchId.value !== id) return
     eventSource = null
     await batch.refetch()
-    window.setTimeout(() => {
-      if (batchId.value === id && store.activeTab === 'progress') connectEvents()
+    if (disposed || eventSource !== null || batchId.value !== id
+      || !['progress', 'results'].includes(store.activeTab)
+      || (!executionActive.value && ['completed', 'completed_with_blockers', 'failed', 'cancelled'].includes(batch.data.value?.status ?? ''))) return
+    eventReconnectTimer = setTimeout(() => {
+      if (batchId.value === id && ['progress', 'results'].includes(store.activeTab)) connectEvents()
     }, 2500)
   }
 }
@@ -793,7 +827,9 @@ async function copyGeneratedUrl(image: GeneratedImage) {
 }
 
 onBeforeUnmount(() => {
+  disposed = true
   eventSource?.close()
+  clearTimeout(eventReconnectTimer)
   clearInterval(imageProgressTimer)
 })
 </script>
@@ -814,7 +850,7 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <el-tabs v-model="store.activeTab" class="workspace-tabs" @tab-change="(name: string | number) => name === 'progress' && connectEvents()">
+    <el-tabs v-model="store.activeTab" class="workspace-tabs">
       <el-tab-pane label="批次审核" name="review">
         <el-alert :title="`${templateLabel}：${templateRules}。视觉服务仅提取原文；与模板目标语言不一致的商品信息由模板适配器转换后填表，并保留原文供审核。`" type="info" show-icon :closable="false" />
         <el-alert v-if="validationIssues.length" :title="`还有 ${validationIssues.length} 个运行阻塞项`" type="warning" show-icon @close="validationIssues = []">

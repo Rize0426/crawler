@@ -124,7 +124,7 @@ class SingleImageGenerationTests(unittest.TestCase):
                     es_url="http://example.test/ecom_amazon",
                 )
             self.assertEqual(source, "local_browser")
-            self.assertEqual(audits, [search_audit, detail_audit])
+            self.assertEqual(audits, [search_audit])
 
     def test_empty_collection_error_names_selected_store(self) -> None:
         """不同语言的数据源为空时，错误应显示实际商店名称而非旧的泛化描述。"""
@@ -559,10 +559,10 @@ class SingleImageGenerationTests(unittest.TestCase):
             visual_image = root / "visual-first.jpg"
             Image.new("RGB", (64, 64), "gray").save(input_image)
             for path, horizontal in ((first_image, False), (visual_image, True)):
-                candidate_image = Image.new("RGB", (64, 64), "black")
-                for x in range(64):
-                    for y in range(64):
-                        is_white = y >= 32 if horizontal else x >= 32
+                candidate_image = Image.new("RGB", (320, 320), "black")
+                for x in range(320):
+                    for y in range(320):
+                        is_white = y >= 160 if horizontal else x >= 160
                         if is_white:
                             candidate_image.putpixel((x, y), (255, 255, 255))
                 candidate_image.save(path)
@@ -637,7 +637,7 @@ class SingleImageGenerationTests(unittest.TestCase):
             paths = {}
             for candidate, color in ((unrelated, "black"), (matching, "yellow")):
                 path = root / f"{candidate['id']}.jpg"
-                Image.new("RGB", (64, 64), color).save(path)
+                Image.new("RGB", (320, 320), color).save(path)
                 paths[candidate["id"]] = path
 
             def fake_download(candidate, _destination, _source):
@@ -696,7 +696,7 @@ class SingleImageGenerationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             image = root / "image.jpg"
-            Image.new("RGB", (64, 64), "black").save(image)
+            Image.new("RGB", (320, 320), "black").save(image)
 
             def fake_download(*_args):
                 return {

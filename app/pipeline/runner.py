@@ -238,16 +238,22 @@ def run(args: argparse.Namespace, context: PipelineContext | None = None) -> int
     save_json(output_dir / "ecom_query_audit.json", ecom_query_audit)
     save_json(output_dir / "all_candidates.json", es_raw)
 
-    browser_used = needs_browser_fallback(len(dedupe_products(es_relevant)))
+    from app.pipeline.search import MIN_BROWSER_CANDIDATES
+
+    browser_used = needs_browser_fallback(
+        sum(bool(normalize_product(item).image_urls) for item in dedupe_products(es_relevant)),
+        minimum=MIN_BROWSER_CANDIDATES,
+    )
     browser_audits: list[dict[str, Any]] = []
     browser_relevant: list[dict[str, Any]] = []
     browser_source_raw: list[dict[str, Any]] = []
     source_adapter = None
     if browser_used and route.source == ProductSourceKind.AMAZON and not args.offline:
-        print("[2/8] Amazon 内网不足 10 条，自动启动本机浏览器搜索", flush=True)
+        print("[2/8] Amazon 有图候选不足，启动浏览器补充", flush=True)
         try:
             browser_raw, search_audit = run_browser_collection(
-                output_dir, browser_queries, details=0, pages=browser_pages, headed=args.headed
+                output_dir, browser_queries, details=0, pages=browser_pages, headed=args.headed,
+                eligibility={**retrieval_intent.__dict__, "language": retrieval_intent.language.value},
             )
             browser_audits.append(search_audit)
             browser_source_raw.extend(browser_raw)
@@ -292,6 +298,7 @@ def run(args: argparse.Namespace, context: PipelineContext | None = None) -> int
         sample_images,
         use_visuals=not args.skip_visuals and not args.offline,
         language=language,
+        cache_dir=output_dir / ".reference_image_cache",
     )
     top_products = ranked[:TOP_PRODUCT_COUNT]
     raw_by_key = {str(item.get("id") or item.get("asin") or ""): item for item in combined_raw}
@@ -313,34 +320,6 @@ def run(args: argparse.Namespace, context: PipelineContext | None = None) -> int
         if len(reference_candidate_pool) >= TOP_PRODUCT_COUNT:
             break
 
-    detail_budget_audit = DetailNavigationBudget(limit=1).audit()
-    if reference_candidate_pool and not args.offline:
-        selected = reference_candidate_pool[0]
-        enriched, detail_audit, detail_budget_audit, detail_error = enrich_top1_details(
-            selected,
-            source=route.source,
-            output_dir=output_dir,
-            queries=browser_queries,
-            headed=args.headed,
-            adapter=source_adapter,
-        )
-        for field in (
-            "_public_rank_score", "_retrieval_score", "final_score",
-            "image_similarity", "image_similarity_audit",
-        ):
-            enriched[field] = selected.get(field)
-        reference_candidate_pool[0] = enriched
-        selected_key = canonical_key(selected)
-        combined_raw = [enriched if canonical_key(item) == selected_key else item for item in combined_raw]
-        all_raw = [enriched if canonical_key(item) == selected_key else item for item in all_raw]
-        save_json(output_dir / "relevant_candidates.json", combined_raw)
-        save_json(output_dir / "all_candidates.json", all_raw)
-        if detail_audit is not None:
-            browser_audits.append(detail_audit)
-        if detail_error:
-            issues.append({"stage": "detail_enrichment", "error": detail_error})
-
-    save_json(output_dir / "detail_navigation_audit.json", detail_budget_audit)
     save_json(output_dir / "browser_audits.json", browser_audits)
     # 生图前由共享视觉语义服务在 Top10 中重新确认 Top1，不能只传公开排名首项。
     save_json(output_dir / "reference_candidate_pool.json", reference_candidate_pool[:TOP_PRODUCT_COUNT])

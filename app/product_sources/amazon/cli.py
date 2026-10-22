@@ -23,6 +23,7 @@ def run_browser_collection(
     details: int = 0,
     pages: int = 1,
     headed: bool = False,
+    eligibility: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """以子进程运行本机浏览器采集器，并读取商品和审计结果。"""
 
@@ -47,13 +48,27 @@ def run_browser_collection(
         command.extend(["--products-in", str(products_in)])
     if headed:
         command.append("--headed")
-    completed = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=1200)
-    audit: dict[str, Any] = {
-        "returncode": completed.returncode,
-        "stdout": completed.stdout[-3000:],
-        "stderr": completed.stderr[-3000:],
-    }
+    if eligibility is not None and products_in is None:
+        from app.io_utils import save_json
+
+        eligibility_path = output_dir / "browser_search_eligibility.json"
+        save_json(eligibility_path, eligibility)
+        command.extend(["--eligibility-in", str(eligibility_path)])
+    # Only checkpoints from this invocation may be recovered after a child timeout.
+    products_path.unlink(missing_ok=True)
+    issues_path.unlink(missing_ok=True)
+    try:
+        completed = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=150 if products_in is None else 90)
+        audit: dict[str, Any] = {
+            "returncode": completed.returncode,
+            "stdout": completed.stdout[-3000:],
+            "stderr": completed.stderr[-3000:],
+        }
+    except subprocess.TimeoutExpired:
+        audit = {"returncode": -1, "subprocess_timeout": True}
     if issues_path.exists():
         audit.update(json.loads(issues_path.read_text(encoding="utf-8-sig")))
+    if audit.get("subprocess_timeout"):
+        audit["stop_reason"] = "subprocess_time_budget_reached"
     records = json.loads(products_path.read_text(encoding="utf-8-sig")) if products_path.exists() else []
     return records, audit

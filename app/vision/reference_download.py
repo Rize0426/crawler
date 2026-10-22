@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from http.client import IncompleteRead, RemoteDisconnected
 from pathlib import Path
@@ -17,10 +18,14 @@ from app.io_utils import save_json
 from app.product_sources import ProductSourceKind, TOP_PRODUCT_COUNT, default_adapters
 from app.product_utils import normalize_product
 from app.vision.contracts import ExternalReferenceUnavailable
+from app.io_utils import atomic_output_path
+from app.vision.image_download import (
+    THUMBNAIL_CONCURRENCY, cached_image_payload, image_download_slot,
+)
 
 
 REFERENCE_COUNT = 3
-MAX_REFERENCE_CANDIDATES = 12
+MAX_THUMBNAIL_URLS = 3
 PUBLIC_RANK_WEIGHT = 0.20
 VISUAL_SIMILARITY_WEIGHT = 0.10
 SEMANTIC_SIMILARITY_WEIGHT = 0.70
@@ -96,26 +101,51 @@ def select_top_candidate_by_thumbnail(
     rank_normalized = [min(1.0, max(0.0, score)) for score in public_scores]
 
     downloader = download_one or download_single_reference_candidate
-    score_records: list[dict[str, Any]] = []
-    for index, (candidate, public_score, normalized_score) in enumerate(
-        zip(ranked_candidates, public_scores, rank_normalized), 1,
-    ):
-        # 复制候选并只保留首张搜索卡片图，确保每件商品至多产生一次缩略图请求。
-        thumbnail_candidate = _thumbnail_only_candidate(candidate)
-        if normalize_product(thumbnail_candidate).image_urls:
-            audit = downloader(
-                thumbnail_candidate,
-                destination / f"candidate_{index:02d}",
-                ProductSourceKind(source),
-            )
-        else:
-            audit = {
-                "candidate_url_count": 0,
-                "downloaded": [],
-                "accepted": [],
-                "failures": [{"error": "搜索卡片没有缩略图"}],
-            }
+    for candidate in ranked_candidates:
+        candidate["_reference_image_cache"] = str((destination.parent / ".reference_image_cache").resolve())
+    def download_thumbnail(entry: tuple[int, dict[str, Any]]) -> dict[str, Any]:
+        index, candidate = entry
+        audit: dict[str, Any] = {
+            "candidate_url_count": 0, "downloaded": [], "accepted": [], "failures": [],
+        }
+        urls = list(dict.fromkeys(normalize_product(candidate).image_urls))[:MAX_THUMBNAIL_URLS]
+        for url in urls:
+            thumbnail_candidate = _thumbnail_only_candidate({
+                **candidate, "designExtension": {"design_pictures": [url]},
+            })
+            try:
+                attempt_audit = downloader(
+                    thumbnail_candidate,
+                    destination / f"candidate_{index:02d}",
+                    ProductSourceKind(source),
+                )
+            except Exception as error:
+                attempt_audit = {"downloaded": [], "accepted": [], "failures": [{"error": str(error)[:300]}]}
+            audit["candidate_url_count"] += 1
+            audit["failures"].extend(attempt_audit.get("failures", []))
+            for value in attempt_audit.get("downloaded", []):
+                try:
+                    with Image.open(value) as image:
+                        image.load()
+                        if min(image.size) < 280:
+                            raise ValueError("候选参考图尺寸不足 280 像素")
+                    audit["downloaded"].append(value)
+                    audit["accepted"].extend(attempt_audit.get("accepted", []))
+                    return audit
+                except (OSError, ValueError, SyntaxError) as error:
+                    audit["failures"].append({"file": str(value), "error": str(error)[:300]})
+        if not urls:
+            audit["failures"].append({"error": "搜索卡片没有缩略图"})
+        return audit
 
+    with ThreadPoolExecutor(max_workers=THUMBNAIL_CONCURRENCY) as executor:
+        thumbnail_audits = list(executor.map(
+            download_thumbnail, enumerate(ranked_candidates, 1),
+        ))
+    score_records: list[dict[str, Any]] = []
+    for index, (candidate, public_score, normalized_score, audit) in enumerate(
+        zip(ranked_candidates, public_scores, rank_normalized, thumbnail_audits), 1,
+    ):
         visual_score: dict[str, Any] | None = None
         thumbnail_file = ""
         downloaded = audit.get("downloaded", [])
@@ -166,6 +196,8 @@ def select_top_candidate_by_thumbnail(
             "candidate_limit": TOP_PRODUCT_COUNT,
             "candidate_count": len(ranked_candidates),
             "thumbnail_limit_per_candidate": 1,
+            "thumbnail_url_attempt_limit": MAX_THUMBNAIL_URLS,
+            "thumbnail_download_concurrency": THUMBNAIL_CONCURRENCY,
             "score_weights": _selection_score_weights(mode),
             "top1_candidate_id": candidate_key(selected_candidate) if selected_candidate else None,
             "top1_composite_score": selected_record.get("composite_score") if selected_record else None,
@@ -198,6 +230,10 @@ def select_top_candidate_by_thumbnail(
                 "candidate_id": item["candidate_id"],
                 "candidate_title": item["candidate_title"],
                 "candidate_categories": item["candidate"].get("categories", []),
+                "candidate_description": str(
+                    item["candidate"].get("summary") or item["candidate"].get("bullet_text")
+                    or item["candidate"].get("description") or ""
+                )[:1800],
                 "thumbnail_file": item["thumbnail_file"],
             }
             for item in score_records
@@ -270,7 +306,17 @@ def select_top_candidate_by_thumbnail(
             # 召回池可能只有近似品，不能因严格门槛把整个 Top10 变成空集。
             # 只在每个候选都已完成语义复核后启用降级，并把风险写入审计，
             # 让后续生图知道这是“最佳可用”而非严格同品类参考。
-            fallback = [item for item in score_records if item.get("semantic_review")]
+            fallback = [
+                item for item in score_records
+                if item.get("semantic_review") and item["thumbnail_file"]
+            ]
+            non_conflicting = [
+                item for item in fallback if not item["semantic_review"].get("hard_conflict")
+            ]
+            usable = [
+                item for item in non_conflicting if item["semantic_review"].get("reference_usable")
+            ]
+            fallback = usable or non_conflicting or fallback
             if not fallback:
                 save_selection_audit(
                     selection_mode,
@@ -298,7 +344,9 @@ def select_top_candidate_by_thumbnail(
             eligible = fallback
     else:
         selection_mode = "thumbnail_visual_40_60" if input_features and visually_scored else "public_rank_fallback"
-        eligible = visually_scored if selection_mode == "thumbnail_visual_40_60" else score_records
+        eligible = visually_scored if selection_mode == "thumbnail_visual_40_60" else [
+            item for item in score_records if item["thumbnail_file"]
+        ]
         for item in score_records:
             visual = item["visual_score"]
             item["semantic_review"] = None
@@ -309,6 +357,10 @@ def select_top_candidate_by_thumbnail(
                 if selection_mode == "thumbnail_visual_40_60" and isinstance(visual, dict)
                 else item["public_rank_normalized"]
             )
+    eligible = [item for item in eligible if item["thumbnail_file"]]
+    if not eligible:
+        save_selection_audit(selection_mode, error="没有已下载的可用商品参考图")
+        raise ExternalReferenceUnavailable("候选商品没有已下载的可用参考图")
     eligible.sort(key=lambda item: item["composite_score"], reverse=True)
     selected_record = eligible[0]
     selected = selected_record["candidate"]
@@ -317,11 +369,21 @@ def select_top_candidate_by_thumbnail(
     selected["_reference_visual_score"] = selected_record["visual_score"]
     selected["_reference_semantic_review"] = selected_record.get("semantic_review")
     selected["_top1_selection_mode"] = selection_mode
+    selected["_reference_verified_image"] = {
+        "file": selected_record["thumbnail_file"],
+        "candidate_id": candidate_key(selected),
+        "semantic_gate_passed": bool((selected_record.get("semantic_gate") or {}).get("passed")),
+        "url": next((
+            record.get("url")
+            for record in selected_record["thumbnail_audit"].get("accepted", [])
+            if record.get("file") and Path(record["file"]).resolve() == Path(selected_record["thumbnail_file"]).resolve()
+        ), normalize_product(selected).image_urls[0] if normalize_product(selected).image_urls else ""),
+    }
     selected["_reference_fallback_reason"] = (
         "在候选池内以主体语义 70%、检索证据 20%、低层视觉 10% 选择 Top1"
         if selection_mode == "thumbnail_semantic_70_retrieval_20_visual_10"
         else (
-            "严格语义门槛无候选，已从复核完成的 Top10 以最高综合分选择最佳可用 Top1；请关注降级审计"
+            "候选均未达到绝对匹配门槛，已按硬冲突、参考可用性和综合分相对择优 Top1"
             if selection_mode == "thumbnail_semantic_best_available_degraded"
             else (
                 "未配置语义复核，按检索证据 40%、低层视觉 60% 选择 Top1"
@@ -342,12 +404,100 @@ def download_reference_candidates(
     source: ProductSourceKind | str = ProductSourceKind.AMAZON,
     input_images: list[Path] | None = None,
     download_one: Callable[[dict[str, Any], Path, ProductSourceKind], dict[str, Any]] | None = None,
+    supplement_reviewer: Callable[[list[Path]], dict[str, Any]] | None = None,
 ) -> list[Path]:
     """只下载已选 Top1 的参考图，不从备用候选补图或跨商品拼图。"""
 
     source_kind = ProductSourceKind(source)
     downloader = download_one or download_single_reference_candidate
-    audit = downloader(raw_top, destination, source_kind)
+    try:
+        audit = downloader(raw_top, destination, source_kind)
+    except Exception as error:
+        audit = {"downloaded": [], "accepted": [], "failures": [{"error": str(error)[:300]}]}
+    verified = raw_top.get("_reference_verified_image") or {}
+    if supplement_reviewer is not None and verified.get("file"):
+        anchor = Path(verified["file"]).resolve()
+        reviewed_files = {str(anchor)}
+        supplement_audits: list[dict[str, Any]] = []
+        # Retry only rejected gallery entries; keep the reviewed Top1 image throughout.
+        for round_index in range(3):
+            pending = list(dict.fromkeys(
+                Path(value).resolve() for value in audit.get("downloaded", [])
+                if str(Path(value).resolve()) not in reviewed_files
+            ))
+            if not pending:
+                break
+            reviewed_files.update(str(path) for path in pending)
+            try:
+                review = supplement_reviewer(pending)
+                reviews = {int(item["candidate_index"]): item for item in review["candidates"]}
+                approved = {
+                    str(path) for index, path in enumerate(pending, 1)
+                    if reviews.get(index, {}).get("reference_usable") is True
+                    and reviews.get(index, {}).get("same_product_type") is True
+                    and reviews.get(index, {}).get("hard_conflict") is False
+                }
+                supplement_audits.append(review)
+            except Exception as error:
+                approved = set()
+                supplement_audits.append({"error": str(error)[:300]})
+            rejected = {str(path) for path in pending} - approved
+            rejected_records = [
+                item for item in audit.get("accepted", [])
+                if str(Path(item.get("file", "")).resolve()) in rejected
+            ]
+            audit.setdefault("failures", []).extend({
+                **item, "error": "Supplemental image identity not verified",
+            } for item in rejected_records)
+            attempted_urls = {
+                item.get("url") for item in [*audit.get("accepted", []), *audit.get("failures", [])]
+                if item.get("url")
+            }
+            audit["downloaded"] = [
+                value for value in audit.get("downloaded", [])
+                if str(Path(value).resolve()) not in rejected
+            ]
+            audit["accepted"] = [
+                item for item in audit.get("accepted", [])
+                if str(Path(item.get("file", "")).resolve()) not in rejected
+            ]
+            if not rejected or round_index == 2 or "error" in supplement_audits[-1]:
+                break
+            adapter = default_adapters()[source_kind]
+            remaining_urls = [
+                url for url in normalize_product(raw_top).image_urls
+                if adapter.normalize_image_url(url) not in attempted_urls
+                and adapter.normalize_image_url(url) != verified.get("url")
+            ]
+            if not remaining_urls:
+                break
+            repair = {
+                **raw_top, "image_urls": remaining_urls, "images": remaining_urls,
+                "designExtension": {"design_pictures": remaining_urls},
+            }
+            try:
+                extra = downloader(repair, destination / f"repair_{round_index + 1}", source_kind)
+            except Exception as error:
+                audit.setdefault("failures", []).append({"error": str(error)[:300]})
+                break
+            for key in ("downloaded", "accepted", "failures"):
+                audit.setdefault(key, []).extend(extra.get(key, []))
+        audit["supplement_semantic_reviews"] = supplement_audits
+    # A reviewed, downloaded image remains usable even when subsequent CDN requests fail.
+    if verified.get("candidate_id") == candidate_key(raw_top) and verified.get("file"):
+        path = Path(verified["file"])
+        if path.is_file() and str(path.resolve()) not in {
+            str(Path(value).resolve()) for value in audit.get("downloaded", [])
+        }:
+            try:
+                with Image.open(path) as image:
+                    image.load()
+                    if min(image.size) < 280:
+                        raise ValueError("已复核图片尺寸不足")
+                audit.setdefault("downloaded", []).append(str(path.resolve()))
+                audit.setdefault("accepted", []).append(dict(verified))
+            except (OSError, ValueError, SyntaxError):
+                pass
     audit["candidate_index"] = 1
     audit["candidate_id"] = candidate_key(raw_top)
     audit["candidate_title"] = str(raw_top.get("title") or "")
@@ -437,25 +587,45 @@ def _thumbnail_only_candidate(raw: dict[str, Any]) -> dict[str, Any]:
     }
     candidate["image_urls"] = urls
     candidate["images"] = urls
+    candidate.pop("_reference_verified_image", None)
     return candidate
 
 
-def _download_reference_payload(url: str) -> tuple[bytes, int]:
+def _download_reference_payload(url: str, *, budget_seconds: float = 45) -> tuple[bytes, int]:
     """Retry only transient transfer failures; validate the image afterwards."""
 
+    deadline = time.monotonic() + budget_seconds
     for attempt in range(1, 4):
         try:
             request = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "image/*"})
-            with urlopen(request, timeout=30) as response:
-                return response.read(), attempt
+            with image_download_slot(wait_seconds=max(0, min(15, deadline - time.monotonic()))):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Image transfer exceeded its retry budget")
+                with urlopen(request, timeout=min(15, remaining)) as response:
+                    chunks: list[bytes] = []
+                    size = 0
+                    while True:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("Image transfer exceeded its time budget")
+                        chunk = response.read1(64 * 1024)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        if size > 32 * 1024 * 1024:
+                            raise ValueError("Reference image exceeds 32 MiB")
+                        chunks.append(chunk)
+                    return b"".join(chunks), attempt
         except HTTPError as error:
             if attempt == 3 or not (error.code == 429 or 500 <= error.code < 600):
                 raise
-            delay = _retry_delay(error.headers.get("Retry-After", ""), 2 ** attempt)
+            delay = min(15, _retry_delay(error.headers.get("Retry-After", ""), 2 ** attempt))
         except (URLError, TimeoutError, OSError, IncompleteRead, RemoteDisconnected):
             if attempt == 3:
                 raise
             delay = 2 ** attempt
+        if time.monotonic() + delay >= deadline:
+            raise TimeoutError("Image transfer exhausted its retry budget")
         time.sleep(delay)
     raise AssertionError("unreachable")
 
@@ -473,12 +643,44 @@ def download_single_reference_candidate(
     signatures: list[int] = []
     failures: list[dict[str, Any]] = []
     accepted: list[dict[str, Any]] = []
+    cache_dir = Path(raw_top["_reference_image_cache"]) if raw_top.get("_reference_image_cache") else destination / ".payload_cache"
+    verified = raw_top.get("_reference_verified_image") or {}
+    verified_url = ""
+    if verified.get("candidate_id") == candidate_key(raw_top) and verified.get("file") and verified.get("url"):
+        try:
+            path = Path(verified["file"]).resolve()
+            with Image.open(path) as image:
+                image.load()
+                width, height = image.size
+                if min(width, height) < 280:
+                    raise ValueError("已复核参考图尺寸不足")
+                signatures.append(average_hash(image.convert("RGB")))
+            downloaded.append(path)
+            verified_url = str(verified["url"])
+            accepted.append({
+                "url": verified_url, "file": str(path), "width": width,
+                "height": height, "attempts": 0, "cache_hit": True,
+            })
+        except (OSError, ValueError, SyntaxError):
+            pass
+    deadline = time.monotonic() + (30 if downloaded else 90)
+    consecutive_failures = 0
     for index, url in enumerate(urls, 1):
-        if len(downloaded) >= MAX_REFERENCE_CANDIDATES:
+        if len(downloaded) >= REFERENCE_COUNT:
+            break
+        if url == verified_url:
+            continue
+        if time.monotonic() >= deadline:
+            failures.append({"url": url, "error": "参考图库补充已达到时间预算"})
             break
         target = destination / f"candidate_{index:02d}.jpg"
         try:
-            payload, attempts = _download_reference_payload(url)
+            def fetch_payload(value: str) -> tuple[bytes, int]:
+                return _download_reference_payload(
+                    value, budget_seconds=max(0, min(45, deadline - time.monotonic())),
+                )
+
+            payload, attempts, cache_hit = cached_image_payload(url, cache_dir, fetch_payload)
             with Image.open(BytesIO(payload)) as source:
                 image = ImageOps.exif_transpose(source).convert("RGB")
                 width, height = image.size
@@ -488,13 +690,18 @@ def download_single_reference_candidate(
                 if any((signature ^ previous).bit_count() <= 4 for previous in signatures):
                     failures.append({"url": url, "error": "视觉重复图片", "width": width, "height": height})
                     continue
-                image.save(target, format="JPEG", quality=94)
+                with atomic_output_path(target) as temporary:
+                    image.save(temporary, format="JPEG", quality=94)
             signatures.append(signature)
             downloaded.append(target)
-            accepted.append({"url": url, "file": str(target.resolve()), "width": width, "height": height, "attempts": attempts})
+            accepted.append({"url": url, "file": str(target.resolve()), "width": width, "height": height, "attempts": attempts, "cache_hit": cache_hit})
+            consecutive_failures = 0
         except Exception as error:
             target.unlink(missing_ok=True)
             failures.append({"url": url, "error": str(error)[:300]})
+            consecutive_failures += 1
+            if downloaded and consecutive_failures >= 2:
+                break
     return {
         "candidate_url_count": len(urls),
         "downloaded": [str(path.resolve()) for path in downloaded],

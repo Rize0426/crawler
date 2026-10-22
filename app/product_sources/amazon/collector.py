@@ -10,6 +10,7 @@ import shutil
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Callable
 from urllib.parse import quote_plus
 
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
@@ -24,6 +25,8 @@ from app.product_sources.contracts import (
 
 from app.paths import ROOT
 SEARCH_RESULTS_PER_PAGE = 5
+SEARCH_TIME_BUDGET_SECONDS = 90
+NAVIGATION_TIMEOUT_MS = 20000
 
 
 def find_chrome() -> str | None:
@@ -229,7 +232,7 @@ def enrich_detail(page, product: dict, issues: list[dict], snapshot_dir: Path | 
         issues.append({"stage": "detail", "asin": asin, "issue": "missing_url"})
         return False
     try:
-        page.goto(product["url"], wait_until="domcontentloaded", timeout=45000)
+        page.goto(product["url"], wait_until="domcontentloaded", timeout=NAVIGATION_TIMEOUT_MS)
         if "captcha" in page.url.lower() or "robot" in page.title().lower():
             product["detail_status"] = "captcha_or_robot_page"
             issues.append({"stage": "detail", "asin": asin, "issue": "captcha_or_robot_page"})
@@ -312,6 +315,8 @@ def collect_amazon(
     save_html: bool,
     delay_ms: int,
     products: list[dict] | None = None,
+    candidate_filter: Callable[[dict], bool] | None = None,
+    checkpoint: Callable[[list[dict], dict], None] | None = None,
 ) -> tuple[list[dict], dict]:
     """Collect search results or enrich a caller-provided candidate list."""
 
@@ -322,6 +327,9 @@ def collect_amazon(
     }
     issues: list[dict] = []
     started = datetime.now().astimezone()
+    started_clock = time.monotonic()
+    page_audits: list[dict] = []
+    consecutive_failures = 0
     requested_page_count = len(queries) * pages if products is None else 0
     attempted_page_count = 0
     stop_reason = "detail_only" if products is not None else "search_completed"
@@ -329,7 +337,7 @@ def collect_amazon(
     detail_attempted_products: list[dict] = []
     chrome_path = find_chrome()
     with sync_playwright() as playwright:
-        launch_options = {"headless": not headed}
+        launch_options = {"headless": not headed, "timeout": 15000}
         if chrome_path:
             launch_options["executable_path"] = chrome_path
         browser = playwright.chromium.launch(**launch_options)
@@ -339,25 +347,34 @@ def collect_amazon(
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
         )
         page = context.new_page()
+        context.set_default_timeout(5000)
         if products is None:
             search_stopped = False
             # 先覆盖不同关键词的第一页，再进入深页，减少单关键词连续翻页。
             for page_number in range(1, pages + 1):
                 for query in queries:
+                    remaining = SEARCH_TIME_BUDGET_SECONDS - (time.monotonic() - started_clock)
+                    if remaining <= 0:
+                        stop_reason = "search_time_budget_reached"
+                        search_stopped = True
+                        break
                     if attempted_page_count >= MAX_SEARCH_PAGE_REQUESTS:
                         stop_reason = "search_page_limit_reached"
                         search_stopped = True
                         break
                     attempted_page_count += 1
                     url = "https://www.amazon.com/s?k=" + quote_plus(query) + (f"&page={page_number}" if page_number > 1 else "")
+                    page_started = time.monotonic()
+                    page_audit = {"query": query, "page": page_number, "status": "success"}
                     try:
-                        page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                        page.goto(url, wait_until="domcontentloaded", timeout=min(NAVIGATION_TIMEOUT_MS, max(1, int(remaining * 1000))))
                         if "captcha" in page.url.lower() or "robot" in page.title().lower():
                             issues.append({"stage": "search", "query": query, "page": page_number, "issue": "captcha_or_robot_page"})
                             stop_reason = "access_gate"
                             search_stopped = True
                             break
-                        found = parse_search_page(page, query, page_number)[:SEARCH_RESULTS_PER_PAGE]
+                        found = parse_search_page(page, query, page_number)[:50 if candidate_filter else SEARCH_RESULTS_PER_PAGE]
+                        consecutive_failures = 0
                         if not found:
                             issues.append({"stage": "search", "query": query, "page": page_number, "issue": "no_products"})
                         for item in found:
@@ -365,19 +382,52 @@ def collect_amazon(
                                 merge_candidate(products_by_asin[item["id"]], item)
                             else:
                                 products_by_asin[item["id"]] = item
-                            if len(products_by_asin) >= TOP_PRODUCT_COUNT:
+                            if candidate_filter:
+                                from app.pipeline.search import canonical_key
+                                from app.product_utils import normalize_product
+
+                                usable_count = len({
+                                    canonical_key(record)
+                                    for record in products_by_asin.values()
+                                    if candidate_filter(record) and normalize_product(record).image_urls
+                                })
+                            else:
+                                usable_count = len(products_by_asin)
+                            if usable_count >= TOP_PRODUCT_COUNT:
                                 stop_reason = "candidate_limit_reached"
                                 search_stopped = True
                                 break
                     except Exception as error:
+                        page_audit["status"] = "failed"
+                        page_audit["error"] = str(error)[:500]
                         issues.append({"stage": "search", "query": query, "page": page_number, "issue": str(error)[:500]})
+                        consecutive_failures += 1
+                        if consecutive_failures >= 2:
+                            stop_reason = "consecutive_navigation_failures"
+                            search_stopped = True
+                        else:
+                            # A failed navigation can keep replacing the document; isolate the next attempt.
+                            page.close(run_before_unload=False)
+                            page = context.new_page()
+                    finally:
+                        page_audit["elapsed_seconds"] = round(time.monotonic() - page_started, 3)
+                        page_audits.append(page_audit)
+                        if checkpoint is not None:
+                            checkpoint(list(products_by_asin.values()), {
+                                "started_at": started.isoformat(),
+                                "finished_at": datetime.now().astimezone().isoformat(),
+                                "mode": "search", "queries": queries,
+                                "attempted_page_count": attempted_page_count,
+                                "stop_reason": stop_reason,
+                                "page_audits": page_audits, "issues": issues,
+                            })
                     if search_stopped:
                         break
                     time.sleep(delay_ms / 1000)
                 if search_stopped:
                     break
         collected = list(products_by_asin.values())
-        detail_page = context.new_page()
+        detail_page = context.new_page() if detail_requested else None
         snapshots = ROOT / "output/browser-capture/html" if save_html else None
         detail_targets = collected[: min(detail_requested, MAX_DETAIL_ENRICHMENT_COUNT, len(collected))]
         detail_succeeded = 0
@@ -416,6 +466,8 @@ def collect_amazon(
             detail_attempted_products if products is not None or detail_requested else None,
         ),
         "issues": issues,
+        "page_audits": page_audits,
+        "time_budget_seconds": SEARCH_TIME_BUDGET_SECONDS,
     }
     return collected, audit
 
@@ -433,6 +485,7 @@ def main() -> int:
     parser.add_argument("--headed", action="store_true")
     parser.add_argument("--save-html", action="store_true")
     parser.add_argument("--delay-ms", type=int, default=500)
+    parser.add_argument("--eligibility-in", default="")
     args = parser.parse_args()
     source_products = None
     if args.products_in:
@@ -444,6 +497,29 @@ def main() -> int:
             raise SystemExit("--products-in must contain a JSON array")
     if source_products is None and not args.queries:
         parser.error("at least one --query is required when --products-in is not used")
+    candidate_filter = None
+    if args.eligibility_in:
+        from app.vision.candidate_retrieval import RetrievalIntent, candidate_is_eligible
+        from app.pipeline.search import strict_relevance
+
+        eligibility = json.loads(Path(args.eligibility_in).read_text(encoding="utf-8"))
+        seed_is_digital = bool(eligibility.pop("seed_is_digital", False))
+        intent = RetrievalIntent(**eligibility)
+        candidate_filter = lambda item: candidate_is_eligible(
+            item, intent,
+            strict_match=lambda record, query: strict_relevance(
+                record, query, seed_is_digital=seed_is_digital, language=intent.language,
+            ),
+        )
+    out = ROOT / args.out
+    issue_path = ROOT / args.issues
+
+    def checkpoint(records: list[dict], audit: dict) -> None:
+        from app.io_utils import save_json
+
+        save_json(out, records)
+        save_json(issue_path, audit)
+
     products, audit = collect_amazon(
         queries=args.queries or [],
         pages=max(args.pages, 1),
@@ -452,13 +528,12 @@ def main() -> int:
         save_html=args.save_html,
         delay_ms=max(args.delay_ms, 0),
         products=source_products,
+        candidate_filter=candidate_filter,
+        checkpoint=checkpoint,
     )
     out = ROOT / args.out
     issue_path = ROOT / args.issues
-    out.parent.mkdir(parents=True, exist_ok=True)
-    issue_path.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(products, ensure_ascii=False, indent=2), encoding="utf-8")
-    issue_path.write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8")
+    checkpoint(products, audit)
     print(json.dumps({"products": len(products), "detail_attempted": audit["detail_attempted"], "detail_succeeded": audit["detail_succeeded"], "issues": audit["issue_count"], "out": str(out.resolve()), "issues_file": str(issue_path.resolve())}, ensure_ascii=False))
     return 0 if products else 1
 

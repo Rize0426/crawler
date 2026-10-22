@@ -128,6 +128,7 @@ def _merge_enriched_candidates(
             "_reference_composite_score", "_reference_visual_score", "_reference_semantic_review",
             "_top1_selection_mode",
             "_reference_fallback_reason",
+            "_reference_verified_image", "_reference_image_cache",
         ):
             if field in item and field not in updated:
                 updated[field] = item[field]
@@ -422,32 +423,42 @@ def collect_top_product(
             config=config,
             destination=output_dir / "top10_thumbnails",
         )
-    raw_top = _shared_select_top_candidate_by_thumbnail(
-        records,
-        [input_image],
-        output_dir / "top10_thumbnails",
+    from app.vision.reference_service import select_reference_top
+
+    intent = RetrievalIntent.from_description(description, retrieval_language)
+    raw_top = select_reference_top(
+        records, [input_image], output_dir / "top10_thumbnails",
         source=route.source,
-        download_one=_download_single_reference_candidate,
+        intent={**intent.__dict__, "language": intent.language.value},
         semantic_reviewer=semantic_reviewer,
-        require_semantic_review=True,
+        download_one=_download_single_reference_candidate,
+        selector=_shared_select_top_candidate_by_thumbnail,
     )
 
     # 只有最终 Top1 可以访问详情页；任一终态（含启动失败或门禁）都不会在本轮重试。
-    if str(raw_top.get("detail_status") or "not_attempted") == "not_attempted":
+    if (
+        len(set(normalize_product(raw_top).image_urls)) < REFERENCE_COUNT
+        and str(raw_top.get("detail_status") or "not_attempted") == "not_attempted"
+    ):
         detail_input = output_dir / "top1_detail_input.json"
         save_json(detail_input, [raw_top])
-        if route.source == ProductSourceKind.AMAZON:
-            enriched, audit = run_browser_collection(
-                output_dir, queries, products_in=detail_input,
-                details=1, pages=1, headed=headed,
-            )
-        else:
-            adapter = default_adapters()[route.source]
-            detail_result = adapter.enrich_details(ProductDetailRequest(
-                records=(raw_top,), output_dir=output_dir,
-                limit=1, headed=headed,
-            ))
-            enriched, audit = detail_result.records, detail_result.audit
+        try:
+            if route.source == ProductSourceKind.AMAZON:
+                enriched, audit = run_browser_collection(
+                    output_dir, queries, products_in=detail_input,
+                    details=1, pages=1, headed=headed,
+                )
+            else:
+                adapter = default_adapters()[route.source]
+                detail_result = adapter.enrich_details(ProductDetailRequest(
+                    records=(raw_top,), output_dir=output_dir,
+                    limit=1, headed=headed,
+                ))
+                enriched, audit = detail_result.records, detail_result.audit
+        except Exception as error:
+            raw_top["detail_status"] = "error"
+            enriched = []
+            audit = {"operation": "detail", "error": str(error)[:500]}
         audits.append(audit)
         if enriched:
             raw_top = _merge_enriched_candidates([raw_top], enriched)[0]
@@ -495,12 +506,14 @@ def download_reference_candidates(
     *,
     source: ProductSourceKind | str = ProductSourceKind.AMAZON,
     input_images: list[Path] | None = None,
+    supplement_reviewer=None,
 ) -> list[Path]:
     """兼容入口，委托给单图与批次共用的外部参考下载服务。"""
 
     return _shared_download_reference_candidates(
         raw_top, destination, source=source, input_images=input_images,
         download_one=_download_single_reference_candidate,
+        supplement_reviewer=supplement_reviewer,
     )
 
 
@@ -590,8 +603,13 @@ def run_single_image_generation(
     )
 
     print("[3/5] 下载并识图筛选 3 张生图参考图", flush=True)
+    from app.vision.reference_service import reference_supplement_reviewer
+
     candidates = download_reference_candidates(
         raw_top, destination / "reference_candidates", source=route.source, input_images=[input_image],
+        supplement_reviewer=reference_supplement_reviewer(
+            raw_top, [input_image], config, destination / "reference_gallery_review",
+        ),
     )
     # 下载阶段只能读取已选 Top1；重新落盘实际通过校验的同商品参考图。
     selected_top = normalize_product(raw_top)

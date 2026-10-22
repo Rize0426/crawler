@@ -8,12 +8,16 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from PIL import Image
+
 from app.config import image_api_connection
 from app.importers.vision import select_generation_references
 from app.io_utils import save_json
 from app.product_sources import ProductSourceKind, TOP_PRODUCT_COUNT
 from app.product_utils import normalize_product
 from app.vision.contracts import ExternalReferenceUnavailable
+from app.pipeline.detail_enrichment import enrich_top1_details
+from app.product_sources.amazon.cli import run_browser_collection
 from app.vision.candidate_semantics import review_candidate_thumbnails
 from app.vision.reference_download import (
     REFERENCE_COUNT,
@@ -23,7 +27,96 @@ from app.vision.reference_download import (
 )
 
 
-REFERENCE_CACHE_VERSION = "top1-semantic-selection-v2"
+REFERENCE_CACHE_VERSION = "top1-gallery-reviewed-v4"
+
+
+def reference_supplement_reviewer(
+    top: dict[str, Any], input_images: list[Path], config: dict[str, str], destination: Path,
+):
+    """Review gallery content, which may differ from a listing's reviewed main image."""
+    base_url, api_key = image_api_connection(config)
+    if not input_images or not base_url or not api_key:
+        return None
+    round_index = 0
+
+    def review(paths: list[Path]) -> dict[str, Any]:
+        nonlocal round_index
+        round_index += 1
+        return review_candidate_thumbnails(
+            input_images=input_images,
+            candidates=[{
+                "candidate_index": index, "candidate_id": str(top.get("id") or top.get("asin") or ""),
+                "candidate_title": str(top.get("title") or ""),
+                "candidate_categories": top.get("categories", []),
+                "candidate_description": str(top.get("summary") or top.get("description") or "")[:1800],
+                "thumbnail_file": str(path),
+            } for index, path in enumerate(paths, 1)],
+            description=top.get("_retrieval_intent") or {}, config=config,
+            destination=destination / f"round_{round_index}",
+            comparison_mode="reference_gallery",
+        )
+
+    return review
+
+
+def select_reference_top(
+    candidates: list[dict[str, Any]], input_images: list[Path], destination: Path,
+    *, source: ProductSourceKind | str, intent: dict[str, Any],
+    semantic_reviewer, download_one=None, selector=None,
+) -> dict[str, Any]:
+    """Recover failed image sources once, without relaxing candidate comparison."""
+
+    def select(pool):
+        return (selector or select_top_candidate_by_thumbnail)(
+            pool, input_images, destination, source=source,
+            semantic_reviewer=semantic_reviewer,
+            require_semantic_review=bool(input_images),
+            download_one=download_one,
+        )
+
+    try:
+        return select(candidates)
+    except ExternalReferenceUnavailable:
+        # No repeat of a browser search already exhausted during collection.
+        if (
+            ProductSourceKind(source) != ProductSourceKind.AMAZON
+            or (destination.parent / "browser_search_audit.json").exists()
+            or not intent
+            or (input_images and semantic_reviewer is None)
+        ):
+            raise
+        from app.vision.candidate_retrieval import RetrievalIntent, candidate_is_eligible
+        from app.pipeline.search import dedupe_products, strict_relevance
+
+        fields = RetrievalIntent.__dataclass_fields__
+        retrieval_intent = RetrievalIntent(**{key: value for key, value in intent.items() if key in fields})
+        queries = retrieval_intent.queries()[:2]
+        if not queries:
+            raise
+        recovered, audit = run_browser_collection(
+            destination.parent, queries, details=0, pages=2,
+            eligibility={key: value for key, value in intent.items() if key in fields},
+        )
+        save_json(destination.parent / "reference_recovery_audit.json", audit)
+        failed_urls = {
+            str(item.get("id") or item.get("asin") or item.get("url") or ""): set(normalize_product(item).image_urls)
+            for item in candidates
+        }
+        recovered = [
+            item for item in dedupe_products(recovered)
+            if set(normalize_product(item).image_urls) - failed_urls.get(
+                str(item.get("id") or item.get("asin") or item.get("url") or ""), set(),
+            )
+            and candidate_is_eligible(
+                item, retrieval_intent,
+                strict_match=lambda record, query: strict_relevance(
+                    record, query, language=retrieval_intent.language,
+                ),
+            )
+        ]
+        if not recovered:
+            raise
+        return select(recovered[:TOP_PRODUCT_COUNT])
 
 
 def _file_sha256(path: Path) -> str:
@@ -74,12 +167,35 @@ def _cached_references(destination: Path, fingerprint: str) -> list[Path] | None
             return None
         if cache.get("selected_files") != [str(path.resolve()) for path in selected]:
             return None
+        if cache.get("selected_sha256") != [_file_sha256(path) for path in selected]:
+            return None
+        for path in selected:
+            with Image.open(path) as image:
+                image.verify()
         return selected
     except (OSError, TypeError, ValueError):
         return None
 
 
 def ensure_generation_references(
+    *, explicit_paths: list[Path], candidate_file: Path, destination: Path, config: dict[str, str],
+    source: ProductSourceKind | str = ProductSourceKind.AMAZON,
+    input_images: list[Path] | None = None,
+    cancel_check=None,
+) -> list[Path]:
+    from app.generation.rate_limit import product_image_generation_lock
+
+    identity = hashlib.sha256(str(destination.resolve()).encode("utf-8")).hexdigest()
+    with product_image_generation_lock(
+        f"reference-preparation:{identity}", timeout=1800, cancel_check=cancel_check,
+    ):
+        return _ensure_generation_references(
+            explicit_paths=explicit_paths, candidate_file=candidate_file, destination=destination,
+            config=config, source=source, input_images=input_images,
+        )
+
+
+def _ensure_generation_references(
     *, explicit_paths: list[Path], candidate_file: Path, destination: Path, config: dict[str, str],
     source: ProductSourceKind | str = ProductSourceKind.AMAZON,
     input_images: list[Path] | None = None,
@@ -132,13 +248,13 @@ def ensure_generation_references(
             destination=destination / "reference_top10_thumbnails",
         )
     if semantic_reviewer is not None:
-        top = select_top_candidate_by_thumbnail(
+        top = select_reference_top(
             candidates,
             valid_inputs,
             destination / "reference_top10_thumbnails",
             source=source,
             semantic_reviewer=semantic_reviewer,
-            require_semantic_review=bool(valid_inputs),
+            intent=intent_data,
         )
         selected_key = str(top.get("id") or top.get("asin") or top.get("url") or "")
         ordered_candidates = [top, *[
@@ -159,6 +275,21 @@ def ensure_generation_references(
         top = candidates[0]
         ordered_candidates = candidates
     top = dict(top)
+    if len(set(normalize_product(top).image_urls)) < REFERENCE_COUNT and top.get("url"):
+        enriched, detail_audit, budget_audit, detail_error = enrich_top1_details(
+            top, source=source, output_dir=destination,
+        )
+        # Enrichment may add fields, but must not erase the reviewed identity or image.
+        if str(enriched.get("id") or enriched.get("asin") or "") == str(top.get("id") or top.get("asin") or ""):
+            top = {
+                **top, **enriched,
+                **{key: value for key, value in top.items() if key.startswith("_")},
+            }
+        save_json(destination / "detail_navigation_audit.json", budget_audit)
+        if detail_audit is not None:
+            save_json(destination / "reference_detail_audit.json", detail_audit)
+        if detail_error:
+            save_json(destination / "reference_detail_failure.json", {"error": detail_error})
     top["_reference_candidate_pool"] = [dict(item) for item in ordered_candidates]
     if intent_data:
         top["_retrieval_intent"] = {
@@ -171,6 +302,9 @@ def ensure_generation_references(
         }
     downloaded = download_reference_candidates(
         top, destination / "reference_candidates", source=source, input_images=input_images,
+        supplement_reviewer=reference_supplement_reviewer(
+            top, valid_inputs, config, destination / "reference_gallery_review",
+        ),
     )
     count = min(REFERENCE_COUNT, len(downloaded))
     try:
@@ -226,5 +360,6 @@ def ensure_generation_references(
         "version": REFERENCE_CACHE_VERSION,
         "fingerprint": fingerprint,
         "selected_files": [str(path.resolve()) for path in selected],
+        "selected_sha256": [_file_sha256(path) for path in selected],
     })
     return selected

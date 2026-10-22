@@ -393,8 +393,8 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertNotIn("enrich_details", source)
         self.assertNotIn("products_in=", source)
 
-    def test_rank_stage_enriches_only_visual_top1(self) -> None:
-        """排名阶段完成 Top10 比较后，只把最终首名交给详情适配器。"""
+    def test_rank_stage_defers_details_until_semantic_top1_selection(self) -> None:
+        """本地排名不提前补全可能被语义决选替换的商品。"""
 
         raw = [
             {"id": f"ITEM-{index}", "title": "Travel Bottle", "url": f"https://example.test/{index}"}
@@ -446,17 +446,13 @@ class PipelineLogicTests(unittest.TestCase):
             pool = json.loads(
                 (output_dir / "reference_candidate_pool.json").read_text(encoding="utf-8")
             )
-            saved_budget = json.loads(
-                (output_dir / "detail_navigation_audit.json").read_text(encoding="utf-8")
-            )
+            self.assertFalse((output_dir / "detail_navigation_audit.json").exists())
 
-        detail.assert_called_once()
-        self.assertEqual(detail.call_args.args[0]["id"], "ITEM-0")
+        detail.assert_not_called()
         self.assertEqual(len(pool), min(len(raw), 10))
-        self.assertEqual(pool[0]["description"], "Top1 detail")
+        self.assertNotIn("description", pool[0])
         self.assertEqual(pool[0]["_public_rank_score"], 0.6)
         self.assertEqual(pool[0]["final_score"], 0.9)
-        self.assertEqual(saved_budget["detail_attempted"], 1)
 
     def test_top1_detail_enrichment_dispatches_exactly_one_candidate(self) -> None:
         """最终排名后只能打开 Top1 详情页，并保留真实详情审计。"""
