@@ -892,6 +892,144 @@
         }
       }
     },
+    "/api/v1/batches/{batch_id}/product-processing": {
+      "post": {
+        "summary": "Upload Product Processing",
+        "operationId": "upload_product_processing_api_v1_batches__batch_id__product_processing_post",
+        "parameters": [
+          {
+            "name": "batch_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Batch Id"
+            }
+          },
+          {
+            "name": "x-user-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_upload_product_processing_api_v1_batches__batch_id__product_processing_post"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Upload Product Processing Api V1 Batches  Batch Id  Product Processing Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/batches/{batch_id}/product-processing/{import_id}/retry": {
+      "post": {
+        "summary": "Retry Product Processing",
+        "operationId": "retry_product_processing_api_v1_batches__batch_id__product_processing__import_id__retry_post",
+        "parameters": [
+          {
+            "name": "batch_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Batch Id"
+            }
+          },
+          {
+            "name": "import_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Import Id"
+            }
+          },
+          {
+            "name": "x-user-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "title": "Response Retry Product Processing Api V1 Batches  Batch Id  Product Processing  Import Id  Retry Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/batches/{batch_id}/imports/{import_id}": {
       "get": {
         "summary": "Get Import",
@@ -1729,7 +1867,7 @@
     "/api/v1/products/{product_id}/generated-images/{slot}/retry": {
       "post": {
         "summary": "Retry Generated Image",
-        "description": "仅重新生成一个已终结槽位，不恢复商品流水线，也不重建批次 XLSX。",
+        "description": "Retry one slot; a failed image stage resumes only unfinished slots at or after it.",
         "operationId": "retry_generated_image_api_v1_products__product_id__generated_images__slot__retry_post",
         "parameters": [
           {
@@ -1749,6 +1887,63 @@
             "schema": {
               "type": "string",
               "title": "Slot"
+            }
+          },
+          {
+            "name": "x-user-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/products/{product_id}/generated-images/subject-review/approve": {
+      "post": {
+        "summary": "Approve Generated Subject Review",
+        "description": "Allow a human to approve uncertain/unavailable review results and resume the pipeline.",
+        "operationId": "approve_generated_subject_review_api_v1_products__product_id__generated_images_subject_review_approve_post",
+        "parameters": [
+          {
+            "name": "product_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Product Id"
             }
           },
           {
@@ -2741,6 +2936,28 @@
           "version"
         ],
         "title": "Body_upload_product_assets_api_v1_products__product_id__assets_post"
+      },
+      "Body_upload_product_processing_api_v1_batches__batch_id__product_processing_post": {
+        "properties": {
+          "files": {
+            "items": {
+              "type": "string",
+              "format": "binary"
+            },
+            "type": "array",
+            "title": "Files"
+          },
+          "mode": {
+            "type": "string",
+            "title": "Mode",
+            "default": "single_product"
+          }
+        },
+        "type": "object",
+        "required": [
+          "files"
+        ],
+        "title": "Body_upload_product_processing_api_v1_batches__batch_id__product_processing_post"
       },
       "BulkUpdateRequest": {
         "properties": {

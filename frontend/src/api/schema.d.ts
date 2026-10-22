@@ -203,6 +203,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/batches/{batch_id}/product-processing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Upload Product Processing */
+        post: operations["upload_product_processing_api_v1_batches__batch_id__product_processing_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/batches/{batch_id}/product-processing/{import_id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Retry Product Processing */
+        post: operations["retry_product_processing_api_v1_batches__batch_id__product_processing__import_id__retry_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/batches/{batch_id}/imports/{import_id}": {
         parameters: {
             query?: never;
@@ -463,9 +497,29 @@ export interface paths {
         put?: never;
         /**
          * Retry Generated Image
-         * @description 仅重新生成一个已终结槽位，不恢复商品流水线，也不重建批次 XLSX。
+         * @description Retry one slot; a failed image stage resumes only unfinished slots at or after it.
          */
         post: operations["retry_generated_image_api_v1_products__product_id__generated_images__slot__retry_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/products/{product_id}/generated-images/subject-review/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approve Generated Subject Review
+         * @description Allow a human to approve uncertain/unavailable review results and resume the pipeline.
+         */
+        post: operations["approve_generated_subject_review_api_v1_products__product_id__generated_images_subject_review_approve_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -841,6 +895,16 @@ export interface components {
             version: number;
             /** @default other */
             role: components["schemas"]["AssetRole"];
+        };
+        /** Body_upload_product_processing_api_v1_batches__batch_id__product_processing_post */
+        Body_upload_product_processing_api_v1_batches__batch_id__product_processing_post: {
+            /** Files */
+            files: string[];
+            /**
+             * Mode
+             * @default single_product
+             */
+            mode: string;
         };
         /** BulkUpdateRequest */
         BulkUpdateRequest: {
@@ -2015,6 +2079,81 @@ export interface operations {
             };
         };
     };
+    upload_product_processing_api_v1_batches__batch_id__product_processing_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-user-id"?: string | null;
+            };
+            path: {
+                batch_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_upload_product_processing_api_v1_batches__batch_id__product_processing_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    retry_product_processing_api_v1_batches__batch_id__product_processing__import_id__retry_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-user-id"?: string | null;
+            };
+            path: {
+                batch_id: string;
+                import_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_import_api_v1_batches__batch_id__imports__import_id__get: {
         parameters: {
             query?: never;
@@ -2502,6 +2641,39 @@ export interface operations {
             path: {
                 product_id: string;
                 slot: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MessageResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    approve_generated_subject_review_api_v1_products__product_id__generated_images_subject_review_approve_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-user-id"?: string | null;
+            };
+            path: {
+                product_id: string;
             };
             cookie?: never;
         };

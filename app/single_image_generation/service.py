@@ -360,6 +360,9 @@ def execute_single_image_job(job_id: UUID) -> None:
             prompt_dir = output_dir / "prompts"
             prompt_dir.mkdir(parents=True, exist_ok=True)
             product_title, product_name, product_info, product_copy = _resolved_product_copy(description, job, route)
+            from app.generation.detail_content import detail_sources_from_fields, prepare_detail_content_plan
+
+            detail_sources = detail_sources_from_fields({"attributes": getattr(job, "input_product_info", None) or ""})
             detail_options = detail_image_generation_options(product_source, job.image_text_language)
             for module in modules:
                 _check_cancelled(db, job)
@@ -367,6 +370,16 @@ def execute_single_image_job(job_id: UUID) -> None:
                 if retry_slot and slot != retry_slot and previous.get(slot, {}).get("ok"):
                     continue
                 is_product_main = slot in PRODUCT_MAIN_SLOTS
+                slot_copy_options = {}
+                if slot in detail_sources:
+                    slot_copy_options = {
+                        "detail_fact_copy": detail_sources[slot],
+                        "detail_content_plan": prepare_detail_content_plan(
+                            sources=detail_sources, input_images=[input_path],
+                            language=job.image_text_language, config=config, destination=output_dir,
+                            cancel_check=lambda: _check_cancelled(db, job),
+                        ),
+                    }
                 prompt = (
                     (
                         plain_product_main_image_prompt(
@@ -384,6 +397,7 @@ def execute_single_image_job(job_id: UUID) -> None:
                     else image_prompt(
                         module, product_copy, template, job.image_text_language,
                         external_reference_count=len(selected_paths),
+                        **slot_copy_options,
                     )
                 )
                 (prompt_dir / f"{slot}.txt").write_text(prompt, encoding="utf-8")

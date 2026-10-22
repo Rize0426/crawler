@@ -671,10 +671,22 @@ def run_single_image_generation(
         description.get("product_info") or product_info or description[route.product_description_field]
     ).strip()
     product_copy = compose_product_copy(resolved_title, resolved_name, resolved_info, language)
+    from app.generation.detail_content import detail_sources_from_fields, prepare_detail_content_plan
+
+    detail_sources = detail_sources_from_fields({"attributes": product_info})
     detail_options = detail_image_generation_options(source_kind, language)
     for module in modules:
         slot = module["slot"]
         is_product_main = slot in PRODUCT_MAIN_SLOTS
+        slot_copy_options = {}
+        if slot in detail_sources:
+            slot_copy_options = {
+                "detail_fact_copy": detail_sources[slot],
+                "detail_content_plan": prepare_detail_content_plan(
+                    sources=detail_sources, input_images=[input_image],
+                    language=language, config=config, destination=destination, offline=skip_images,
+                ),
+            }
         prompt = (
             (
                 plain_product_main_image_prompt(
@@ -689,6 +701,7 @@ def run_single_image_generation(
             else image_prompt(
                 module, product_copy, prompt_template, language,
                 external_reference_count=len(selected),
+                **slot_copy_options,
             )
         )
         (prompt_dir / f"{slot}.txt").write_text(prompt, encoding="utf-8")

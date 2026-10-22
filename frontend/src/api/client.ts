@@ -56,6 +56,7 @@ export interface ImportRecord {
     detected_fields?: string[]
     missing_fields?: string[]
     requires_review?: boolean
+    processing_stage?: string
     vision?: { available?: boolean; same_subject?: boolean | null; confidence?: number; warnings?: string[] }
   }
   created_at: string
@@ -201,6 +202,15 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  processProducts: (id: string, files: File[], mode: 'single_product' | 'per_image') => {
+    const body = new FormData()
+    files.forEach((file) => body.append('files', file))
+    body.append('mode', mode)
+    return request<{ import_ids: string[]; status: string }>(`/api/v1/batches/${id}/product-processing`, { method: 'POST', body })
+  },
+  retryProductProcessing: (batchId: string, importId: string) => request<{ status: string }>(
+    `/api/v1/batches/${batchId}/product-processing/${importId}/retry`, { method: 'POST' },
+  ),
   listBatches: () => request<BatchSummary[]>('/api/v1/batches'),
   listPlatformTemplates: () => request<PlatformTemplate[]>('/api/v1/platform-templates'),
   createBatch: (payload: { name: string; product_source: 'amazon' | 'taobao'; image_text_language: 'zh-CN' | 'en'; template_key: string }) => request<BatchSummary>('/api/v1/batches', {

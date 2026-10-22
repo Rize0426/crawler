@@ -268,6 +268,39 @@ def _apply_visual_asset_classification(
             pass
 
 
+def _prepare_uploaded_product(db, record: ImportRecord, source: Path, content_sha256: str) -> None:
+    from app.product_processing import PROCESSING_PROFILES, prepare_product
+
+    batch = db.get(BatchRecord, record.batch_id)
+    if batch is None or batch.template_key not in PROCESSING_PROFILES:
+        raise ValueError("PROCESSING_TEMPLATE_UNSUPPORTED: 当前模板尚未配置商品处理规则")
+
+    def progress(stage: str) -> None:
+        record.summary = {**(record.summary or {}), "processing_stage": stage}
+        record.updated_at = _utc_now()
+        db.commit()
+
+    paths = sorted(path for path in source.iterdir() if path.is_file())
+    draft = prepare_product(paths, source / "prepared", load_dotenv(ROOT / ".env"), progress)
+    batch = db.scalar(select(BatchRecord).where(BatchRecord.id == record.batch_id)
+                      .with_for_update().execution_options(populate_existing=True))
+    if batch is None or _batch_cancelled(batch) or batch.status in {"queued", "running"}:
+        raise ValueError("BATCH_ALREADY_RUNNING: 批次正在执行或已取消，处理结果未追加")
+    input_hash = hashlib.sha256(f"product_processing:{content_sha256}".encode()).hexdigest()
+    product = _save_product(db, record.batch_id, draft, input_hash=input_hash)
+    required = _import_summary_required_fields(draft, batch.template_key)
+    record.summary = {
+        **(record.summary or {}), "product_ids": [str(product.id)],
+        "image_count": len(draft.assets), "processing_stage": "已回填商品草稿",
+        "detected_fields": [name for name, value in required.items() if value not in (None, "")],
+        "missing_fields": [name for name, value in required.items() if value in (None, "")],
+        "requires_review": True,
+    }
+    record.status = "completed"
+    record.error_code = record.error_message = None
+    db.commit()
+
+
 @dramatiq.actor(queue_name="imports", max_retries=2, min_backoff=5000)
 def parse_import(import_id: str) -> None:
     """解析上传文件。校验失败只标记当前导入，不影响同批其他文件。"""
@@ -312,7 +345,8 @@ def parse_import(import_id: str) -> None:
             )).all()
             duplicate = next((
                 item for item in earlier_records
-                if Path(item.storage_path).exists() and import_content_sha256(Path(item.storage_path)) == content_sha256
+                if (getattr(item, "kind", "") == "product_processing") == (getattr(record, "kind", "") == "product_processing")
+                and Path(item.storage_path).exists() and import_content_sha256(Path(item.storage_path)) == content_sha256
             ), None)
             summary = dict(record.summary or {})
             summary["content_sha256"] = content_sha256
@@ -327,6 +361,10 @@ def parse_import(import_id: str) -> None:
                 return
             record.status = "parsing"
             db.commit()
+
+            if getattr(record, "kind", "") == "product_processing":
+                _prepare_uploaded_product(db, record, source, content_sha256)
+                return
 
             suffix = source.suffix.lower()
             vision_config = load_dotenv(ROOT / ".env")

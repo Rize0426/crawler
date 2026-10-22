@@ -293,6 +293,11 @@ def context_from_product(
         "dimension_details": dimension_details,
         "detail_facts": detail_facts,
         "component_colors": draft.component_colors,
+        "prepared_white_main_sha256": next((
+            asset.sha256 for asset in draft.assets
+            if asset.valid and asset.role.value == "main" and asset.origin == "product_processing"
+            and asset.white_background
+        ), None),
         "sku_count": len(draft.skus),
         "weight_kg": draft.weight.value,
         "product_dimensions_cm": "x".join(

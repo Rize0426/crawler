@@ -605,6 +605,16 @@ def generate_images(context: PipelineContext) -> StageResult:
                     result = {"ok": False, "skipped": True, "error": "按运行配置跳过生图"}
                 elif not current.seed_images:
                     result = {"ok": False, "error": "缺少用户输入主图，无法生成商品主图", "attempts": 0}
+                elif (
+                    slot == "00_product_main_plain"
+                    and not current.force_image_generation and not current.subject_retry_strategy
+                    and facts.get("prepared_white_main_sha256")
+                    and hashlib.sha256(current.seed_images[0].read_bytes()).hexdigest() == facts["prepared_white_main_sha256"]
+                ):
+                    result = {
+                        "ok": True, "output": str(current.seed_images[0]),
+                        "reused_product_processing": True, "attempts": 0,
+                    }
                 else:
                     result = generate_local_product_main_image(
                         current.output_dir / "images" / f"{slot}{retry_suffix}.jpg",
@@ -641,6 +651,16 @@ def generate_images(context: PipelineContext) -> StageResult:
                 {"detail_fact_copy": str(detail_facts.get(slot) or "")}
                 if slot in {"02_detail_closeup", "03_features_function"} else {}
             )
+            if detail_options_for_slot:
+                from app.generation.detail_content import prepare_detail_content_plan
+
+                detail_options_for_slot["detail_content_plan"] = prepare_detail_content_plan(
+                    sources=detail_facts, input_images=current.seed_images,
+                    language=current.image_text_language, config=config,
+                    destination=current.output_dir,
+                    offline=current.service_options.offline or current.service_options.skip_images,
+                    cancel_check=current.cancel_check,
+                )
             prompt = image_prompt(
                 module, product_copy, template, current.image_text_language,
                 external_reference_count=len(external_reference_paths),

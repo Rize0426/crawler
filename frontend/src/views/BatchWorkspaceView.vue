@@ -18,6 +18,8 @@ import {
   ElMessage,
   ElMessageBox,
   ElOption,
+  ElRadioGroup,
+  ElRadioButton,
   ElSelect,
   ElTabPane,
   ElTable,
@@ -41,6 +43,10 @@ const batchId = computed(() => String(route.params.batchId ?? ''))
 const localDraft = ref<ProductDraft | null>(null)
 const uploadFiles = ref<File[]>([])
 const uploadDialog = ref(false)
+const processingDialog = ref(false)
+const processingMode = ref<'single_product' | 'per_image'>('single_product')
+const processingFiles = ref<File[]>([])
+const processingUploadRef = ref<UploadInstance | null>(null)
 const uploadRef = ref<UploadInstance | null>(null)
 const conflictMessage = ref('')
 const retryingProductId = ref('')
@@ -412,6 +418,40 @@ const upload = useMutation({
   },
   onError: (error: Error) => ElMessage.error(error.message || '文件提交失败'),
 })
+
+const processProducts = useMutation({
+  mutationFn: () => api.processProducts(batchId.value, processingFiles.value, processingMode.value),
+  onSuccess: async () => {
+    processingDialog.value = false
+    clearProcessingSelection()
+    ElMessage.success('商品处理任务已提交')
+    await importJobs.refetch()
+  },
+  onError: (error: Error) => ElMessage.error(error.message || '商品处理提交失败'),
+})
+
+function clearProcessingSelection() {
+  processingFiles.value = []
+  processingUploadRef.value?.clearFiles()
+}
+
+function onProcessingChange(file: UploadFile) {
+  if (file.raw && !processingFiles.value.includes(file.raw)) processingFiles.value.push(file.raw)
+}
+
+function onProcessingRemove(file: UploadFile) {
+  processingFiles.value = processingFiles.value.filter((item) => item !== file.raw)
+}
+
+async function retryProcessing(job: ImportRecord) {
+  try {
+    await api.retryProductProcessing(batchId.value, job.id)
+    ElMessage.success('已提交重试')
+    await importJobs.refetch()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '重试失败')
+  }
+}
 
 // 关闭导入弹窗时同步清除业务数组和 Element Plus 内部文件列表，避免下次导入残留上次文件。
 function clearUploadSelection() {
@@ -843,6 +883,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="header-actions">
         <el-button :icon="Upload" @click="uploadDialog = true">导入文件</el-button>
+        <el-button :icon="Plus" :disabled="editingLocked || !isMiaoshouForm" @click="processingDialog = true">商品处理</el-button>
         <el-button :icon="Save" :loading="save.isPending.value" :disabled="!localDraft || editingLocked" @click="save.mutate()">保存草稿</el-button>
         <el-tooltip :content="runDisabledReason" :disabled="!runDisabledReason" placement="bottom">
           <span><el-button type="primary" :icon="Play" :loading="runPending" :disabled="!products.length || executionActive || assetPending || save.isPending.value || importsBlockRun" @click="confirmAndRun">确认并运行</el-button></span>
@@ -862,7 +903,7 @@ onBeforeUnmount(() => {
             <article v-for="job in importJobs.data.value" :key="job.id" class="import-job" :class="`is-${job.status}`">
               <component :is="job.status === 'failed' ? AlertCircle : job.status === 'completed' ? FileCheck2 : LoaderCircle" :size="20" :class="{ spinning: ['pending', 'parsing'].includes(job.status) }" />
               <div class="import-job-main">
-                <div class="import-job-title"><strong>{{ job.filename }}</strong><div class="import-job-actions"><el-tag size="small" :type="job.status === 'failed' ? 'danger' : job.status === 'completed' ? 'success' : 'info'">{{ importStatusLabel[job.status] ?? job.status }}</el-tag><el-button :icon="Trash2" circle size="small" title="删除导入文件" :disabled="job.status === 'parsing'" @click="removeImport(job)" /></div></div>
+                <div class="import-job-title"><strong>{{ job.filename }}</strong><div class="import-job-actions"><el-tag size="small" :type="job.status === 'failed' ? 'danger' : job.status === 'completed' ? 'success' : 'info'">{{ job.summary.processing_stage && job.status === 'parsing' ? job.summary.processing_stage : importStatusLabel[job.status] ?? job.status }}</el-tag><el-button v-if="job.kind === 'product_processing' && job.status === 'failed'" :icon="RotateCcw" circle size="small" title="重试商品处理" :disabled="editingLocked" @click="retryProcessing(job)" /><el-button :icon="Trash2" circle size="small" title="删除导入文件" :disabled="job.status === 'parsing'" @click="removeImport(job)" /></div></div>
                 <p v-if="job.status === 'failed'">{{ job.error_message || '文件解析失败，请检查内容后重新上传' }}</p>
                 <template v-else-if="job.status === 'completed'">
                   <p>识别 {{ job.summary.image_count ?? 0 }} 张图片；已填入 {{ job.summary.detected_fields?.length ?? 0 }} 个字段</p>
@@ -1059,6 +1100,25 @@ onBeforeUnmount(() => {
         </el-table>
       </el-tab-pane>
     </el-tabs>
+
+    <el-dialog v-model="processingDialog" title="商品处理" width="620px" :close-on-click-modal="!processProducts.isPending.value" :close-on-press-escape="!processProducts.isPending.value" :show-close="!processProducts.isPending.value" @close="clearProcessingSelection">
+      <el-form label-position="top">
+        <el-form-item label="图片分组">
+          <el-radio-group v-model="processingMode">
+            <el-radio-button value="single_product">一个商品，多张参考图</el-radio-button>
+            <el-radio-button value="per_image">每张图片一个商品</el-radio-button>
+          </el-radio-group>
+        </el-form-item>
+        <el-upload ref="processingUploadRef" drag multiple :auto-upload="false" accept=".jpg,.jpeg,.png,.webp" :disabled="processProducts.isPending.value" :on-change="onProcessingChange" :on-remove="onProcessingRemove">
+          <el-icon class="el-icon--upload"><Upload /></el-icon>
+          <div class="el-upload__text">上传商品参考图片</div>
+        </el-upload>
+      </el-form>
+      <template #footer>
+        <el-button :disabled="processProducts.isPending.value" @click="processingDialog = false">取消</el-button>
+        <el-button type="primary" :icon="Check" :disabled="!processingFiles.length || editingLocked" :loading="processProducts.isPending.value" @click="processProducts.mutate()">开始处理</el-button>
+      </template>
+    </el-dialog>
 
     <el-dialog v-model="uploadDialog" title="导入商品" width="620px" @close="clearUploadSelection">
       <el-upload ref="uploadRef" drag multiple :auto-upload="false" accept=".zip,.rar,.docx,.txt,.json,.jpg,.jpeg,.png,.webp" :on-change="onFileChange" :on-remove="onFileRemove">

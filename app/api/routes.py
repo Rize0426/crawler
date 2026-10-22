@@ -588,19 +588,47 @@ def upload_import(
     files: list[UploadFile] = File(...),
     kind: str = Form(default="auto"),
 ) -> dict[str, object]:
+    if kind == "product_processing":
+        raise HTTPException(status_code=422, detail="请通过商品处理入口上传图片")
+    return _enqueue_uploads(batch_id, db, user_id, files, kind)
+
+
+@router.post("/batches/{batch_id}/product-processing", status_code=202)
+def upload_product_processing(
+    batch_id: UUID, db: Db, user_id: User,
+    files: list[UploadFile] = File(...),
+    mode: str = Form(default="single_product"),
+) -> dict[str, object]:
+    from app.product_processing import PROCESSING_PROFILES
+
+    batch = _owned_batch(db, batch_id, user_id, for_update=True)
+    if batch.template_key not in PROCESSING_PROFILES:
+        raise HTTPException(status_code=422, detail="当前模板尚未配置商品处理字段规则")
+    if mode not in {"single_product", "per_image"}:
+        raise HTTPException(status_code=422, detail="无效的商品分组方式")
+    return _enqueue_uploads(batch_id, db, user_id, files, "product_processing", mode)
+
+
+def _enqueue_uploads(
+    batch_id: UUID, db: Session, user_id: str, files: list[UploadFile],
+    kind: str, processing_mode: str | None = None,
+) -> dict[str, object]:
     batch = _owned_batch(db, batch_id, user_id, for_update=True)
     _require_editable_products(batch, [])
     settings = get_settings()
-    if len(files) > settings.max_batch_products:
-        raise HTTPException(status_code=422, detail="一次最多上传 20 个文件")
+    max_files = settings.max_product_images if processing_mode == "single_product" else settings.max_batch_products
+    if not files or len(files) > max_files:
+        raise HTTPException(status_code=422, detail=f"请选择 1 至 {max_files} 个文件")
     archive_suffixes = {".zip", ".rar"}
     allowed = archive_suffixes | {".txt", ".docx", ".json", ".jpg", ".jpeg", ".png", ".webp"}
+    if processing_mode:
+        allowed = {".jpg", ".jpeg", ".png", ".webp"}
     suffixes = [Path(upload.filename or "upload").suffix.lower() for upload in files]
     unsupported = [upload.filename for upload, suffix in zip(files, suffixes) if suffix not in allowed]
     if unsupported:
         raise HTTPException(status_code=422, detail=f"不支持的文件类型: {', '.join(str(item) for item in unsupported)}")
     archive_count = sum(suffix in archive_suffixes for suffix in suffixes)
-    loose_count = int(any(suffix not in archive_suffixes for suffix in suffixes))
+    loose_count = len(files) if processing_mode == "per_image" else int(any(suffix not in archive_suffixes for suffix in suffixes))
     existing_count = db.scalar(
         select(func.count()).select_from(ProductRecord).where(ProductRecord.batch_id == batch_id)
     ) or 0
@@ -619,7 +647,9 @@ def upload_import(
         for upload, suffix in zip(files, suffixes)
         if suffix in archive_suffixes
     ]
-    if loose_uploads:
+    if processing_mode == "per_image":
+        grouped_uploads = [([item], "product_processing") for item in loose_uploads]
+    elif loose_uploads:
         grouped_uploads.append((loose_uploads, "loose_group"))
 
     for uploads, group_kind in grouped_uploads:
@@ -642,6 +672,17 @@ def upload_import(
                         raise HTTPException(status_code=413, detail="同一商品组文件合计超过 100 MB 限制")
                     output.write(chunk)
             stored.append(target)
+            if processing_mode:
+                try:
+                    with Image.open(target) as image:
+                        if image.width * image.height > settings.max_image_pixels or image.format not in {"JPEG", "PNG", "WEBP"}:
+                            raise ValueError("Invalid image dimensions or format")
+                        image.verify()
+                except (OSError, ValueError, UnidentifiedImageError, Image.DecompressionBombError):
+                    for created_folder in created_folders:
+                        shutil.rmtree(created_folder, ignore_errors=True)
+                    db.rollback()
+                    raise HTTPException(status_code=422, detail="图片损坏、格式不支持或像素超过限制")
         record_path = stored[0] if group_kind in {"zip", "rar"} else folder
         content_sha256 = import_content_sha256(record_path)
         existing_records = db.scalars(select(ImportRecord).where(
@@ -650,7 +691,8 @@ def upload_import(
         )).all()
         duplicate = next((
             item for item in existing_records
-            if Path(item.storage_path).exists() and import_content_sha256(Path(item.storage_path)) == content_sha256
+            if (item.kind == "product_processing") == bool(processing_mode)
+            and Path(item.storage_path).exists() and import_content_sha256(Path(item.storage_path)) == content_sha256
         ), None)
         if duplicate:
             for created_folder in created_folders:
@@ -660,6 +702,8 @@ def upload_import(
         display_name = uploads[0][0].filename or "upload"
         if group_kind == "loose_group" and len(uploads) > 1:
             display_name = f"散装商品资料（{len(uploads)} 个文件）"
+        if processing_mode:
+            display_name = f"商品处理 · {uploads[0][0].filename or '图片'}" if len(uploads) == 1 else f"商品处理（{len(uploads)} 张参考图）"
         record = ImportRecord(
             id=import_id, batch_id=batch_id, status="pending", kind=group_kind if kind == "auto" else kind,
             original_name=display_name[:255], storage_path=str(record_path.resolve()),
@@ -667,6 +711,7 @@ def upload_import(
                 "file_count": len(uploads),
                 "filenames": [(item.filename or "upload")[:255] for item, _ in uploads],
                 "content_sha256": content_sha256,
+                **({"processing_mode": processing_mode} if processing_mode else {}),
             },
         )
         db.add(record)
@@ -675,6 +720,28 @@ def upload_import(
     for import_id in created:
         parse_import.send(import_id)
     return {"import_ids": created, "status": "pending"}
+
+
+@router.post("/batches/{batch_id}/product-processing/{import_id}/retry", status_code=202)
+def retry_product_processing(batch_id: UUID, import_id: UUID, db: Db, user_id: User) -> dict[str, str]:
+    batch = _owned_batch(db, batch_id, user_id, for_update=True)
+    _require_editable_products(batch, [])
+    record = db.scalar(select(ImportRecord).where(
+        ImportRecord.id == import_id, ImportRecord.batch_id == batch_id,
+        ImportRecord.kind == "product_processing",
+    ).with_for_update())
+    if not record:
+        raise HTTPException(status_code=404, detail="商品处理任务不存在")
+    if record.status != "failed":
+        raise HTTPException(status_code=409, detail="只能重试失败的商品处理任务")
+    _try_lock_import_worker(db, record)
+    record.status = "pending"
+    record.error_code = record.error_message = None
+    record.retry_count = 0
+    record.next_retry_at = None
+    db.commit()
+    parse_import.send(str(record.id))
+    return {"status": "pending"}
 
 
 def _template_import_summary(summary: dict[str, object], template_key: str) -> dict[str, object]:
