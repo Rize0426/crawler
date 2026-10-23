@@ -710,14 +710,21 @@ def _apply_stage_data(db, product: ProductRecord, stage_name: str, data: dict) -
         if not bundle.get("input_assets"):
             uploaded.insert(0, bundle.get("main") or {})
         records = db.scalars(select(AssetRecord).where(AssetRecord.product_id == product.id)).all()
-        by_path = {str(Path(record.storage_path).resolve()): record for record in records}
+        by_path: dict[str, list[AssetRecord]] = {}
+        for record in records:
+            by_path.setdefault(str(Path(record.storage_path).resolve()), []).append(record)
         for item in uploaded:
             local_path = item.get("local_path")
-            record = by_path.get(str(Path(local_path).resolve())) if local_path else None
-            if not record:
-                continue
-            record.public_url = item.get("public_url")
-            record.public_verified = bool(item.get("ok") and item.get("public_reachable"))
+            matches = by_path.get(str(Path(local_path).resolve()), []) if local_path else []
+            # Prepared main images can share a file with a generated slot.
+            for record in matches:
+                if item.get("slot"):
+                    if record.slot != item["slot"]:
+                        continue
+                elif record.origin == "generated" or record.role != item.get("role"):
+                    continue
+                record.public_url = item.get("public_url")
+                record.public_verified = bool(item.get("ok") and item.get("public_reachable"))
 
 
 def _verified_asset_urls(records: list[AssetRecord]) -> VerifiedAssetUrls:

@@ -200,6 +200,45 @@ class WorkerVisualAssetTests(unittest.TestCase):
             "01_lifestyle_atmosphere": "https://cdn.example/lifestyle.jpg",
         })
 
+    def test_upload_results_distinguish_input_and_generated_assets_sharing_path(self) -> None:
+        for generated_first in (False, True):
+            for generated_ok in (False, True):
+                with self.subTest(generated_first=generated_first, generated_ok=generated_ok):
+                    draft = ProductDraft()
+                    product = SimpleNamespace(id=draft.id, draft=draft.model_dump(mode="json"))
+                    main = SimpleNamespace(
+                        storage_path="prepared/white-main.jpg", role="main",
+                        origin="product_processing", slot=None,
+                        public_url=None, public_verified=False,
+                    )
+                    plain = SimpleNamespace(
+                        storage_path=main.storage_path, role="generated_main_plain",
+                        origin="generated", slot="00_product_main_plain",
+                        public_url=None, public_verified=False,
+                    )
+                    records = [plain, main] if generated_first else [main, plain]
+                    db = Mock()
+                    db.scalars.return_value.all.return_value = records
+                    actors._apply_stage_data(db, product, "upload_assets", {"assets": {
+                        "input_assets": [{
+                            "local_path": main.storage_path, "role": "main",
+                            "ok": True, "public_reachable": True,
+                            "public_url": "https://cdn.example/input-main.jpg",
+                        }],
+                        "details": [{
+                            "local_path": plain.storage_path, "slot": plain.slot,
+                            "ok": generated_ok, "public_reachable": generated_ok,
+                            "public_url": "https://cdn.example/plain.jpg" if generated_ok else None,
+                        }],
+                    }})
+                    self.assertEqual(main.public_url, "https://cdn.example/input-main.jpg")
+                    self.assertTrue(main.public_verified)
+                    self.assertEqual(plain.public_verified, generated_ok)
+                    self.assertEqual(
+                        _generated_slot_urls(records),
+                        {"00_product_main_plain": "https://cdn.example/plain.jpg"} if generated_ok else {},
+                    )
+
     def test_product_response_restores_persisted_generated_identity(self) -> None:
         asset = InputAsset(
             path="result.jpg", filename="result.jpg", mime_type="image/jpeg",
