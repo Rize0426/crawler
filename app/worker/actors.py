@@ -1162,6 +1162,12 @@ def run_product(product_id: str, dispatch_token: str | None = None) -> None:
         step = None
         attempt_record = None
         try:
+            from app.pipeline.reference_retry import apply_reference_retry
+
+            apply_reference_retry(
+                db, product,
+                get_settings().storage_root / "batches" / str(product.batch_id) / "pipeline" / "products" / str(product.id),
+            )
             template_key = batch.template_key if batch else "amazon-us-v1"
             for stage_name, product_status in _stages_for_template(template_key):
                 step = None
@@ -2167,6 +2173,14 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
                     "state": "failed", "vision_transient_retries": retry_count,
                     "message": task.error_message, "updated_at": _utc_now().isoformat(),
                 }
+        except ExternalReferenceUnavailable as error:
+            batch, product, step, task = _lock_image_task_records(db, identifier)
+            if task is None or product is None or step is None:
+                return
+            if task.status != "cancelled" and not _batch_cancelled(batch):
+                task.status = "failed"
+                task.error_message = str(error)[:1000]
+                task.result = {**(task.result or {}), "error_code": error.code}
         except Exception as error:
             batch, product, step, task = _lock_image_task_records(db, identifier)
             if task is None or product is None or step is None:
@@ -2196,6 +2210,10 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
                     _cancel_product_record(product)
             elif result.status == StepStatus.SUCCEEDED and result.data.get("images"):
                 task.result = dict(result.data["images"][0])
+                if task.slot not in {"00_product_main_plain", "00_product_main_text"}:
+                    snapshot = dict(product.stage_snapshot or {})
+                    snapshot.pop("last_reference_retry_scope", None)
+                    product.stage_snapshot = snapshot
                 if subject_retry_strategy:
                     task.result["subject_retry_count"] = subject_retry_count
                 task.error_message = None

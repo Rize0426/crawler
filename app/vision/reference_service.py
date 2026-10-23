@@ -209,7 +209,9 @@ def _ensure_generation_references(
             "target_count": REFERENCE_COUNT, "selected_images": [],
             "failures": [{"reason": "missing_candidate_file", "path": str(candidate_file)}],
         })
-        raise ExternalReferenceUnavailable("缺少候选商品数据，无法自动补齐外部商品参考图")
+        raise ExternalReferenceUnavailable(
+            "缺少候选商品数据，无法自动补齐外部商品参考图", code="REFERENCE_CANDIDATES_MISSING",
+        )
     valid_inputs = [Path(path) for path in (input_images or []) if Path(path).is_file()]
     valid_explicit_paths = [Path(path) for path in explicit_paths if Path(path).is_file()]
     fingerprint = _reference_cache_fingerprint(
@@ -231,7 +233,9 @@ def _ensure_generation_references(
             "target_count": REFERENCE_COUNT, "selected_images": [],
             "failures": [{"reason": "empty_candidate_pool"}],
         })
-        raise ExternalReferenceUnavailable("候选池为空，无法获取外部商品参考图")
+        raise ExternalReferenceUnavailable(
+            "候选池为空，无法获取外部商品参考图", code="REFERENCE_CANDIDATES_EMPTY",
+        )
     intent_data: dict[str, Any] = {}
     intent_path = candidate_file.parent / "retrieval_intent.json"
     if intent_path.is_file():

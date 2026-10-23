@@ -99,6 +99,17 @@ def _snapshot_generation_inputs(batch: BatchRecord, draft: ProductDraft) -> None
     )
 
 
+def _reference_retry_scope(product: ProductRecord, step: PipelineStepRecord | None) -> str | None:
+    from app.pipeline.reference_retry import reference_retry_scope
+
+    if step is None or getattr(step, "status", None) != "failed":
+        return None
+    output = get_settings().storage_root / "batches" / str(product.batch_id) / "pipeline" / "products" / str(product.id)
+    return reference_retry_scope(
+        output, step.error_code, (getattr(product, "stage_snapshot", None) or {}).get("last_reference_retry_scope"),
+    )
+
+
 def _owned_single_job(
     db: Session, job_id: UUID, user_id: str, *, for_update: bool = False,
 ) -> SingleImageJobRecord:
@@ -1005,6 +1016,15 @@ def retry_product(product_id: UUID, db: Db, user_id: User) -> MessageResponse:
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     draft = product_from_record(record)
+    failed_image_step = db.scalar(select(PipelineStepRecord).where(
+        PipelineStepRecord.product_id == product_id,
+        PipelineStepRecord.name == "generate_images",
+    ).order_by(PipelineStepRecord.created_at.desc()).limit(1))
+    scope = _reference_retry_scope(record, failed_image_step)
+    if scope:
+        record.stage_snapshot = {
+            **(record.stage_snapshot or {}), "reference_retry_scope": scope,
+        }
     _snapshot_generation_inputs(batch, draft)
     record.status = ProductStatus.QUEUED.value
     draft.status = ProductStatus.QUEUED
@@ -1404,6 +1424,12 @@ def retry_generated_image(product_id: UUID, slot: str, db: Db, user_id: User) ->
         raise HTTPException(status_code=404, detail="图片槽位不存在")
     if task.status in {"queued", "waiting_slot", "running"}:
         raise HTTPException(status_code=409, detail="该图片槽位已在队列中或正在生成")
+    if (
+        product.status == ProductStatus.FAILED.value and task.status in {"failed", "cancelled"}
+        and _reference_retry_scope(product, step)
+    ):
+        retry_product(product_id, db, user_id)
+        return MessageResponse(message="参考图准备失败，已重新入队修复候选或参考图；成功图片保留")
     resume_failed_stage = (
         product.status == ProductStatus.FAILED.value
         and step.status == "failed"

@@ -27,3 +27,7 @@ class ExternalReferenceUnavailable(RuntimeError):
     """候选池耗尽仍无可用外部商品图，允许任务层延迟重试一次。"""
 
     code = "EXTERNAL_REFERENCE_UNAVAILABLE"
+
+    def __init__(self, message: str, *, code: str = "EXTERNAL_REFERENCE_UNAVAILABLE") -> None:
+        super().__init__(message)
+        self.code = code

@@ -430,6 +430,61 @@ class BatchFormRunTests(unittest.TestCase):
         freeze.assert_not_called()
         send.assert_not_called()
 
+    def test_legacy_empty_candidate_retry_requests_worker_recollection(self) -> None:
+        batch, record, _, db = self.make_state(batch_status="completed_with_blockers", product_status="failed")
+        record.stage_snapshot = {}
+        db.failed_step = SimpleNamespace(status="failed", error_code="IMAGE_GENERATION_REQUEST_FAILED")
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "batches" / str(batch.id) / "pipeline" / "products" / str(record.id)
+            output.mkdir(parents=True)
+            (output / "reference_downloads.json").write_text(
+                json.dumps({"failures": [{"reason": "empty_candidate_pool"}]}), encoding="utf-8",
+            )
+            (output / "reference_candidate_pool.json").write_text("[]", encoding="utf-8")
+            with patch.object(api_routes, "get_settings", return_value=SimpleNamespace(storage_root=Path(directory))), patch.object(
+                api_routes, "context_from_product",
+            ), patch.object(api_routes.run_product, "send") as send:
+                api_routes.retry_product(record.id, db, "test-user")
+            self.assertTrue((output / "reference_candidate_pool.json").exists())
+        self.assertEqual(record.stage_snapshot["reference_retry_scope"], "candidates")
+        self.assertEqual(record.version, 1)
+        send.assert_called_once()
+
+    def test_failed_reference_slot_retry_requeues_product_prerequisites(self) -> None:
+        batch, record, _, _ = self.make_state(batch_status="completed_with_blockers", product_status="failed")
+        record.stage_snapshot = {}
+        step = api_routes.PipelineStepRecord(
+            id=uuid4(), product_id=record.id, name="generate_images", status="failed",
+            attempt=1, config_version="v1", error_code="REFERENCE_CANDIDATES_EMPTY",
+        )
+        task = api_routes.ImageGenerationTaskRecord(
+            id=uuid4(), product_id=record.id, step_id=step.id,
+            slot="03_features_function", position=4, status="failed", attempt=1,
+        )
+
+        class Db(self.RouteDb):
+            def scalar(inner_self, statement):
+                model = statement.column_descriptions[0]["entity"]
+                if model is api_routes.PipelineStepRecord:
+                    return step
+                if model is api_routes.ImageGenerationTaskRecord:
+                    return task
+                return super().scalar(statement)
+
+        db = Db(batch, [record])
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            api_routes, "get_settings", return_value=SimpleNamespace(storage_root=Path(directory)),
+        ), patch.object(api_routes, "context_from_product"), patch.object(
+            api_routes.run_product, "send",
+        ) as product_send, patch.object(api_routes.run_image_generation_slot, "send") as image_send:
+            response = api_routes.retry_generated_image(record.id, task.slot, db, "test-user")
+        self.assertIn("修复候选或参考图", response.message)
+        self.assertEqual(record.status, "queued")
+        self.assertEqual(record.stage_snapshot["reference_retry_scope"], "candidates")
+        self.assertEqual(task.status, "failed")
+        product_send.assert_called_once()
+        image_send.assert_not_called()
+
     def test_single_image_retry_queues_only_the_selected_slot(self) -> None:
         """单图重试不能改商品终态、父步骤状态或顺带恢复其他槽位。"""
 

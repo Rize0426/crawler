@@ -542,7 +542,9 @@ def download_reference_candidates(
             "top1_candidate_id": candidate_key(raw_top),
             "failures": audit.get("failures", []),
         })
-        raise ExternalReferenceUnavailable("已选 Top1 没有任何一张通过校验的外部商品图")
+        raise ExternalReferenceUnavailable(
+            "已选 Top1 没有任何一张通过校验的外部商品图", code="REFERENCE_DOWNLOAD_FAILED",
+        )
 
     if not raw_top.get("_reference_fallback_reason"):
         raw_top["_reference_fallback_reason"] = "只从公开排名 Top1 下载参考图，不跨商品补图"
