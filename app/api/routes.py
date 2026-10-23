@@ -299,7 +299,7 @@ def _try_lock_import_worker(db: Session, record: ImportRecord) -> None:
     """待处理导入删除前取得与 parse_import 相同的内容锁。"""
 
     if db.get_bind().dialect.name != "postgresql" or record.status not in {
-        "pending", "waiting_rate_limit",
+        "pending", "waiting_rate_limit", "cancelled", "failed",
     }:
         return
     source = Path(record.storage_path)
@@ -744,6 +744,28 @@ def retry_product_processing(batch_id: UUID, import_id: UUID, db: Db, user_id: U
     return {"status": "pending"}
 
 
+@router.post("/batches/{batch_id}/product-processing/{import_id}/cancel", response_model=MessageResponse)
+def cancel_product_processing(batch_id: UUID, import_id: UUID, db: Db, user_id: User) -> MessageResponse:
+    _owned_batch(db, batch_id, user_id, for_update=True)
+    record = db.scalar(select(ImportRecord).where(
+        ImportRecord.id == import_id, ImportRecord.batch_id == batch_id,
+        ImportRecord.kind == "product_processing",
+    ).with_for_update().execution_options(populate_existing=True))
+    if not record:
+        raise HTTPException(status_code=404, detail="商品处理任务不存在")
+    if record.status == "cancelled":
+        return MessageResponse(message="商品处理已取消")
+    if record.status not in {"pending", "parsing", "waiting_rate_limit"}:
+        raise HTTPException(status_code=409, detail="任务已结束，无需取消")
+    record.status = "cancelled"
+    record.next_retry_at = None
+    record.error_code = "PRODUCT_PROCESSING_CANCELLED"
+    record.error_message = "商品处理已取消；已发出的模型请求可能仍在结束，但结果不会回填"
+    record.summary = {**(record.summary or {}), "processing_stage": "已取消"}
+    db.commit()
+    return MessageResponse(message="商品处理已取消")
+
+
 def _template_import_summary(summary: dict[str, object], template_key: str) -> dict[str, object]:
     """读取旧导入记录时按当前模板收口字段名称与必填范围。"""
 
@@ -920,7 +942,7 @@ def run_batch(batch_id: UUID, payload: BatchRunRequest, db: Db, user_id: User) -
         .with_for_update()
         .execution_options(populate_existing=True)
     ).all()
-    incomplete_imports = [item for item in imports if item.status != "completed"]
+    incomplete_imports = [item for item in imports if item.status not in {"completed", "cancelled"}]
     if incomplete_imports:
         failed_count = sum(item.status == "failed" for item in incomplete_imports)
         detail = (

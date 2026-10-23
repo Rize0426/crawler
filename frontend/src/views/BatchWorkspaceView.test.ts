@@ -74,7 +74,7 @@ describe('批次 SKU 与规格图片交互', () => {
   })
 
   it('导入未全部完成时前后两层阻止启动', () => {
-    expect(source).toContain("item.status !== 'completed'")
+    expect(source).toContain("!['completed', 'cancelled'].includes(item.status)")
     expect(source).toContain('if (importsBlockRun.value)')
     expect(source).toContain('|| importsBlockRun')
   })

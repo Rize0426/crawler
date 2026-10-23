@@ -274,18 +274,40 @@ def _prepare_uploaded_product(db, record: ImportRecord, source: Path, content_sh
     batch = db.get(BatchRecord, record.batch_id)
     if batch is None or batch.template_key not in PROCESSING_PROFILES:
         raise ValueError("PROCESSING_TEMPLATE_UNSUPPORTED: 当前模板尚未配置商品处理规则")
+    record_id = record.id
 
-    def progress(stage: str) -> None:
-        record.summary = {**(record.summary or {}), "processing_stage": stage}
-        record.updated_at = _utc_now()
-        db.commit()
+    def cancelled() -> bool:
+        with SessionLocal() as check_db:
+            status = check_db.scalar(select(ImportRecord.status).where(ImportRecord.id == record_id))
+            return status is None or status == "cancelled"
+
+    def progress(stage: str, snapshot: dict | None = None) -> None:
+        # Image heartbeats run on another thread, so each update owns its session.
+        with SessionLocal() as progress_db:
+            active = progress_db.scalar(select(ImportRecord).where(
+                ImportRecord.id == record_id,
+            ).with_for_update())
+            if active is None or active.status != "parsing":
+                raise ImageGenerationCancelled("商品处理已取消")
+            active.summary = {
+                **(active.summary or {}), "processing_stage": stage,
+                "processing_progress": {
+                    **((active.summary or {}).get("processing_progress") or {}), **snapshot,
+                } if snapshot else {},
+            }
+            active.updated_at = _utc_now()
+            progress_db.commit()
 
     paths = sorted(path for path in source.iterdir() if path.is_file())
-    draft = prepare_product(paths, source / "prepared", load_dotenv(ROOT / ".env"), progress)
+    draft = prepare_product(paths, source / "prepared", load_dotenv(ROOT / ".env"), progress, cancelled)
     batch = db.scalar(select(BatchRecord).where(BatchRecord.id == record.batch_id)
                       .with_for_update().execution_options(populate_existing=True))
     if batch is None or _batch_cancelled(batch) or batch.status in {"queued", "running"}:
         raise ValueError("BATCH_ALREADY_RUNNING: 批次正在执行或已取消，处理结果未追加")
+    record = db.scalar(select(ImportRecord).where(ImportRecord.id == record.id)
+                       .with_for_update().execution_options(populate_existing=True))
+    if record is None or record.status != "parsing":
+        raise ImageGenerationCancelled("商品处理已取消")
     input_hash = hashlib.sha256(f"product_processing:{content_sha256}".encode()).hexdigest()
     product = _save_product(db, record.batch_id, draft, input_hash=input_hash)
     required = _import_summary_required_fields(draft, batch.template_key)
@@ -491,7 +513,18 @@ def parse_import(import_id: str) -> None:
                 record.error_message = None
             db.commit()
             logger.info("import completed import_id=%s timings=%s", import_id, json.dumps(timings))
+        except ImageGenerationCancelled:
+            db.rollback()
+            db.refresh(record)
+            record.status = "cancelled"
+            record.next_retry_at = None
+            record.error_code = "PRODUCT_PROCESSING_CANCELLED"
+            record.error_message = "商品处理已取消，结果不会回填"
+            db.commit()
         except VisionRateLimited as error:
+            db.refresh(record)
+            if record.status == "cancelled":
+                return
             # 首次视觉识别限流是可恢复状态，保留文件和记录，等待维护扫描重新入队。
             timings["total_seconds"] = round(time.monotonic() - started_at, 3)
             record.summary = {**(record.summary or {}), "timings": timings}
@@ -511,6 +544,10 @@ def parse_import(import_id: str) -> None:
             if record.status == "waiting_rate_limit":
                 raise
         except Exception as error:
+            db.rollback()
+            db.refresh(record)
+            if record.status == "cancelled":
+                return
             timings["total_seconds"] = round(time.monotonic() - started_at, 3)
             record.summary = {**(record.summary or {}), "timings": timings}
             record.status = "failed"
@@ -2280,6 +2317,29 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
         dispatch_queued_product(resume_product_id)
 
 
+def _fail_interrupted_product_imports(db) -> None:
+    """A processing record without its session advisory lock has lost its worker."""
+    if not db.bind or db.bind.dialect.name != "postgresql":
+        return
+    records = db.scalars(select(ImportRecord).where(
+        ImportRecord.kind == "product_processing", ImportRecord.status == "parsing",
+    )).all()
+    for record in records:
+        digest = (record.summary or {}).get("content_sha256")
+        if not digest:
+            continue
+        lock_key = int.from_bytes(bytes.fromhex(digest[:16]), byteorder="big", signed=True)
+        if not db.scalar(text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": lock_key}):
+            continue
+        db.refresh(record, with_for_update=True)
+        if record.status != "parsing":
+            continue
+        record.status = "failed"
+        record.error_code = "PRODUCT_PROCESSING_INTERRUPTED"
+        record.error_message = "后台进程已中断；已识别字段和编号已保存，可点击重试继续生成白底主图"
+        record.next_retry_at = None
+
+
 def _claim_recovery_tick(now: datetime | None = None) -> bool:
     """每个 15 秒时间桶只允许一个恢复扫描，并让旧的重复调度链自然终止。"""
 
@@ -2416,7 +2476,9 @@ def recover_stale_jobs() -> None:
             item.status = "pending"
             item.next_retry_at = None
             import_ids.add(item.id)
+        _fail_interrupted_product_imports(db)
         stale_imports = db.scalars(select(ImportRecord).where(
+            ImportRecord.kind != "product_processing",
             ImportRecord.status == "parsing",
             ImportRecord.updated_at < now - timedelta(minutes=15),
         )).all()

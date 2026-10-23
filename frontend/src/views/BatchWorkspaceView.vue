@@ -321,7 +321,7 @@ const executionActive = computed(() => (
   || imageExecutionActive.value
 ))
 const editingLocked = computed(() => runPending.value || executionActive.value || assetPending.value)
-const incompleteImports = computed(() => (importJobs.data.value ?? []).filter((item) => item.status !== 'completed'))
+const incompleteImports = computed(() => (importJobs.data.value ?? []).filter((item) => !['completed', 'cancelled'].includes(item.status)))
 const importsBlockRun = computed(() => importJobs.isPending.value || incompleteImports.value.length > 0)
 const runDisabledReason = computed(() => {
   if (importJobs.isPending.value) return '正在读取导入状态'
@@ -453,6 +453,35 @@ async function retryProcessing(job: ImportRecord) {
   }
 }
 
+const cancellingProcessingIds = ref(new Set<string>())
+async function cancelProcessing(job: ImportRecord) {
+  cancellingProcessingIds.value.add(job.id)
+  try {
+    await api.cancelProductProcessing(batchId.value, job.id)
+    ElMessage.success('商品处理已取消')
+    await importJobs.refetch()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '取消失败')
+  } finally {
+    cancellingProcessingIds.value.delete(job.id)
+  }
+}
+
+function processingProgressLabel(job: ImportRecord) {
+  const progress = job.summary.processing_progress
+  if (!progress) return job.summary.processing_stage ?? '等待处理'
+  const stateLabels: Record<string, string> = {
+    waiting_image_slot: '等待生图并发位', requesting: '模型生成中',
+    retrying: '服务异常，准备重试', completed: '主图已生成',
+  }
+  return [
+    stateLabels[progress.state ?? ''] ?? job.summary.processing_stage,
+    progress.image_model,
+    progress.request_attempt ? `第 ${progress.request_attempt}/${progress.max_attempts ?? 1} 次请求` : '',
+    progress.request_elapsed_seconds ? `已等待 ${progress.request_elapsed_seconds} 秒` : '',
+  ].filter(Boolean).join(' · ')
+}
+
 // 关闭导入弹窗时同步清除业务数组和 Element Plus 内部文件列表，避免下次导入残留上次文件。
 function clearUploadSelection() {
   uploadFiles.value = []
@@ -492,7 +521,7 @@ const statusLabel: Record<string, string> = {
   generating_copy: '生成文案', generating_images: '生成图片', uploading_assets: '上传图片', exporting: '生成表格',
   running: '执行中', completed: '已完成', completed_with_blockers: '已完成但仍有阻塞项', failed: '失败', cancelled: '已取消',
 }
-const importStatusLabel: Record<string, string> = { pending: '等待解析', parsing: '解析与识图中', completed: '解析完成', failed: '解析失败' }
+const importStatusLabel: Record<string, string> = { pending: '等待解析', parsing: '解析与识图中', completed: '解析完成', failed: '解析失败', cancelled: '已取消', waiting_rate_limit: '等待服务恢复' }
 const sourceLabel: Record<string, string> = { manual: '人工填写', structured_file: '结构化文件', txt: '文本解析', llm: '模型生成', vision: '图片识别', default: '未填写' }
 const assetRoleLabel: Record<string, string> = {
   main: '商品主图', detail: '商品详情图', style_reference: '风格参考图', sku: 'SKU 图',
@@ -903,13 +932,15 @@ onBeforeUnmount(() => {
             <article v-for="job in importJobs.data.value" :key="job.id" class="import-job" :class="`is-${job.status}`">
               <component :is="job.status === 'failed' ? AlertCircle : job.status === 'completed' ? FileCheck2 : LoaderCircle" :size="20" :class="{ spinning: ['pending', 'parsing'].includes(job.status) }" />
               <div class="import-job-main">
-                <div class="import-job-title"><strong>{{ job.filename }}</strong><div class="import-job-actions"><el-tag size="small" :type="job.status === 'failed' ? 'danger' : job.status === 'completed' ? 'success' : 'info'">{{ job.summary.processing_stage && job.status === 'parsing' ? job.summary.processing_stage : importStatusLabel[job.status] ?? job.status }}</el-tag><el-button v-if="job.kind === 'product_processing' && job.status === 'failed'" :icon="RotateCcw" circle size="small" title="重试商品处理" :disabled="editingLocked" @click="retryProcessing(job)" /><el-button :icon="Trash2" circle size="small" title="删除导入文件" :disabled="job.status === 'parsing'" @click="removeImport(job)" /></div></div>
+                <div class="import-job-title"><strong>{{ job.filename }}</strong><div class="import-job-actions"><el-tag size="small" :type="job.status === 'failed' ? 'danger' : job.status === 'completed' ? 'success' : 'info'">{{ job.summary.processing_stage && job.status === 'parsing' ? job.summary.processing_stage : importStatusLabel[job.status] ?? job.status }}</el-tag><el-button v-if="job.kind === 'product_processing' && ['pending', 'parsing', 'waiting_rate_limit'].includes(job.status)" :icon="X" circle size="small" title="取消商品处理" aria-label="取消商品处理" :loading="cancellingProcessingIds.has(job.id)" @click="cancelProcessing(job)" /><el-button v-if="job.kind === 'product_processing' && job.status === 'failed'" :icon="RotateCcw" circle size="small" title="重试商品处理" :disabled="editingLocked" @click="retryProcessing(job)" /><el-button :icon="Trash2" circle size="small" title="删除导入文件" :disabled="job.status === 'parsing'" @click="removeImport(job)" /></div></div>
                 <p v-if="job.status === 'failed'">{{ job.error_message || '文件解析失败，请检查内容后重新上传' }}</p>
+                <p v-else-if="job.status === 'cancelled'">{{ job.error_message || '商品处理已取消' }}</p>
                 <template v-else-if="job.status === 'completed'">
                   <p>识别 {{ job.summary.image_count ?? 0 }} 张图片；已填入 {{ job.summary.detected_fields?.length ?? 0 }} 个字段</p>
                   <div v-if="job.summary.missing_fields?.length" class="missing-fields"><span>仍需填写</span><el-tag v-for="field in job.summary.missing_fields" :key="field" size="small" type="warning" effect="plain">{{ field }}</el-tag></div>
                   <el-alert v-if="job.summary.vision?.same_subject === false" title="图片中识别到不同商品主体，请核对图片归属" type="warning" show-icon :closable="false" />
                 </template>
+                <p v-else-if="job.kind === 'product_processing'">{{ processingProgressLabel(job) }}</p>
                 <p v-else-if="importIsStalled(job)" class="error-text">等待超过 1 分钟，后台解析服务可能未运行或队列繁忙。可删除后重试，或检查 worker 服务。</p>
                 <p v-else>文件已安全保存，后台正在提取文字、图片角色和商品主体。</p>
               </div>

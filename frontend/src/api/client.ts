@@ -57,6 +57,13 @@ export interface ImportRecord {
     missing_fields?: string[]
     requires_review?: boolean
     processing_stage?: string
+    processing_progress?: {
+      state?: string
+      image_model?: string
+      request_attempt?: number
+      max_attempts?: number
+      request_elapsed_seconds?: number
+    }
     vision?: { available?: boolean; same_subject?: boolean | null; confidence?: number; warnings?: string[] }
   }
   created_at: string
@@ -210,6 +217,9 @@ export const api = {
   },
   retryProductProcessing: (batchId: string, importId: string) => request<{ status: string }>(
     `/api/v1/batches/${batchId}/product-processing/${importId}/retry`, { method: 'POST' },
+  ),
+  cancelProductProcessing: (batchId: string, importId: string) => request<{ message: string }>(
+    `/api/v1/batches/${batchId}/product-processing/${importId}/cancel`, { method: 'POST' },
   ),
   listBatches: () => request<BatchSummary[]>('/api/v1/batches'),
   listPlatformTemplates: () => request<PlatformTemplate[]>('/api/v1/platform-templates'),

@@ -58,7 +58,8 @@ def run_browser_collection(
     products_path.unlink(missing_ok=True)
     issues_path.unlink(missing_ok=True)
     try:
-        completed = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=150 if products_in is None else 90)
+        # Up to 60s for browser cold starts, then the existing search/detail work budget.
+        completed = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=180 if products_in is None else 150)
         audit: dict[str, Any] = {
             "returncode": completed.returncode,
             "stdout": completed.stdout[-3000:],

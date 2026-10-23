@@ -22,6 +22,8 @@ from app.domain.contracts import AssetRole, StepStatus
 from app.pipeline.context import context_from_product
 from app.pipeline.stages import generate_images
 from app.api import routes
+from app.generation.rate_limit import ImageGenerationCancelled
+from app.worker import actors
 
 
 def extraction():
@@ -38,6 +40,103 @@ def extraction():
 
 
 class ProductProcessingTests(TestCase):
+    def test_cancelled_import_does_not_block_batch_validation(self):
+        db = Mock()
+        db.scalars.return_value.all.side_effect = [[SimpleNamespace(status="cancelled")], []]
+        with patch.object(routes, "_owned_batch", return_value=SimpleNamespace(status="draft")):
+            with self.assertRaises(HTTPException) as caught:
+                routes.run_batch(uuid4(), None, db, "test")
+        # It reaches product validation instead of the 409 import-in-progress gate.
+        self.assertEqual(caught.exception.status_code, 422)
+
+    def test_cancel_endpoint_is_idempotent_and_rejects_completed_tasks(self):
+        for status in ("pending", "parsing", "waiting_rate_limit", "cancelled"):
+            with self.subTest(status=status):
+                record = SimpleNamespace(status=status, summary={}, next_retry_at="future")
+                db = Mock()
+                db.scalar.return_value = record
+                with patch.object(routes, "_owned_batch"):
+                    result = routes.cancel_product_processing(uuid4(), uuid4(), db, "test")
+                self.assertEqual(record.status, "cancelled")
+                self.assertIn("取消", result.message)
+                if status != "cancelled":
+                    self.assertIsNone(record.next_retry_at)
+                    db.commit.assert_called_once()
+        db = Mock()
+        db.scalar.return_value = SimpleNamespace(status="completed")
+        with patch.object(routes, "_owned_batch"):
+            with self.assertRaises(HTTPException) as caught:
+                routes.cancel_product_processing(uuid4(), uuid4(), db, "test")
+        self.assertEqual(caught.exception.status_code, 409)
+        db.commit.assert_not_called()
+
+    def test_cancel_before_extraction_never_calls_models(self):
+        with TemporaryDirectory() as directory, patch(
+            "app.product_processing.extract_product",
+        ) as extract, patch("app.product_processing.generate_product_main_image") as generate:
+            with self.assertRaises(ImageGenerationCancelled):
+                prepare_product([], Path(directory), {}, cancel_check=lambda: True)
+            extract.assert_not_called()
+            generate.assert_not_called()
+
+    def test_cancel_after_extraction_keeps_cache_and_skips_image(self):
+        with TemporaryDirectory() as directory, patch(
+            "app.product_processing.extract_product", return_value={"facts": extraction(), "model": "test"},
+        ), patch("app.product_processing.generate_product_main_image") as generate:
+            root = Path(directory)
+            with self.assertRaises(ImageGenerationCancelled):
+                prepare_product([], root, {}, cancel_check=Mock(side_effect=[False, True]))
+            self.assertTrue((root / "extraction.json").is_file())
+            generate.assert_not_called()
+
+    def test_cancel_during_model_call_never_fills_assets(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = root / "input.jpg"
+            Image.new("RGB", (500, 500), "white").save(original)
+            state = {"cancelled": False}
+
+            def generate(_config, _prompt, output, _reference, **kwargs):
+                self.assertIsNotNone(kwargs["cancel_check"])
+                Image.new("RGB", (480, 480), "white").save(output)
+                state["cancelled"] = True
+                return {"ok": True}
+
+            with patch("app.product_processing.extract_product", return_value={
+                "facts": extraction(), "model": "test",
+            }), patch("app.product_processing.generate_product_main_image", side_effect=generate):
+                with self.assertRaises(ImageGenerationCancelled):
+                    prepare_product([original], root / "prepared", {}, cancel_check=lambda: state["cancelled"])
+            cached = json.loads((root / "prepared" / "draft.json").read_text(encoding="utf-8"))
+            self.assertEqual(cached["assets"], [])
+            self.assertTrue((root / "prepared" / "image-result.json").is_file())
+
+    def test_cancelled_record_cannot_be_saved_after_processing(self):
+        with TemporaryDirectory() as directory:
+            record = SimpleNamespace(id=uuid4(), batch_id=uuid4(), status="cancelled")
+            batch = SimpleNamespace(template_key="douyin-miaoshou-v1", status="draft", cancel_requested_at=None)
+            db = Mock()
+            db.get.return_value = batch
+            db.scalar.side_effect = [batch, record]
+            with patch("app.product_processing.prepare_product", return_value=ProductDraft()), patch.object(
+                actors, "load_dotenv", return_value={},
+            ), patch.object(actors, "_save_product") as save:
+                with self.assertRaises(ImageGenerationCancelled):
+                    actors._prepare_uploaded_product(db, record, Path(directory), "a" * 64)
+            save.assert_not_called()
+
+    def test_only_processing_records_without_worker_locks_are_interrupted(self):
+        for held in (False, True):
+            db = Mock()
+            db.bind.dialect.name = "postgresql"
+            record = SimpleNamespace(status="parsing", summary={"content_sha256": "a" * 64})
+            db.scalars.return_value.all.return_value = [record]
+            db.scalar.return_value = not held
+            actors._fail_interrupted_product_imports(db)
+            self.assertEqual(record.status, "parsing" if held else "failed")
+            if not held:
+                self.assertEqual(record.error_code, "PRODUCT_PROCESSING_INTERRUPTED")
+
     def test_processing_route_rejects_other_templates_and_import_spoofing(self):
         with patch.object(routes, "_owned_batch", return_value=SimpleNamespace(template_key="amazon-us-v1")):
             with self.assertRaises(HTTPException) as caught:
@@ -151,24 +250,85 @@ class ProductProcessingTests(TestCase):
         with self.assertRaises(ValidationError):
             ProductExtraction.model_validate({**extraction(), "dimensions_mm": [-1, 62, 65]})
 
-    def test_model_fallback_and_reject_different_subjects(self):
+    def test_primary_model_only_and_reject_different_subjects(self):
         with TemporaryDirectory() as directory:
             image = Path(directory) / "reference.jpg"
             Image.new("RGB", (100, 100), "white").save(image)
             config = {"AIHUB_IMAGE_BASE_URL": "https://test.invalid/v1", "AIHUB_IMAGE_API_KEY": "test"}
             with patch("app.product_processing.vision_request_slot"), patch(
                 "app.product_processing.http_json",
-                side_effect=[HttpRequestError("not found", status_code=404), {"output_text": json.dumps(extraction())}],
+                return_value={"output_text": json.dumps(extraction())},
             ) as request:
                 result = extract_product([image], config)
-                self.assertEqual(result["model"], "gpt-5.6-sol")
+                self.assertEqual(result["model"], "gpt-5.6-terra")
+                request.assert_called_once()
                 self.assertEqual(request.call_args_list[0].kwargs["payload"]["model"], "gpt-5.6-terra")
+                self.assertEqual(request.call_args_list[0].args[0], "https://test.invalid/v1/responses")
+                self.assertIn("input", request.call_args_list[0].kwargs["payload"])
+            with patch("app.product_processing.vision_request_slot"), patch(
+                "app.product_processing.http_json",
+                side_effect=HttpRequestError("unavailable", status_code=503),
+            ) as request:
+                with self.assertRaisesRegex(ValueError, "PRODUCT_EXTRACTION_FAILED: gpt-5.6-terra: HTTP 503"):
+                    extract_product([image], {
+                        **config, "AIHUB_PRODUCT_PROCESSING_FALLBACK_MODEL": "gpt-5.6-sol",
+                    })
+                request.assert_called_once()
             with patch("app.product_processing.vision_request_slot"), patch(
                 "app.product_processing.http_json", return_value={"output_text": json.dumps({**extraction(), "same_product": False})},
             ) as request:
                 with self.assertRaisesRegex(ValueError, "MULTIPLE_PRODUCTS"):
                     extract_product([image], config)
                 self.assertEqual(request.call_count, 1)
+
+    def test_independent_chat_service_endpoint(self):
+        with TemporaryDirectory() as directory:
+            image = Path(directory) / "reference.jpg"
+            Image.new("RGB", (100, 100), "white").save(image)
+            for endpoint, style in (
+                ("https://product.invalid/v1/chat/completions/", ""),
+                ("https://product.invalid/v1", "chat_completions"),
+            ):
+                with self.subTest(endpoint=endpoint):
+                    config = {
+                        "AIHUB_IMAGE_BASE_URL": "https://images.invalid/v1",
+                        "AIHUB_IMAGE_API_KEY": "image-key",
+                        "AIHUB_PRODUCT_PROCESSING_BASE_URL": endpoint,
+                        "AIHUB_PRODUCT_PROCESSING_API_KEY": "product-key",
+                        "AIHUB_PRODUCT_PROCESSING_API_STYLE": style,
+                    }
+                    with patch("app.product_processing.vision_request_slot"), patch(
+                        "app.product_processing.http_json",
+                        return_value={"choices": [{"message": {"content": json.dumps(extraction())}}]},
+                    ) as request:
+                        result = extract_product([image], config)
+                    self.assertEqual(result["model"], "gpt-5.6-terra")
+                    request.assert_called_once()
+                    for call in request.call_args_list:
+                        self.assertEqual(call.args[0], "https://product.invalid/v1/chat/completions")
+                        self.assertEqual(call.kwargs["api_key"], "product-key")
+                        payload = call.kwargs["payload"]
+                        self.assertNotIn("input", payload)
+                        content = payload["messages"][0]["content"]
+                        self.assertEqual(content[0]["type"], "text")
+                        self.assertEqual(content[1]["type"], "image_url")
+                        self.assertEqual(content[1]["image_url"]["detail"], "high")
+                        self.assertTrue(content[1]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+
+    def test_independent_service_rejects_incomplete_or_conflicting_config(self):
+        shared = {"AIHUB_IMAGE_BASE_URL": "https://images.invalid/v1", "AIHUB_IMAGE_API_KEY": "image-key"}
+        for override in (
+            {"AIHUB_PRODUCT_PROCESSING_BASE_URL": "https://product.invalid/v1"},
+            {"AIHUB_PRODUCT_PROCESSING_API_KEY": "product-key"},
+            {"AIHUB_PRODUCT_PROCESSING_API_STYLE": "invalid"},
+            {"AIHUB_PRODUCT_PROCESSING_API_STYLE": "responses",
+             "AIHUB_PRODUCT_PROCESSING_BASE_URL": "https://product.invalid/v1/chat/completions",
+             "AIHUB_PRODUCT_PROCESSING_API_KEY": "product-key"},
+        ):
+            with self.subTest(keys=list(override)), patch("app.product_processing.http_json") as request:
+                with self.assertRaisesRegex(ValueError, "PRODUCT_PROCESSING_CONFIG"):
+                    extract_product([], {**shared, **override})
+                request.assert_not_called()
 
     def test_image_failure_retry_keeps_extraction_and_ids(self):
         with TemporaryDirectory() as directory:

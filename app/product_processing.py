@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field, model_validator
 from app.config import image_api_connection
 from app.domain.contracts import AssetRole, FieldSource, InputAsset, ProductDraft, SourceField
 from app.generation.images import generate_product_main_image
+from app.generation.rate_limit import ImageGenerationCancelled
 from app.http_client import HttpRequestError, http_json
 from app.importers.vision import _response_text
 from app.io_utils import save_json
@@ -85,9 +86,27 @@ Schema:
 
 
 def extract_product(paths: list[Path], config: dict[str, str]) -> dict:
-    base, key = image_api_connection(config)
+    base = config.get("AIHUB_PRODUCT_PROCESSING_BASE_URL", "").strip()
+    key = config.get("AIHUB_PRODUCT_PROCESSING_API_KEY", "").strip()
+    if base or key:
+        if not base or not key:
+            raise ValueError("PRODUCT_PROCESSING_CONFIG: 请成对配置商品处理的独立地址和密钥")
+    else:
+        base, key = image_api_connection(config)
     if not base or not key:
         raise ValueError("PRODUCT_PROCESSING_CONFIG: 请配置当前视觉服务地址和密钥")
+    base = base.rstrip("/")
+    inferred_style = "chat_completions" if base.endswith("/chat/completions") else "responses"
+    style = config.get("AIHUB_PRODUCT_PROCESSING_API_STYLE", "").strip().lower() or inferred_style
+    if style not in {"responses", "chat_completions"}:
+        raise ValueError("PRODUCT_PROCESSING_CONFIG: API_STYLE 必须为 responses 或 chat_completions")
+    suffix = "/chat/completions" if style == "chat_completions" else "/responses"
+    if base.endswith(("/chat/completions", "/responses")):
+        if not base.endswith(suffix):
+            raise ValueError("PRODUCT_PROCESSING_CONFIG: 接口地址与 API_STYLE 不一致")
+        endpoint = base
+    else:
+        endpoint = base + suffix
     content = [{"type": "input_text", "text": EXTRACTION_PROMPT + json.dumps(ProductExtraction.model_json_schema())}]
     for path in paths:
         with Image.open(path) as source:
@@ -97,17 +116,21 @@ def extract_product(paths: list[Path], config: dict[str, str]) -> dict:
             image.save(buffer, format="JPEG", quality=92)
         content.append({"type": "input_image", "detail": "high", "image_url":
                         "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")})
-    models = tuple(dict.fromkeys((
-        config.get("AIHUB_PRODUCT_PROCESSING_MODEL") or "gpt-5.6-terra",
-        config.get("AIHUB_PRODUCT_PROCESSING_FALLBACK_MODEL") or "gpt-5.6-sol",
-    )))
+    if style == "chat_completions":
+        content = [
+            {"type": "text", "text": item["text"]} if item["type"] == "input_text" else
+            {"type": "image_url", "image_url": {"url": item["image_url"], "detail": item["detail"]}}
+            for item in content
+        ]
+    models = (config.get("AIHUB_PRODUCT_PROCESSING_MODEL") or "gpt-5.6-terra",)
     failures = []
     for model in models:
         try:
             with vision_request_slot("product_processing"):
                 response = http_json(
-                    base.rstrip("/") + "/responses", api_key=key,
-                    payload={"model": model, "input": [{"role": "user", "content": content}]},
+                    endpoint, api_key=key,
+                    payload={"model": model, "messages" if style == "chat_completions" else "input":
+                             [{"role": "user", "content": content}]},
                     timeout=240, retries=0,
                 )
             text = _response_text(response)
@@ -182,14 +205,20 @@ def image_asset(path: Path, role: AssetRole, position: int = 0) -> InputAsset:
     )
 
 
-def prepare_product(paths: list[Path], folder: Path, config: dict[str, str], progress=None) -> ProductDraft:
+def prepare_product(paths: list[Path], folder: Path, config: dict[str, str], progress=None, cancel_check=None) -> ProductDraft:
     """Persist each successful stage so retries do not repeat visual extraction or regenerate IDs."""
+    def check_cancelled():
+        if cancel_check and cancel_check():
+            raise ImageGenerationCancelled("商品处理已取消")
+
+    check_cancelled()
     extraction_path = folder / "extraction.json"
     draft_path = folder / "draft.json"
     if not extraction_path.is_file():
         if progress:
             progress("识别商品信息")
         save_json(extraction_path, extract_product(paths, config))
+    check_cancelled()
     extraction = json.loads(extraction_path.read_text(encoding="utf-8"))
     facts = ProductExtraction.model_validate(extraction["facts"])
     draft = ProductDraft.model_validate_json(draft_path.read_text(encoding="utf-8")) if draft_path.is_file() else build_draft(facts)
@@ -227,10 +256,14 @@ def prepare_product(paths: list[Path], folder: Path, config: dict[str, str], pro
         result = generate_product_main_image(
             config, prompt, white, crop_path,
             request_idempotency_key=hashlib.sha256(f"product-processing:{draft.id}".encode()).hexdigest(),
+            progress_callback=(lambda snapshot: progress("生成白底主图", snapshot)) if progress else None,
+            cancel_check=cancel_check,
         )
         save_json(folder / "image-result.json", result)
+        check_cancelled()
         if not result.get("ok"):
             raise ValueError("PRODUCT_MAIN_FAILED: 白底主图生成失败，可重试并复用已提取字段")
+    check_cancelled()
     if not draft.assets:
         draft.assets = [image_asset(white, AssetRole.MAIN)] + [
             image_asset(path, AssetRole.DETAIL, i + 1) for i, path in enumerate(paths)

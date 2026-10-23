@@ -27,6 +27,32 @@ from app.paths import ROOT
 SEARCH_RESULTS_PER_PAGE = 5
 SEARCH_TIME_BUDGET_SECONDS = 90
 NAVIGATION_TIMEOUT_MS = 20000
+BROWSER_LAUNCH_TIMEOUT_MS = 30000
+BROWSER_LAUNCH_ATTEMPTS = 2
+
+
+def launch_browser(playwright, *, headed: bool, chrome_path: str | None, attempts: list[dict]):
+    """Allow one cold-start retry without retrying missing binaries or other launch errors."""
+    options = {"headless": not headed, "timeout": BROWSER_LAUNCH_TIMEOUT_MS}
+    if chrome_path:
+        options["executable_path"] = chrome_path
+    for number in range(1, BROWSER_LAUNCH_ATTEMPTS + 1):
+        started = time.monotonic()
+        attempt = {"attempt": number, "timeout_ms": BROWSER_LAUNCH_TIMEOUT_MS}
+        attempts.append(attempt)
+        try:
+            browser = playwright.chromium.launch(**options)
+        except Exception as error:
+            attempt.update({
+                "status": "timeout" if isinstance(error, PlaywrightTimeoutError) else "failed",
+                "elapsed_seconds": round(time.monotonic() - started, 3),
+                "error": str(error)[:1500],
+            })
+            if not isinstance(error, PlaywrightTimeoutError) or number == BROWSER_LAUNCH_ATTEMPTS:
+                raise
+        else:
+            attempt.update({"status": "success", "elapsed_seconds": round(time.monotonic() - started, 3)})
+            return browser
 
 
 def find_chrome() -> str | None:
@@ -327,7 +353,7 @@ def collect_amazon(
     }
     issues: list[dict] = []
     started = datetime.now().astimezone()
-    started_clock = time.monotonic()
+    launch_attempts: list[dict] = []
     page_audits: list[dict] = []
     consecutive_failures = 0
     requested_page_count = len(queries) * pages if products is None else 0
@@ -337,10 +363,22 @@ def collect_amazon(
     detail_attempted_products: list[dict] = []
     chrome_path = find_chrome()
     with sync_playwright() as playwright:
-        launch_options = {"headless": not headed, "timeout": 15000}
-        if chrome_path:
-            launch_options["executable_path"] = chrome_path
-        browser = playwright.chromium.launch(**launch_options)
+        try:
+            browser = launch_browser(
+                playwright, headed=headed, chrome_path=chrome_path, attempts=launch_attempts,
+            )
+        except Exception:
+            if checkpoint is not None:
+                checkpoint(list(products_by_asin.values()), {
+                    "started_at": started.isoformat(),
+                    "finished_at": datetime.now().astimezone().isoformat(),
+                    "mode": "detail_enrichment" if products is not None else "search",
+                    "queries": queries, "attempted_page_count": 0,
+                    "stop_reason": "browser_launch_failed",
+                    "browser_launch_attempts": launch_attempts,
+                    "issues": [{"stage": "browser_launch", "issue": launch_attempts[-1]["error"]}],
+                })
+            raise
         context = browser.new_context(
             locale="en-US",
             extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
@@ -348,6 +386,7 @@ def collect_amazon(
         )
         page = context.new_page()
         context.set_default_timeout(5000)
+        started_clock = time.monotonic()
         if products is None:
             search_stopped = False
             # 先覆盖不同关键词的第一页，再进入深页，减少单关键词连续翻页。
@@ -367,12 +406,24 @@ def collect_amazon(
                     page_started = time.monotonic()
                     page_audit = {"query": query, "page": page_number, "status": "success"}
                     try:
-                        page.goto(url, wait_until="domcontentloaded", timeout=min(NAVIGATION_TIMEOUT_MS, max(1, int(remaining * 1000))))
-                        if "captcha" in page.url.lower() or "robot" in page.title().lower():
+                        response = page.goto(
+                            url, wait_until="domcontentloaded",
+                            timeout=min(NAVIGATION_TIMEOUT_MS, max(1, int(remaining * 1000))),
+                        )
+                        status = response.status if response is not None else None
+                        page_audit["http_status"] = status
+                        if status is not None and status >= 400:
+                            raise RuntimeError(f"Amazon 搜索返回 HTTP {status}，未获得有效搜索页面")
+                        page_title = page.title().lower()
+                        if "captcha" in page.url.lower() or "robot" in page_title:
+                            page_audit["status"] = "blocked"
                             issues.append({"stage": "search", "query": query, "page": page_number, "issue": "captcha_or_robot_page"})
                             stop_reason = "access_gate"
                             search_stopped = True
                             break
+                        if "sorry! something went wrong" in page_title:
+                            page_audit["response_error"] = "amazon_error_page"
+                            raise RuntimeError("Amazon 搜索返回错误页面，未获得有效搜索结果")
                         found = parse_search_page(page, query, page_number)[:50 if candidate_filter else SEARCH_RESULTS_PER_PAGE]
                         consecutive_failures = 0
                         if not found:
@@ -402,7 +453,13 @@ def collect_amazon(
                         page_audit["error"] = str(error)[:500]
                         issues.append({"stage": "search", "query": query, "page": page_number, "issue": str(error)[:500]})
                         consecutive_failures += 1
-                        if consecutive_failures >= 2:
+                        if (page_audit.get("http_status") or 0) >= 400:
+                            stop_reason = "upstream_http_error"
+                            search_stopped = True
+                        elif page_audit.get("response_error"):
+                            stop_reason = "upstream_error_page"
+                            search_stopped = True
+                        elif consecutive_failures >= 2:
                             stop_reason = "consecutive_navigation_failures"
                             search_stopped = True
                         else:
@@ -420,12 +477,18 @@ def collect_amazon(
                                 "attempted_page_count": attempted_page_count,
                                 "stop_reason": stop_reason,
                                 "page_audits": page_audits, "issues": issues,
+                                "browser_launch_attempts": launch_attempts,
                             })
                     if search_stopped:
                         break
                     time.sleep(delay_ms / 1000)
                 if search_stopped:
                     break
+        if (
+            stop_reason == "search_completed" and page_audits
+            and all(item["status"] == "failed" for item in page_audits)
+        ):
+            stop_reason = "navigation_failed"
         collected = list(products_by_asin.values())
         detail_page = context.new_page() if detail_requested else None
         snapshots = ROOT / "output/browser-capture/html" if save_html else None
@@ -468,6 +531,7 @@ def collect_amazon(
         "issues": issues,
         "page_audits": page_audits,
         "time_budget_seconds": SEARCH_TIME_BUDGET_SECONDS,
+        "browser_launch_attempts": launch_attempts,
     }
     return collected, audit
 

@@ -206,6 +206,7 @@ def collect_candidates(context: PipelineContext) -> StageResult:
         browser_relevant: list[dict[str, Any]] = []
         browser_source_raw: list[dict[str, Any]] = []
         browser_audits: list[dict[str, Any]] = []
+        browser_failure = ""
         taobao_collection_failed = False
         if (
             route.source == ProductSourceKind.AMAZON
@@ -222,13 +223,22 @@ def collect_candidates(context: PipelineContext) -> StageResult:
                     eligibility={**intent.__dict__, "language": intent.language.value, "seed_is_digital": seed_is_digital},
                 )
                 browser_audits.append(search_audit)
+                if search_audit.get("stop_reason") == "browser_launch_failed":
+                    browser_failure = "Amazon 采集浏览器启动失败，详见 browser_audits.json 中的启动尝试记录"
+                elif search_audit.get("stop_reason") in {
+                    "upstream_http_error", "upstream_error_page", "access_gate",
+                    "consecutive_navigation_failures", "navigation_failed", "subprocess_time_budget_reached",
+                } or search_audit.get("returncode", 0) not in (0, 1):
+                    pages = search_audit.get("page_audits") or []
+                    status = next((page.get("http_status") for page in reversed(pages) if page.get("http_status")), None)
+                    detail = f"HTTP {status}" if status and status >= 400 else str(search_audit.get("stop_reason") or "子进程异常")
+                    browser_failure = f"Amazon 浏览器候选采集不可用：{detail}，详见 browser_audits.json"
+                elif search_audit.get("returncode") == 1 and not search_audit.get("stop_reason"):
+                    browser_failure = "Amazon 浏览器采集异常退出，详见 browser_audits.json"
                 browser_source_raw.extend(browser_raw)
                 browser_relevant = [item for item in browser_raw if eligible(item)]
             except Exception as error:
-                issues.append(ValidationIssue(
-                    level=IssueLevel.WARNING, code="BROWSER_COLLECTION_FAILED",
-                    message=f"浏览器候选采集失败：{str(error)[:500]}", product_id=current.product_id,
-                ))
+                browser_failure = f"浏览器候选采集失败：{str(error)[:500]}"
         # 淘宝来源不访问 Amazon ES，直接使用淘宝 Playwright 搜索/详情适配器。
         if route.source == ProductSourceKind.TAOBAO and not current.service_options.offline:
             adapter = default_adapters()[route.source]
@@ -256,6 +266,12 @@ def collect_candidates(context: PipelineContext) -> StageResult:
             len(normalize_product(item).image_urls),
             int(item.get("commentCount") or 0),
         ), reverse=True)
+        if browser_failure:
+            issues.append(ValidationIssue(
+                level=IssueLevel.WARNING if combined else IssueLevel.ERROR,
+                code="BROWSER_COLLECTION_FAILED", message=browser_failure,
+                product_id=current.product_id,
+            ))
         if not combined and not taobao_collection_failed:
             issues.append(ValidationIssue(
                 level=IssueLevel.WARNING, code="NO_RELEVANT_CANDIDATES",
