@@ -1,0 +1,74 @@
+{
+  "template_id": "orange-frame-v1",
+  "asset_status": "integrated_arc_v1",
+  "canvas_size": [
+    1254,
+    1254
+  ],
+  "boxes": {
+    "title": [
+      143,
+      53,
+      1104,
+      278
+    ],
+    "subtitle": [
+      437,
+      267,
+      822,
+      324
+    ],
+    "product": [
+      110,
+      360,
+      1144,
+      1070
+    ],
+    "material": [
+      178,
+      1125,
+      253,
+      1175
+    ],
+    "colors": [
+      408,
+      1126,
+      760,
+      1175
+    ],
+    "dimensions": [
+      950,
+      1126,
+      1194,
+      1175
+    ]
+  },
+  "background_file": "template-background.png",
+  "background_sha256": "a6dcaf4994422b9f72d164f1b2137d3e42508f17752025cc25eb100bd5c9a994",
+  "title_style": {
+    "fill": "#682900",
+    "outline": [
+      "#FFD19B",
+      "#FFA12C",
+      "#FFFFFF"
+    ],
+    "maximum_font_px": 186,
+    "arc_rotation_degrees": 11,
+    "font_weight": 850
+  },
+  "defaults": {
+    "material": "PLA",
+    "subtitle": "创意按压摆件"
+  },
+  "color_display_limit": 4,
+  "dimension_order": [
+    "length",
+    "width",
+    "height"
+  ],
+  "dimension_unit": "mm",
+  "font_file": "NotoSansSC-VF.ttf",
+  "font_license_file": "OFL.txt",
+  "renderer": "app.generation.main_template",
+  "production_proofs": "production-tests/report.json"
+}

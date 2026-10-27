@@ -624,6 +624,7 @@ def _save_local_main(image: Image.Image, output: Path) -> int:
 def generate_local_product_main_image(
     output: Path, input_image: Path, *, slot: str, product_title: str = "",
     product_name: str = "", component_colors: list[str] | None = None,
+    template_fields: dict[str, Any] | None = None,
     progress_callback: Any | None = None, cancel_check: Any | None = None,
 ) -> dict[str, Any]:
     """Create both Miaoshou square main images without an upstream image request."""
@@ -638,6 +639,25 @@ def generate_local_product_main_image(
         progress_callback({"state": "local_compositing", "request_attempt": 0, "max_attempts": 0})
     source = _flatten_input_image(input_image)
     subject = _subject_crop(source)
+    if slot == PRODUCT_MAIN_TEXT_SLOT and template_fields is not None:
+        from app.generation.main_template import render_template
+
+        try:
+            canvas, metadata = render_template(subject, template_fields)
+            file_size = _save_local_main(canvas, output)
+        except (OSError, ValueError) as error:
+            return {"ok": False, "error": str(error), "attempts": 0}
+        if cancel_check and cancel_check():
+            raise ImageGenerationCancelled("图片任务已取消")
+        if progress_callback:
+            progress_callback({"state": "completed", "request_attempt": 0, "progress": 100})
+        return {
+            "ok": True, "route": "local", "reference_mode": "input_main_only",
+            "generation_method": "local_orange_frame", "image_model": None,
+            "output": str(output.resolve()), "width": 480, "height": 480,
+            "file_size_bytes": file_size, "attempts": 0,
+            "source_sha256": hashlib.sha256(input_image.read_bytes()).hexdigest(), **metadata,
+        }
     canvas = Image.new("RGB", PRODUCT_MAIN_OUTPUT_SIZE, "white")
     if slot == PRODUCT_MAIN_PLAIN_SLOT:
         area = (

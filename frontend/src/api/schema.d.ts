@@ -4,30 +4,6 @@
  */
 
 export interface paths {
-    "/api/v1/single-image-jobs": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * List Single Image Jobs
-         * @description 返回当前用户的单图历史，最新创建的任务排在最前。
-         */
-        get: operations["list_single_image_jobs_api_v1_single_image_jobs_get"];
-        put?: never;
-        /**
-         * Create Single Image Job
-         * @description 校验并保存一张商品图，随后把耗时流程投入 worker。
-         */
-        post: operations["create_single_image_job_api_v1_single_image_jobs_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/batches": {
         parameters: {
             query?: never;
@@ -55,33 +31,12 @@ export interface paths {
         };
         /**
          * List Platform Templates
-         * @description 向新建批次页面提供唯一可信的模板选项。
+         * @description Return the server-owned template options used by batch creation.
          */
         get: operations["list_platform_templates_api_v1_platform_templates_get"];
         put?: never;
         post?: never;
         delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/batches/{batch_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get Batch */
-        get: operations["get_batch_api_v1_batches__batch_id__get"];
-        put?: never;
-        post?: never;
-        /**
-         * Delete Batch
-         * @description 删除非运行批次及其数据库明细和受管文件。
-         */
-        delete: operations["delete_batch_api_v1_batches__batch_id__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -98,6 +53,26 @@ export interface paths {
         put?: never;
         /** Create Product */
         post: operations["create_product_api_v1_batches__batch_id__products_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/products/{product_id}/assets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upload Product Assets
+         * @description 将图片直接加入已有商品，整组校验成功后才写入草稿。
+         */
+        post: operations["upload_product_assets_api_v1_products__product_id__assets_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -123,26 +98,6 @@ export interface paths {
          * @description 保存前按批次、商品顺序加锁，运行开始后不再接受新表单版本。
          */
         patch: operations["patch_product_api_v1_products__product_id__patch"];
-        trace?: never;
-    };
-    "/api/v1/products/{product_id}/assets": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Upload Product Assets
-         * @description 将图片直接加入已有商品，整组校验成功后才写入草稿。
-         */
-        post: operations["upload_product_assets_api_v1_products__product_id__assets_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
         trace?: never;
     };
     "/api/v1/products/{product_id}/assets/{asset_id}": {
@@ -182,6 +137,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/batches/{batch_id}/product-processing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Upload Product Processing */
+        post: operations["upload_product_processing_api_v1_batches__batch_id__product_processing_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/batches/{batch_id}/imports": {
         parameters: {
             query?: never;
@@ -197,23 +169,6 @@ export interface paths {
         put?: never;
         /** Upload Import */
         post: operations["upload_import_api_v1_batches__batch_id__imports_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/batches/{batch_id}/product-processing": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Upload Product Processing */
-        post: operations["upload_product_processing_api_v1_batches__batch_id__product_processing_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -275,43 +230,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/batches/{batch_id}/bulk-update": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Bulk Update
-         * @description 批量修改先检查全部锁定商品，避免运行中部分行被改写。
-         */
-        post: operations["bulk_update_api_v1_batches__batch_id__bulk_update_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/batches/{batch_id}/validate": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Validate Batch */
-        post: operations["validate_batch_api_v1_batches__batch_id__validate_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/batches/{batch_id}/run": {
         parameters: {
             query?: never;
@@ -326,46 +244,6 @@ export interface paths {
          * @description 运行请求持锁固化最后保存的表单，再提交状态并派发队列消息。
          */
         post: operations["run_batch_api_v1_batches__batch_id__run_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/products/{product_id}/retry": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Retry Product
-         * @description 重试仍使用确认版本；用户保存过新版本时在入队前刷新输入快照。
-         */
-        post: operations["retry_product_api_v1_products__product_id__retry_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/batches/{batch_id}/cancel": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Cancel Batch
-         * @description 按运行/编辑相同的锁顺序记录取消，避免 worker 旧快照覆盖取消状态。
-         */
-        post: operations["cancel_batch_api_v1_batches__batch_id__cancel_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -392,6 +270,104 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/products/{product_id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Retry Product
+         * @description 重试仍使用确认版本；用户保存过新版本时在入队前刷新输入快照。
+         */
+        post: operations["retry_product_api_v1_products__product_id__retry_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/batches/{batch_id}/bulk-update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Bulk Update
+         * @description 批量修改先检查全部锁定商品，避免运行中部分行被改写。
+         */
+        post: operations["bulk_update_api_v1_batches__batch_id__bulk_update_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/batches/{batch_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Batch */
+        get: operations["get_batch_api_v1_batches__batch_id__get"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete Batch
+         * @description 删除非运行批次及其数据库明细和受管文件。
+         */
+        delete: operations["delete_batch_api_v1_batches__batch_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/batches/{batch_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel Batch
+         * @description 按运行/编辑相同的锁顺序记录取消，避免 worker 旧快照覆盖取消状态。
+         */
+        post: operations["cancel_batch_api_v1_batches__batch_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/batches/{batch_id}/validate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Validate Batch */
+        post: operations["validate_batch_api_v1_batches__batch_id__validate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/batches/{batch_id}/events": {
         parameters: {
             query?: never;
@@ -409,17 +385,37 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/batches/{batch_id}/artifacts": {
+    "/api/v1/batches/{batch_id}/result.xlsx": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** List Artifacts */
-        get: operations["list_artifacts_api_v1_batches__batch_id__artifacts_get"];
+        /** Download Batch Result */
+        get: operations["download_batch_result_api_v1_batches__batch_id__result_xlsx_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/batches/{batch_id}/refresh-export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Refresh Batch Export
+         * @description 显式使用当前资产与表单快照重建批次 XLSX。
+         */
+        post: operations["refresh_batch_export_api_v1_batches__batch_id__refresh_export_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -435,66 +431,6 @@ export interface paths {
         };
         /** Download Artifact */
         get: operations["download_artifact_api_v1_artifacts__artifact_id__download_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/artifacts/{artifact_id}/preview": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Preview Artifact
-         * @description 把 Excel/JSON/TXT 产物转换为受限的在线预览数据。
-         */
-        get: operations["preview_artifact_api_v1_artifacts__artifact_id__preview_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/assets/{asset_id}/preview": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Preview Asset
-         * @description 预览私有原始图片；先沿商品和批次链路校验所有权。
-         */
-        get: operations["preview_asset_api_v1_assets__asset_id__preview_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/batches/{batch_id}/generated-images": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * List Generated Images
-         * @description 按稳定槽位顺序返回生成图片及其策略元数据，不暴露本机文件路径。
-         */
-        get: operations["list_generated_images_api_v1_batches__batch_id__generated_images_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -543,35 +479,35 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/batches/{batch_id}/refresh-export": {
+    "/api/v1/assets/{asset_id}/preview": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        get?: never;
-        put?: never;
         /**
-         * Refresh Batch Export
-         * @description 显式使用当前资产与表单快照重建批次 XLSX。
+         * Preview Asset
+         * @description 预览私有原始图片；先沿商品和批次链路校验所有权。
          */
-        post: operations["refresh_batch_export_api_v1_batches__batch_id__refresh_export_post"];
+        get: operations["preview_asset_api_v1_assets__asset_id__preview_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/v1/batches/{batch_id}/result.xlsx": {
+    "/api/v1/batches/{batch_id}/artifacts": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** Download Batch Result */
-        get: operations["download_batch_result_api_v1_batches__batch_id__result_xlsx_get"];
+        /** List Artifacts */
+        get: operations["list_artifacts_api_v1_batches__batch_id__artifacts_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -597,15 +533,18 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/batches/{batch_id}/blockers": {
+    "/api/v1/artifacts/{artifact_id}/preview": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** List Batch Blockers */
-        get: operations["list_batch_blockers_api_v1_batches__batch_id__blockers_get"];
+        /**
+         * Preview Artifact
+         * @description 把 Excel/JSON/TXT 产物转换为受限的在线预览数据。
+         */
+        get: operations["preview_artifact_api_v1_artifacts__artifact_id__preview_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -631,6 +570,64 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/batches/{batch_id}/blockers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Batch Blockers */
+        get: operations["list_batch_blockers_api_v1_batches__batch_id__blockers_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/batches/{batch_id}/generated-images": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Generated Images
+         * @description 按稳定槽位顺序返回生成图片及其策略元数据，不暴露本机文件路径。
+         */
+        get: operations["list_generated_images_api_v1_batches__batch_id__generated_images_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/single-image-jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Single Image Jobs */
+        get: operations["list_single_image_jobs_api_v1_single_image_jobs_get"];
+        put?: never;
+        /**
+         * Create Single Image Job
+         * @description Validate an uploaded product image and dispatch its worker job.
+         */
+        post: operations["create_single_image_job_api_v1_single_image_jobs_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/single-image-jobs/{job_id}": {
         parameters: {
             query?: never;
@@ -642,10 +639,7 @@ export interface paths {
         get: operations["get_single_image_job_api_v1_single_image_jobs__job_id__get"];
         put?: never;
         post?: never;
-        /**
-         * Delete Single Image Job
-         * @description 删除已结束的单图任务及其本地产物。
-         */
+        /** Delete Single Image Job */
         delete: operations["delete_single_image_job_api_v1_single_image_jobs__job_id__delete"];
         options?: never;
         head?: never;
@@ -1233,6 +1227,9 @@ export interface components {
             /** @default draft */
             status: components["schemas"]["ProductStatus"];
             title?: components["schemas"]["SourceField_str_"];
+            main_image_title?: components["schemas"]["SourceField_str_"];
+            main_image_subtitle?: components["schemas"]["SourceField_str_"];
+            material?: components["schemas"]["SourceField_str_"];
             core_keyword?: components["schemas"]["SourceField_str_"];
             spu?: components["schemas"]["SourceField_str_"];
             category_id?: components["schemas"]["SourceField_str_"];
@@ -1244,6 +1241,12 @@ export interface components {
             product_height?: components["schemas"]["SourceField_float_"];
             /** Component Colors */
             component_colors?: string[];
+            /**
+             * Component Colors Source
+             * @default default
+             * @enum {string}
+             */
+            component_colors_source: "default" | "manual" | "extracted" | "sku_spec_name";
             size_template_id?: components["schemas"]["SourceField_str_"];
             listing?: components["schemas"]["ListingDraft-Input"];
             /** Form Data */
@@ -1302,6 +1305,9 @@ export interface components {
             /** @default draft */
             status: components["schemas"]["ProductStatus"];
             title?: components["schemas"]["SourceField_str_"];
+            main_image_title?: components["schemas"]["SourceField_str_"];
+            main_image_subtitle?: components["schemas"]["SourceField_str_"];
+            material?: components["schemas"]["SourceField_str_"];
             core_keyword?: components["schemas"]["SourceField_str_"];
             spu?: components["schemas"]["SourceField_str_"];
             category_id?: components["schemas"]["SourceField_str_"];
@@ -1313,6 +1319,12 @@ export interface components {
             product_height?: components["schemas"]["SourceField_float_"];
             /** Component Colors */
             component_colors?: string[];
+            /**
+             * Component Colors Source
+             * @default default
+             * @enum {string}
+             */
+            component_colors_source: "default" | "manual" | "extracted" | "sku_spec_name";
             size_template_id?: components["schemas"]["SourceField_str_"];
             listing?: components["schemas"]["ListingDraft-Output"];
             /** Form Data */
@@ -1580,72 +1592,6 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
-    list_single_image_jobs_api_v1_single_image_jobs_get: {
-        parameters: {
-            query?: never;
-            header?: {
-                "x-user-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SingleImageJobResponse"][];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    create_single_image_job_api_v1_single_image_jobs_post: {
-        parameters: {
-            query?: never;
-            header?: {
-                "x-user-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "multipart/form-data": components["schemas"]["Body_create_single_image_job_api_v1_single_image_jobs_post"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SingleImageJobResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     list_batches_api_v1_batches_get: {
         parameters: {
             query?: never;
@@ -1743,72 +1689,6 @@ export interface operations {
             };
         };
     };
-    get_batch_api_v1_batches__batch_id__get: {
-        parameters: {
-            query?: never;
-            header?: {
-                "x-user-id"?: string | null;
-            };
-            path: {
-                batch_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["BatchDetail"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    delete_batch_api_v1_batches__batch_id__delete: {
-        parameters: {
-            query?: never;
-            header?: {
-                "x-user-id"?: string | null;
-            };
-            path: {
-                batch_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["MessageResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     create_product_api_v1_batches__batch_id__products_post: {
         parameters: {
             query?: never;
@@ -1823,6 +1703,43 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["ProductDraft-Input"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProductDraft-Output"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upload_product_assets_api_v1_products__product_id__assets_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-user-id"?: string | null;
+            };
+            path: {
+                product_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_upload_product_assets_api_v1_products__product_id__assets_post"];
             };
         };
         responses: {
@@ -1916,43 +1833,6 @@ export interface operations {
             };
         };
     };
-    upload_product_assets_api_v1_products__product_id__assets_post: {
-        parameters: {
-            query?: never;
-            header?: {
-                "x-user-id"?: string | null;
-            };
-            path: {
-                product_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "multipart/form-data": components["schemas"]["Body_upload_product_assets_api_v1_products__product_id__assets_post"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ProductDraft-Output"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     delete_product_asset_api_v1_products__product_id__assets__asset_id__delete: {
         parameters: {
             query: {
@@ -2022,6 +1902,45 @@ export interface operations {
             };
         };
     };
+    upload_product_processing_api_v1_batches__batch_id__product_processing_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-user-id"?: string | null;
+            };
+            path: {
+                batch_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_upload_product_processing_api_v1_batches__batch_id__product_processing_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_imports_api_v1_batches__batch_id__imports_get: {
         parameters: {
             query?: never;
@@ -2071,45 +1990,6 @@ export interface operations {
         requestBody: {
             content: {
                 "multipart/form-data": components["schemas"]["Body_upload_import_api_v1_batches__batch_id__imports_post"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    upload_product_processing_api_v1_batches__batch_id__product_processing_post: {
-        parameters: {
-            query?: never;
-            header?: {
-                "x-user-id"?: string | null;
-            };
-            path: {
-                batch_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "multipart/form-data": components["schemas"]["Body_upload_product_processing_api_v1_batches__batch_id__product_processing_post"];
             };
         };
         responses: {
@@ -2275,76 +2155,6 @@ export interface operations {
             };
         };
     };
-    bulk_update_api_v1_batches__batch_id__bulk_update_post: {
-        parameters: {
-            query?: never;
-            header?: {
-                "x-user-id"?: string | null;
-            };
-            path: {
-                batch_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["BulkUpdateRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["BatchDetail"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    validate_batch_api_v1_batches__batch_id__validate_post: {
-        parameters: {
-            query?: never;
-            header?: {
-                "x-user-id"?: string | null;
-            };
-            path: {
-                batch_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ValidationResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     run_batch_api_v1_batches__batch_id__run_post: {
         parameters: {
             query?: never;
@@ -2361,6 +2171,37 @@ export interface operations {
                 "application/json": components["schemas"]["BatchRunRequest"];
             };
         };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MessageResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    recover_jobs_api_v1_maintenance_recover_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-user-id"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
             202: {
@@ -2415,6 +2256,109 @@ export interface operations {
             };
         };
     };
+    bulk_update_api_v1_batches__batch_id__bulk_update_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-user-id"?: string | null;
+            };
+            path: {
+                batch_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BulkUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BatchDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_batch_api_v1_batches__batch_id__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-user-id"?: string | null;
+            };
+            path: {
+                batch_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BatchDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_batch_api_v1_batches__batch_id__delete: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-user-id"?: string | null;
+            };
+            path: {
+                batch_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MessageResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     cancel_batch_api_v1_batches__batch_id__cancel_post: {
         parameters: {
             query?: never;
@@ -2448,24 +2392,26 @@ export interface operations {
             };
         };
     };
-    recover_jobs_api_v1_maintenance_recover_post: {
+    validate_batch_api_v1_batches__batch_id__validate_post: {
         parameters: {
             query?: never;
             header?: {
                 "x-user-id"?: string | null;
             };
-            path?: never;
+            path: {
+                batch_id: string;
+            };
             cookie?: never;
         };
         requestBody?: never;
         responses: {
             /** @description Successful Response */
-            202: {
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["MessageResponse"];
+                    "application/json": components["schemas"]["ValidationResponse"];
                 };
             };
             /** @description Validation Error */
@@ -2512,7 +2458,7 @@ export interface operations {
             };
         };
     };
-    list_artifacts_api_v1_batches__batch_id__artifacts_get: {
+    download_batch_result_api_v1_batches__batch_id__result_xlsx_get: {
         parameters: {
             query?: never;
             header?: {
@@ -2531,9 +2477,40 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    }[];
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    refresh_batch_export_api_v1_batches__batch_id__refresh_export_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-user-id"?: string | null;
+            };
+            path: {
+                batch_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MessageResponse"];
                 };
             };
             /** @description Validation Error */
@@ -2567,109 +2544,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    preview_artifact_api_v1_artifacts__artifact_id__preview_get: {
-        parameters: {
-            query?: never;
-            header?: {
-                "x-user-id"?: string | null;
-            };
-            path: {
-                artifact_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    preview_asset_api_v1_assets__asset_id__preview_get: {
-        parameters: {
-            query?: {
-                download?: boolean;
-            };
-            header?: {
-                "x-user-id"?: string | null;
-            };
-            path: {
-                asset_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    list_generated_images_api_v1_batches__batch_id__generated_images_get: {
-        parameters: {
-            query?: never;
-            header?: {
-                "x-user-id"?: string | null;
-            };
-            path: {
-                batch_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["GeneratedImagesResponse"];
                 };
             };
             /** @description Validation Error */
@@ -2750,7 +2624,42 @@ export interface operations {
             };
         };
     };
-    refresh_batch_export_api_v1_batches__batch_id__refresh_export_post: {
+    preview_asset_api_v1_assets__asset_id__preview_get: {
+        parameters: {
+            query?: {
+                download?: boolean;
+            };
+            header?: {
+                "x-user-id"?: string | null;
+            };
+            path: {
+                asset_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_artifacts_api_v1_batches__batch_id__artifacts_get: {
         parameters: {
             query?: never;
             header?: {
@@ -2769,7 +2678,9 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["MessageResponse"];
+                    "application/json": {
+                        [key: string]: unknown;
+                    }[];
                 };
             };
             /** @description Validation Error */
@@ -2783,7 +2694,7 @@ export interface operations {
             };
         };
     };
-    download_batch_result_api_v1_batches__batch_id__result_xlsx_get: {
+    download_validated_batch_result_api_v1_batches__batch_id__validated_result_xlsx_get: {
         parameters: {
             query?: never;
             header?: {
@@ -2816,14 +2727,49 @@ export interface operations {
             };
         };
     };
-    download_validated_batch_result_api_v1_batches__batch_id__validated_result_xlsx_get: {
+    preview_artifact_api_v1_artifacts__artifact_id__preview_get: {
         parameters: {
             query?: never;
             header?: {
                 "x-user-id"?: string | null;
             };
             path: {
-                batch_id: string;
+                artifact_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    download_optimized_copy_api_v1_products__product_id__optimized_copy_txt_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-user-id"?: string | null;
+            };
+            path: {
+                product_id: string;
             };
             cookie?: never;
         };
@@ -2884,14 +2830,14 @@ export interface operations {
             };
         };
     };
-    download_optimized_copy_api_v1_products__product_id__optimized_copy_txt_get: {
+    list_generated_images_api_v1_batches__batch_id__generated_images_get: {
         parameters: {
             query?: never;
             header?: {
                 "x-user-id"?: string | null;
             };
             path: {
-                product_id: string;
+                batch_id: string;
             };
             cookie?: never;
         };
@@ -2903,7 +2849,73 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["GeneratedImagesResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_single_image_jobs_api_v1_single_image_jobs_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-user-id"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SingleImageJobResponse"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_single_image_job_api_v1_single_image_jobs_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-user-id"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_create_single_image_job_api_v1_single_image_jobs_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SingleImageJobResponse"];
                 };
             };
             /** @description Validation Error */

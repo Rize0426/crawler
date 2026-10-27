@@ -23,6 +23,36 @@ def _has_nonblank_value(value: object) -> bool:
     return value is not None and bool(str(value).strip())
 
 
+def clean_main_source(draft: ProductDraft, output_dir: Path) -> Path | None:
+    """Follow generated main images back to the recorded unlabelled source."""
+    mains = [asset for asset in draft.assets if asset.valid and asset.role.value == "main"]
+    if not mains:
+        return None
+    selected = mains[0]
+    if (
+        selected.origin != "generated" and selected.slot != "00_product_main_text"
+        and "00_product_main_text" not in Path(selected.path).name
+    ):
+        return Path(selected.path)
+    for asset in draft.assets:
+        if asset.valid and (
+            asset.slot == "00_product_main_plain"
+            or (asset.origin == "product_processing" and asset.white_background)
+        ) and Path(asset.path).is_file():
+            return Path(asset.path)
+    audit_path = output_dir / "image_input_audit.json"
+    if audit_path.is_file():
+        try:
+            recorded = json.loads(audit_path.read_text(encoding="utf-8")).get("main")
+            source = Path(recorded) if recorded else None
+            generated_paths = {Path(asset.path).resolve() for asset in draft.assets if asset.origin == "generated"}
+            if source and source.is_file() and source.resolve() not in generated_paths and "00_product_main_text" not in source.name:
+                return source
+        except (OSError, ValueError, TypeError):
+            pass
+    return None
+
+
 class ServiceOptions(BaseModel):
     offline: bool = False
     skip_copy: bool = False
@@ -231,6 +261,15 @@ def context_from_product(
         "dimension_details": dimension_details,
         "detail_facts": detail_facts,
         "component_colors": draft.component_colors,
+        **({
+            "main_image_template": {
+                "main_image_title": draft.main_image_title.value,
+                "main_image_subtitle": draft.main_image_subtitle.value,
+                "material": draft.material.value,
+                "component_colors": draft.component_colors,
+                "dimensions_mm": [draft.product_length.value, draft.product_width.value, draft.product_height.value],
+            },
+        } if template_key == "douyin-miaoshou-v1" else {}),
         "prepared_white_main_sha256": next((
             asset.sha256 for asset in draft.assets
             if asset.valid and asset.role.value == "main" and asset.origin == "product_processing"
@@ -262,8 +301,8 @@ def context_from_product(
     # 导出业务事实每次刷新，生图输入按确认版本保留独立快照。
     save_json(facts_path, facts)
     atomic_write_text(draft_path, draft.model_dump_json(indent=2))
-    main_assets = [asset for asset in draft.assets if asset.valid and asset.role.value == "main"]
-    seed_images = [Path(main_assets[0].path)] if main_assets else []
+    main_source = clean_main_source(draft, output_dir)
+    seed_images = [main_source] if main_source else []
     reference_images = [
         Path(asset.path) for asset in draft.assets
         if asset.valid and asset.role.value == "style_reference"

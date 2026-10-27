@@ -1,0 +1,253 @@
+{
+  "source": "D:\\cmy\\crawler\\output\\product-processing-check\\white-main.jpg",
+  "all_values_are_layout_examples": true,
+  "network_requests": 0,
+  "results": [
+    {
+      "ok": true,
+      "route": "local",
+      "reference_mode": "input_main_only",
+      "generation_method": "local_orange_frame",
+      "image_model": null,
+      "output": "D:\\cmy\\crawler\\resources\\main-image-templates\\orange-frame-v1\\production-tests\\title-5-480.jpg",
+      "width": 480,
+      "height": 480,
+      "file_size_bytes": 85266,
+      "attempts": 0,
+      "source_sha256": "001e6f3b387535fc3b55c1be2b1db375d69a0764fada2310b62ffdcdeefac7f8",
+      "template": {
+        "renderer": "orange-frame-arc-v1",
+        "layout.json": "a8038d9c14ba47c201ecef6ac0c07204e01c5a0e3599e33756052b43974c2408",
+        "template-background.png": "a6dcaf4994422b9f72d164f1b2137d3e42508f17752025cc25eb100bd5c9a994",
+        "NotoSansSC-VF.ttf": "763146584cf0710223441356b4395e279021b0806c196614377a7a0174ae074a"
+      },
+      "rendered_title": {
+        "text": "河狸盖个章",
+        "font_size": 171,
+        "rendered_box": [
+          190,
+          53,
+          1056,
+          278
+        ]
+      },
+      "rendered_subtitle": {
+        "text": "创意按压摆件",
+        "font_size": 52,
+        "rendered_box": [
+          470,
+          267,
+          788,
+          324
+        ]
+      },
+      "footer": {
+        "colors": {
+          "text": "奶茶棕/奶油白/番茄红",
+          "font_size": 30,
+          "box": [
+            408,
+            1126,
+            760,
+            1175
+          ]
+        },
+        "material": {
+          "text": "PLA",
+          "font_size": 30,
+          "box": [
+            178,
+            1125,
+            253,
+            1175
+          ]
+        },
+        "dimensions": {
+          "text": "约 86×66×72 mm",
+          "font_size": 27,
+          "box": [
+            950,
+            1126,
+            1194,
+            1175
+          ]
+        }
+      },
+      "colors_displayed": [
+        "奶茶棕",
+        "奶油白",
+        "番茄红"
+      ],
+      "colors_input": [
+        "奶茶棕",
+        "奶油白",
+        "番茄红",
+        "深咖"
+      ]
+    },
+    {
+      "ok": true,
+      "route": "local",
+      "reference_mode": "input_main_only",
+      "generation_method": "local_orange_frame",
+      "image_model": null,
+      "output": "D:\\cmy\\crawler\\resources\\main-image-templates\\orange-frame-v1\\production-tests\\title-6-480.jpg",
+      "width": 480,
+      "height": 480,
+      "file_size_bytes": 86683,
+      "attempts": 0,
+      "source_sha256": "001e6f3b387535fc3b55c1be2b1db375d69a0764fada2310b62ffdcdeefac7f8",
+      "template": {
+        "renderer": "orange-frame-arc-v1",
+        "layout.json": "a8038d9c14ba47c201ecef6ac0c07204e01c5a0e3599e33756052b43974c2408",
+        "template-background.png": "a6dcaf4994422b9f72d164f1b2137d3e42508f17752025cc25eb100bd5c9a994",
+        "NotoSansSC-VF.ttf": "763146584cf0710223441356b4395e279021b0806c196614377a7a0174ae074a"
+      },
+      "rendered_title": {
+        "text": "河狸先盖个章",
+        "font_size": 158,
+        "rendered_box": [
+          146,
+          59,
+          1102,
+          272
+        ]
+      },
+      "rendered_subtitle": {
+        "text": "创意按压摆件",
+        "font_size": 52,
+        "rendered_box": [
+          470,
+          267,
+          788,
+          324
+        ]
+      },
+      "footer": {
+        "colors": {
+          "text": "奶茶棕/奶油白/番茄红",
+          "font_size": 30,
+          "box": [
+            408,
+            1126,
+            760,
+            1175
+          ]
+        },
+        "material": {
+          "text": "PLA",
+          "font_size": 30,
+          "box": [
+            178,
+            1125,
+            253,
+            1175
+          ]
+        },
+        "dimensions": {
+          "text": "约 86×66×72 mm",
+          "font_size": 27,
+          "box": [
+            950,
+            1126,
+            1194,
+            1175
+          ]
+        }
+      },
+      "colors_displayed": [
+        "奶茶棕",
+        "奶油白",
+        "番茄红"
+      ],
+      "colors_input": [
+        "奶茶棕",
+        "奶油白",
+        "番茄红",
+        "深咖"
+      ]
+    },
+    {
+      "ok": true,
+      "route": "local",
+      "reference_mode": "input_main_only",
+      "generation_method": "local_orange_frame",
+      "image_model": null,
+      "output": "D:\\cmy\\crawler\\resources\\main-image-templates\\orange-frame-v1\\production-tests\\title-7-480.jpg",
+      "width": 480,
+      "height": 480,
+      "file_size_bytes": 85553,
+      "attempts": 0,
+      "source_sha256": "001e6f3b387535fc3b55c1be2b1db375d69a0764fada2310b62ffdcdeefac7f8",
+      "template": {
+        "renderer": "orange-frame-arc-v1",
+        "layout.json": "a8038d9c14ba47c201ecef6ac0c07204e01c5a0e3599e33756052b43974c2408",
+        "template-background.png": "a6dcaf4994422b9f72d164f1b2137d3e42508f17752025cc25eb100bd5c9a994",
+        "NotoSansSC-VF.ttf": "763146584cf0710223441356b4395e279021b0806c196614377a7a0174ae074a"
+      },
+      "rendered_title": {
+        "text": "河狸先来盖个章",
+        "font_size": 136,
+        "rendered_box": [
+          144,
+          73,
+          1104,
+          258
+        ]
+      },
+      "rendered_subtitle": {
+        "text": "创意按压摆件",
+        "font_size": 52,
+        "rendered_box": [
+          470,
+          267,
+          788,
+          324
+        ]
+      },
+      "footer": {
+        "colors": {
+          "text": "奶茶棕/奶油白/番茄红",
+          "font_size": 30,
+          "box": [
+            408,
+            1126,
+            760,
+            1175
+          ]
+        },
+        "material": {
+          "text": "PLA",
+          "font_size": 30,
+          "box": [
+            178,
+            1125,
+            253,
+            1175
+          ]
+        },
+        "dimensions": {
+          "text": "约 86×66×72 mm",
+          "font_size": 27,
+          "box": [
+            950,
+            1126,
+            1194,
+            1175
+          ]
+        }
+      },
+      "colors_displayed": [
+        "奶茶棕",
+        "奶油白",
+        "番茄红"
+      ],
+      "colors_input": [
+        "奶茶棕",
+        "奶油白",
+        "番茄红",
+        "深咖"
+      ]
+    }
+  ]
+}

@@ -34,6 +34,7 @@ import {
 import { AlertCircle, ArrowLeft, Check, CheckCircle2, ChevronLeft, ChevronRight, Clipboard, Download, Eye, FileCheck2, LoaderCircle, Play, Plus, RotateCcw, Save, Trash2, Upload, X } from 'lucide-vue-next'
 import { api, type ArtifactPreview, type GeneratedImage, type GeneratedImageProduct, type ImportRecord, type ProductDraft } from '../api/client'
 import { useWorkspaceStore } from '../stores/workspace'
+import { confirmMissingMainImageFields } from '../utils/mainImageFields'
 
 const route = useRoute()
 const router = useRouter()
@@ -81,6 +82,14 @@ function cloneDraft(product: ProductDraft): ProductDraft {
   // 兼容旧批次与尚未更新的 OpenAPI 快照，确保新增字段在页面内具有稳定默认值。
   draft.stage_snapshot = draft.stage_snapshot || {}
   draft.generation_snapshot = draft.generation_snapshot || {}
+  const defaultField = (value: string | null) => ({
+    value, source: 'default' as const, source_file: null, confidence: 1, confirmed: false, warnings: [],
+  })
+  draft.main_image_title ??= defaultField(null)
+  draft.main_image_subtitle ??= defaultField('创意按压摆件')
+  draft.material ??= defaultField('PLA')
+  draft.component_colors ??= []
+  draft.component_colors_source ??= 'default'
   draft.skus.forEach((sku) => {
     sku.upload_sku_image = sku.upload_sku_image === true
     sku.sku_spec_name = sku.sku_spec_name || {
@@ -137,6 +146,7 @@ const isAmazonForm = computed(() => templateKey.value === 'amazon-us-v1')
 const resultFileLabel = computed(() => isMiaoshouForm.value ? '妙手批量导入 XLSX' : 'Amazon 批量导入 XLSX')
 const imageStrategyLabels: Record<string, string> = {
   'zh-cn-six-v1': '中文六图',
+  'zh-cn-six-v2': '中文六图',
   'amazon-detail-four-v1': 'Amazon 四图',
   'legacy-four-v1': '历史四图',
 }
@@ -684,6 +694,20 @@ function markManual(field: { source: string; confirmed: boolean }) {
   field.confirmed = true
 }
 
+async function confirmMainImageFields(drafts: ProductDraft[]) {
+  if (!isMiaoshouForm.value) return true
+  return confirmMissingMainImageFields(drafts, (message) => ElMessageBox.confirm(
+    message, '主图信息不完整',
+    { confirmButtonText: '留空并继续', cancelButtonText: '返回补充', type: 'warning' },
+  ))
+}
+
+async function saveAndConfirmMainImageFields(productId: string) {
+  if (!isMiaoshouForm.value) return true
+  const saved = localDraft.value?.id === productId ? await save.mutateAsync() : productById.value.get(productId)
+  return saved ? confirmMainImageFields([saved]) : false
+}
+
 async function openArtifactPreview(artifact: { id: string; filename: string }) {
   previewName.value = artifact.filename
   previewVisible.value = true
@@ -740,13 +764,16 @@ async function confirmAndRun() {
   runPending.value = true
   try {
     if (localDraft.value) await save.mutateAsync()
+    const currentBatch = await batch.refetch()
+    const currentProducts = currentBatch.data?.products ?? products.value
+    if (!await confirmMainImageFields(currentProducts)) return
     const validation = await api.validateBatch(batchId.value)
     validationIssues.value = validation.issues
     if (!validation.valid) {
       ElMessage.error(`存在 ${validation.issues.length} 个阻塞项，请先修正`)
       return
     }
-    for (const product of products.value.filter((item) => item.status === 'draft')) await api.confirmProduct(product.id)
+    for (const product of currentProducts.filter((item) => item.status === 'draft')) await api.confirmProduct(product.id)
     await api.runBatch(batchId.value)
     await batch.refetch()
     await refreshResults()
@@ -806,6 +833,7 @@ async function cancelBatch() {
 async function retryProduct(productId: string) {
   retryingProductId.value = productId
   try {
+    if (!await saveAndConfirmMainImageFields(productId)) return
     await api.retryProduct(productId)
     await queryClient.invalidateQueries({ queryKey: ['batch', batchId.value] })
     ElMessage.success('商品已重新入队')
@@ -821,6 +849,7 @@ async function retryGeneratedImage(productId: string, slot: string) {
   if (retryingImageKeys.value.has(key)) return
   retryingImageKeys.value = new Set([...retryingImageKeys.value, key])
   try {
+    if (slot === '00_product_main_text' && !await saveAndConfirmMainImageFields(productId)) return
     const response = await api.retryGeneratedImage(productId, slot)
     queryClient.setQueryData<{ products: GeneratedImageProduct[] }>(['generated-images', batchId.value], (previous) => previous && ({
       ...previous,
@@ -963,6 +992,10 @@ onBeforeUnmount(() => {
               <el-form label-position="top" class="form-grid" :disabled="editingLocked">
                 <el-form-item label="商品ID" required><el-input v-model="localDraft.spu.value" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.spu)" /><small class="field-source">同一商品的多个 SKU 共用该商品ID</small></el-form-item>
                 <el-form-item label="中文商品标题" required><el-input v-model="localDraft.title.value" :minlength="selectedTemplate?.title_min_length ?? 1" :maxlength="selectedTemplate?.title_max_length ?? 150" show-word-limit @update:model-value="markManual(localDraft.title)" /><small class="field-source">1-150 个字符 · {{ sourceLabel[localDraft.title.source] }}</small></el-form-item>
+                <el-form-item label="主标题"><el-input v-model="localDraft.main_image_title.value" @update:model-value="markManual(localDraft.main_image_title)" /></el-form-item>
+                <el-form-item label="副标题"><el-input v-model="localDraft.main_image_subtitle.value" @update:model-value="markManual(localDraft.main_image_subtitle)" /></el-form-item>
+                <el-form-item label="材质"><el-input v-model="localDraft.material.value" @update:model-value="markManual(localDraft.material)" /></el-form-item>
+                <el-form-item label="组成颜色"><el-select v-model="localDraft.component_colors" multiple filterable allow-create default-first-option placeholder="输入颜色后回车" @update:model-value="localDraft.component_colors_source = 'manual'"><el-option v-for="color in localDraft.component_colors" :key="color" :label="color" :value="color" /></el-select></el-form-item>
                 <el-form-item label="商品长度（mm）"><el-input-number v-model="localDraft.product_length.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.product_length)" /></el-form-item>
                 <el-form-item label="商品宽度（mm）"><el-input-number v-model="localDraft.product_width.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.product_width)" /></el-form-item>
                 <el-form-item label="商品高度（mm）"><el-input-number v-model="localDraft.product_height.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.product_height)" /></el-form-item>
@@ -982,7 +1015,7 @@ onBeforeUnmount(() => {
                 <el-form-item label="商品长度（mm）" required><el-input-number v-model="localDraft.product_length.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.product_length)" /></el-form-item>
                 <el-form-item label="商品宽度（mm）" required><el-input-number v-model="localDraft.product_width.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.product_width)" /></el-form-item>
                 <el-form-item label="商品高度（mm）" required><el-input-number v-model="localDraft.product_height.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.product_height)" /></el-form-item>
-                <el-form-item label="商品配色 / 组成色"><el-select v-model="localDraft.component_colors" multiple filterable allow-create default-first-option placeholder="输入颜色后回车"><el-option v-for="color in localDraft.component_colors" :key="color" :label="color" :value="color" /></el-select><small class="field-source">同一商品的固定配色，不生成颜色选项或额外 SKU</small></el-form-item>
+                <el-form-item label="商品配色 / 组成色"><el-select v-model="localDraft.component_colors" multiple filterable allow-create default-first-option placeholder="输入颜色后回车" @update:model-value="localDraft.component_colors_source = 'manual'"><el-option v-for="color in localDraft.component_colors" :key="color" :label="color" :value="color" /></el-select><small class="field-source">同一商品的固定配色，不生成颜色选项或额外 SKU</small></el-form-item>
                 <el-form-item label="尺码模板 ID"><el-input v-model="localDraft.size_template_id.value" inputmode="numeric" @update:model-value="markManual(localDraft.size_template_id)" /><small class="field-source">非必填；填写时仅限 0-999999</small></el-form-item>
                 <el-form-item label="物流标签（空白默认为 1）"><el-input-number v-model="localDraft.dangerous_goods_code.value" :min="0" controls-position="right" @update:model-value="markManual(localDraft.dangerous_goods_code)" /></el-form-item>
               </el-form>

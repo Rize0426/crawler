@@ -53,6 +53,21 @@ def idempotency_key(context: PipelineContext, step: StepName) -> str:
         "input_assets": context.model_dump(mode="json", include={"input_assets"})["input_assets"],
         "service_options": context.service_options.model_dump(mode="json"),
     }
+    if step == StepName.GENERATE_IMAGES and context.template_key == "douyin-miaoshou-v1":
+        from app.generation.main_template import template_fingerprint
+
+        payload["main_image_template"] = template_fingerprint()
+    if context.template_key == "douyin-miaoshou-v1" and step == StepName.UPLOAD_ASSETS:
+        results_path = context.output_dir / "image_results.json"
+        payload["generated_results"] = _file_fingerprint(results_path)
+        if results_path.is_file():
+            results = json.loads(results_path.read_text(encoding="utf-8"))
+            payload["generated_files"] = [
+                _file_fingerprint(Path(item["output"])) for item in results
+                if item.get("ok") and item.get("output")
+            ]
+    if context.template_key == "douyin-miaoshou-v1" and step == StepName.EXPORT_PRODUCT:
+        payload["uploaded_assets"] = _file_fingerprint(context.output_dir / "oss_assets.json")
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -570,6 +585,45 @@ def generate_images(context: PipelineContext) -> StageResult:
         product_name = str(facts.get("product_name") or title).strip()
         product_info = str(facts.get("product_info") or product_copy).strip()
 
+        def slot_input_key(slot: str) -> str:
+            payload: dict[str, Any] = {
+                "slot": slot, "main": [_file_fingerprint(path) for path in current.seed_images[:1]],
+                "options": current.service_options.model_dump(mode="json"),
+                "config_version": current.config_version,
+            }
+            if current.template_key != "douyin-miaoshou-v1":
+                payload["stage_key"] = stage_key
+            if slot == "00_product_main_text" and facts.get("main_image_template") is not None:
+                from app.generation.main_template import template_fingerprint
+
+                payload.update(fields=facts["main_image_template"], template=template_fingerprint())
+            elif slot == "00_product_main_plain":
+                payload["renderer"] = "local-plain-v1"
+            else:
+                payload.update(
+                    title=title if slot in main_slots else None,
+                    product_name=product_name if slot in main_slots else None,
+                    product_copy=product_copy, template=template, module=module_by_slot.get(slot),
+                    language=current.image_text_language.value, source=route.source.value,
+                    component_colors=facts.get("component_colors"), sku_count=facts.get("sku_count"),
+                    references=[_file_fingerprint(path) for path in references[1:]],
+                    generation_references=[_file_fingerprint(path) for path in external_reference_paths],
+                    specification_copy=specification_copy if slot == "04_dimensions_specs" else None,
+                    detail_facts=detail_facts if slot in {"02_detail_closeup", "03_features_function"} else None,
+                    detail_options=detail_options,
+                    models={key: value for key, value in config.items()
+                            if key in {"AIHUB_IMAGE_MODEL", "AIHUB_IMAGE_FALLBACK_MODEL", "AIHUB_TEXT_MODEL", "AIHUB_IMAGE_QUALITY"}},
+                )
+            return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+        def finish_slot(result: dict[str, Any], slot: str, input_key: str) -> None:
+            result.update(slot=slot, input_key=input_key)
+            if result.get("ok") and result.get("output") and Path(result["output"]).is_file():
+                result["output_sha256"] = hashlib.sha256(Path(result["output"]).read_bytes()).hexdigest()
+            results.append(result)
+            save_json(current.output_dir / f"{slot}.response.json", result)
+            checkpoint()
+
         def checkpoint() -> None:
             save_json(checkpoint_path, {"idempotency_key": stage_key, "images": results})
 
@@ -586,17 +640,29 @@ def generate_images(context: PipelineContext) -> StageResult:
 
         for slot_spec in requested_slots:
             slot = slot_spec.slot
-            request_scope = f"{stage_key}:{slot}"
+            input_key = slot_input_key(slot)
+            request_scope = f"{current.product_id}:{input_key}"
             if current.force_image_generation:
                 request_scope += f":manual:{current.image_task_attempt}"
             elif current.subject_retry_strategy:
                 request_scope += f":subject-retry:{current.image_task_attempt}"
             request_key = hashlib.sha256(request_scope.encode("utf-8")).hexdigest()
             previous = previous_results.get(slot)
+            # A form version change need not invalidate unrelated, paid detail images.
+            response_path = current.output_dir / f"{slot}.response.json"
+            if response_path.is_file():
+                try:
+                    cached = json.loads(response_path.read_text(encoding="utf-8"))
+                    if cached.get("input_key") == input_key:
+                        previous = cached
+                except (OSError, ValueError, TypeError):
+                    pass
             if (
                 not current.force_image_generation and not current.subject_retry_strategy
                 and previous and previous.get("ok")
+                and previous.get("input_key", input_key) == input_key
                 and previous.get("output") and Path(str(previous["output"])).is_file()
+                and (not previous.get("output_sha256") or previous["output_sha256"] == hashlib.sha256(Path(previous["output"]).read_bytes()).hexdigest())
             ):
                 results.append(previous)
                 continue
@@ -636,13 +702,12 @@ def generate_images(context: PipelineContext) -> StageResult:
                         current.output_dir / "images" / f"{slot}{retry_suffix}.jpg",
                         current.seed_images[0], slot=slot, product_title=title,
                         product_name=product_name, component_colors=facts.get("component_colors"),
+                        **({"template_fields": facts["main_image_template"]}
+                           if slot == "00_product_main_text" and "main_image_template" in facts else {}),
                         progress_callback=lambda snapshot, slot=slot, completed=len(results): slot_progress(snapshot, slot, completed),
                         cancel_check=current.cancel_check,
                     )
-                result["slot"] = slot
-                results.append(result)
-                save_json(current.output_dir / f"{slot}.response.json", result)
-                checkpoint()
+                finish_slot(result, slot, input_key)
                 if not result.get("ok") and not result.get("skipped"):
                     issues.append(ValidationIssue(
                         level=IssueLevel.ERROR,
@@ -715,10 +780,7 @@ def generate_images(context: PipelineContext) -> StageResult:
                     cancel_check=current.cancel_check,
                     **detail_options,
                 )
-            result["slot"] = slot
-            results.append(result)
-            save_json(current.output_dir / f"{slot}.response.json", result)
-            checkpoint()
+            finish_slot(result, slot, input_key)
             if not result.get("ok") and not result.get("skipped"):
                 issues.append(ValidationIssue(
                     level=IssueLevel.ERROR,

@@ -20,7 +20,7 @@ from app.api import artifact_routes as artifact_api
 from app.api import import_routes as import_api
 from app.api.batch_routes import list_platform_templates
 from app.domain.contracts import AssetRole, FieldSource, InputAsset, ProductDraft, SkuDraft, SourceField
-from app.export.batch_excel import VerifiedAssetUrls, export_batch
+from app.export.batch_excel import VerifiedAssetUrls, export_batch, miaoshou_product_rows
 from app.export.copy_adapter import adapt_listing_for_template
 from app.export.templates import get_platform_template
 from app.generation.profiles import image_profile
@@ -84,7 +84,7 @@ SKU库存：100
         self.assertEqual(template.title_label, "中文商品标题")
         self.assertEqual(template.title_min_length, 1)
         self.assertFalse(template.spec_required)
-        self.assertEqual(template.image_profile, "zh-cn-six-v1")
+        self.assertEqual(template.image_profile, "zh-cn-six-v2")
         self.assertEqual(template.export_profile, "miaoshou-v1")
         amazon = next(item for item in templates if item.key == "amazon-us-v1")
         self.assertEqual(amazon.image_profile, "amazon-detail-four-v1")
@@ -189,7 +189,7 @@ SKU库存：100
         self.assertEqual(hashlib.sha256(template.template_path.read_bytes()).hexdigest(), mapping["template_sha256"])
         profile = image_profile(template.key, template.copy_language)
         self.assertEqual(profile.expected_count, 6)
-        self.assertEqual(profile.slots[0].slot, "00_product_main_plain")
+        self.assertEqual(profile.slots[0].slot, "00_product_main_text")
         self.assertEqual(profile.slots[-1].slot, "04_dimensions_specs")
 
     def test_chinese_adapter_and_validation_do_not_require_amazon_fields(self) -> None:
@@ -245,7 +245,7 @@ SKU库存：100
             rows = workbook_rows(report["artifacts"]["full"])
             self.assertEqual(rows[2][1], "中文来源标题")
 
-    def test_export_uses_generated_plain_url_for_k_and_p_first_item(self) -> None:
+    def test_export_uses_generated_template_url_for_k_and_p_first_item(self) -> None:
         product = make_product()
         profile = image_profile("douyin-miaoshou-v1", "zh-CN")
         generated = {item.slot: f"https://cdn.example/{item.slot}.jpg" for item in profile.slots}
@@ -267,9 +267,11 @@ SKU库存：100
             self.assertEqual(rows[1][0:3], ("商品ID", "商品标题", "SKU规格名称"))
             self.assertEqual(len(rows), 4)
             for row in rows[2:]:
-                plain = row[10]
+                main = row[10]
                 details = row[15].split(",")
-                self.assertEqual(plain, details[0])
+                self.assertEqual(main, generated["00_product_main_text"])
+                self.assertEqual(main, details[0])
+                self.assertEqual(details, [generated[item.slot] for item in profile.slots])
                 self.assertEqual(len(details), 6)
             self.assertEqual(rows[2][2], "红")
             self.assertEqual(rows[2][3], "红")
@@ -298,6 +300,16 @@ SKU库存：100
 
         self.assertEqual(rows[2][2:4], ("颜色", "颜色"))
         self.assertEqual(rows[3][2:4], ("蓝色", "蓝色"))
+
+    def test_export_never_falls_back_to_plain_when_template_main_is_missing(self) -> None:
+        generated = {item.slot: f"https://cdn.example/{item.slot}.jpg" for item in image_profile(
+            "douyin-miaoshou-v1", "zh-CN",
+        ).slots if item.slot != "00_product_main_text"}
+        rows, issues = miaoshou_product_rows(
+            make_product(), VerifiedAssetUrls(generated_by_slot=generated, verified=True), first_excel_row=3,
+        )
+        self.assertTrue(issues)
+        self.assertTrue(all(not row["main_image_1"] for row in rows))
 
     def test_explicit_empty_attributes_do_not_fall_back_to_selling_points(self) -> None:
         product = make_product()

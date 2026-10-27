@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 import rarfile
 
 from app.domain.contracts import AssetRole, FieldSource, InputAsset, ProductDraft, SourceField, SkuDraft
+from app.domain.main_image import fill_component_colors, fill_import_sku_colors, fill_main_image_fields
 from app.http_client import http_json
 from app.importers.listing import (
     extract_bullet_lines,
@@ -43,12 +44,16 @@ _NESTED_ARCHIVES = {".zip", ".rar", ".7z", ".tar", ".gz"}
 _FACT_FIELDS = {
     "spu", "category_id", "brand_id", "dangerous_goods_code", "weight",
     "product_length", "product_width", "product_height", "product_dimensions", "dimension_unit",
-    "component_colors", "colors", "size_template_id", "skus",
+    "component_colors", "colors", "size_template_id", "skus", "product_name",
+    "main_image_title", "main_image_subtitle", "material",
 }
 
 # 商品基础信息的中英文别名；标签归一化后再匹配，兼容常见的表单导出写法。
 _FIELD_ALIASES = {
     "title": ("title", "producttitle", "productname", "商品标题", "商品名称", "产品名称", "标题", "英文标题", "englishtitle", "suggestedtitle"),
+    "main_image_title": ("mainimagetitle", "main_image_title", "主标题", "主图标题"),
+    "main_image_subtitle": ("mainimagesubtitle", "main_image_subtitle", "副标题", "主图副标题"),
+    "material": ("material", "材质", "商品材质"),
     "spu": (
         "spu", "spu编码", "商品id", "商品ID", "商品组编码", "商品组id",
         "产品组编码", "styleid", "商品编号", "SPU（商品组编码）",
@@ -62,7 +67,7 @@ _FIELD_ALIASES = {
     "product_height": ("productheight", "product_height", "商品高度", "产品高度", "高度", "高"),
     "component_colors": (
         "componentcolors", "component_colors", "colors", "colours",
-        "商品配色", "组成色", "固定配色", "颜色", "配色",
+        "商品配色", "组成色", "组成颜色", "固定配色", "颜色", "配色",
     ),
     "size_template_id": ("sizetemplateid", "size_template_id", "尺码模板id", "尺码表id", "尺寸模板id"),
 }
@@ -369,13 +374,8 @@ def apply_fact_fields(draft: ProductDraft, values: dict[str, Any] | None, *, sou
     for name in ("product_length", "product_width", "product_height"):
         if getattr(draft, name).value in (None, ""):
             fill(name, values.get(name), minimum=0)
-    colors = values.get("component_colors", values.get("colors"))
-    if isinstance(colors, str):
-        colors = re.split(r"[,，、;/；|]+", colors)
-    if isinstance(colors, list) and not draft.component_colors:
-        draft.component_colors = list(dict.fromkeys(
-            str(color).strip() for color in colors if str(color).strip()
-        ))
+    fill_component_colors(draft, values.get("component_colors", values.get("colors")))
+    fill_main_image_fields(draft, values, source=source, source_file=source_file)
     return draft
 
 
@@ -553,6 +553,8 @@ def _source(value: Any, source_file: str, source: FieldSource = FieldSource.TXT)
 def _merge_field(current: SourceField[Any], incoming: SourceField[Any], field_name: str, draft: ProductDraft) -> SourceField[Any]:
     """只填空值；已有人工值或不同非空值时记录冲突。"""
 
+    if current.source == FieldSource.MANUAL and current.value in (None, ""):
+        return current
     if current.value in (None, ""):
         return incoming
     if incoming.value not in (None, "") and current.value != incoming.value:
@@ -577,6 +579,8 @@ def import_txt(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
         field_name = _alias_field(document_label(match.group(1)))
         if field_name and not (path.suffix.lower() == ".docx" and field_name == "product_dimensions"):
             fact_values[field_name] = match.group(2).strip()
+        if _normalize_label(document_label(match.group(1))) in {"productname", "商品名称", "产品名称"}:
+            fact_values["product_name"] = match.group(2).strip()
     apply_fact_fields(result, fact_values, source_file=path.name, source=FieldSource.TXT)
     if document_sections:
         for field, value in document_sections.items():
@@ -745,7 +749,8 @@ def import_txt(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
     parsed_skus = _parse_txt_skus(lines, path.name)
     if parsed_skus:
         result.skus = parsed_skus
-    return result
+    fill_main_image_fields(result, document_sections, source=FieldSource.TXT, source_file=path.name)
+    return fill_import_sku_colors(result)
 
 
 def import_docx(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
@@ -803,13 +808,8 @@ def apply_vision_form_data(
         for field_name, value in zip(("product_length", "product_width", "product_height"), parsed_dimensions):
             current_field = getattr(draft, field_name)
             setattr(draft, field_name, fill(current_field, value, field_name))
-    colors = form_data.get("component_colors")
-    if isinstance(colors, str):
-        colors = re.split(r"[,，、;/；|]+", colors)
-    if isinstance(colors, list) and not draft.component_colors:
-        draft.component_colors = list(dict.fromkeys(
-            str(color).strip() for color in colors if str(color).strip()
-        ))
+    fill_component_colors(draft, form_data.get("component_colors"))
+    fill_main_image_fields(draft, form_data, source=FieldSource.VISION, source_file=source_file)
     selling_points = form_data.get("selling_points")
     if isinstance(selling_points, list):
         for index, value in enumerate(selling_points[:5]):
@@ -847,18 +847,14 @@ def import_json(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
         if parsed:
             for field_name, value in zip(("product_length", "product_width", "product_height"), parsed):
                 facts.setdefault(field_name, value)
-    for field_name in _FACT_FIELDS - {"skus", "dimension_unit", "product_dimensions", "component_colors", "colors"}:
+    template_fields = {"product_name", "main_image_title", "main_image_subtitle", "material"}
+    for field_name in _FACT_FIELDS - {"skus", "dimension_unit", "product_dimensions", "component_colors", "colors"} - template_fields:
         if field_name in facts:
             current = getattr(result, field_name)
             incoming = _source(facts[field_name], path.name, FieldSource.STRUCTURED_FILE)
             setattr(result, field_name, _merge_field(current, incoming, field_name, result))
-    colors = facts.get("component_colors", facts.get("colors"))
-    if isinstance(colors, str):
-        colors = re.split(r"[,，、;/；|]+", colors)
-    if isinstance(colors, list) and not result.component_colors:
-        result.component_colors = list(dict.fromkeys(
-            str(color).strip() for color in colors if str(color).strip()
-        ))
+    fill_component_colors(result, facts.get("component_colors", facts.get("colors")))
+    fill_main_image_fields(result, facts, source=FieldSource.STRUCTURED_FILE, source_file=path.name)
     if isinstance(facts.get("skus"), list) and facts["skus"]:
         skus: list[SkuDraft] = []
         for item in facts["skus"]:
@@ -875,7 +871,7 @@ def import_json(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
             skus.append(sku)
         if skus:
             result.skus = skus
-    return result
+    return fill_import_sku_colors(result)
 
 
 class _ArchiveMember(Protocol):

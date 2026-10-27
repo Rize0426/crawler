@@ -40,6 +40,8 @@ function product(): ProductDraft {
   return {
     id: 'product-1', batch_id: 'batch-1', version: 1, status: 'draft',
     title: field('Original title'), spu: field('SPU-1'), core_keyword: field(),
+    main_image_title: field('河狸盖个章'), main_image_subtitle: field('创意按压摆件'),
+    material: field('PLA'), component_colors_source: 'default',
     category_id: field(), brand_id: field(), weight: field<number>(), product_length: field<number>(),
     product_width: field<number>(), product_height: field<number>(), component_colors: [], size_template_id: field(), dangerous_goods_code: field<number>(),
     listing: { english_title: field(), bullet_points: Array.from({ length: 5 }, () => field()),
@@ -83,7 +85,7 @@ async function mountPage() {
       ElButton: { props: ['disabled', 'loading'], template: '<button :disabled="disabled || loading"><slot /></button>' },
       ElInput: { props: ['modelValue'], emits: ['update:modelValue'],
         template: '<input :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)" />' },
-      ElSelect: { props: ['modelValue', 'disabled'], emits: ['change'],
+      ElSelect: { name: 'ElSelect', props: ['modelValue', 'disabled'], emits: ['change', 'update:modelValue'],
         template: '<select :value="modelValue" :disabled="disabled" @change="$emit(\'change\', $event.target.value)"><slot /></select>' },
       ElOption: { props: ['value', 'label'], template: '<option :value="value">{{ label }}</option>' },
     },
@@ -404,12 +406,17 @@ describe('single-product image actions', () => {
 
     const labels = wrapper.findAll('[data-label]').map((item) => item.attributes('data-label'))
     expect(labels).toEqual(expect.arrayContaining(['商品ID', '中文商品标题', '商品属性', 'SKU编码', 'SKU价格', 'SKU库存',
-      'SKU规格名称', '规格 1', '商品长度（mm）', '商品宽度（mm）', '商品高度（mm）', '尺寸明细（04 图）']))
+      'SKU规格名称', '规格 1', '商品长度（mm）', '商品宽度（mm）', '商品高度（mm）', '尺寸明细（04 图）',
+      '主标题', '副标题', '材质', '组成颜色']))
     expect(labels).not.toEqual(expect.arrayContaining(['平台类目 ID', '品牌 ID', '重量（kg）', '英文标题']))
     expect(wrapper.text()).toContain('主图与详情图由六图流程自动填入')
     const attributes = wrapper.find<HTMLInputElement>('[data-label="商品属性"] input')
     expect(attributes.element.value).toBe('便携耐用；细节清晰')
     await attributes.setValue('耐磨；适合桌面摆放')
+    await wrapper.find<HTMLInputElement>('[data-label="主标题"] input').setValue('河狸先盖个章')
+    await wrapper.find<HTMLInputElement>('[data-label="副标题"] input').setValue('桌面创意摆件')
+    await wrapper.find<HTMLInputElement>('[data-label="材质"] input').setValue('PETG')
+    wrapper.find('[data-label="组成颜色"]').findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', ['奶茶棕', '白'])
     await wrapper.find<HTMLInputElement>('[data-label="SKU规格名称"] input').setValue('颜色')
     await wrapper.find<HTMLInputElement>('[data-label="规格 1"] input').setValue('白色')
     const dimensions = wrapper.find<HTMLInputElement>('[data-label="尺寸明细（04 图）"] input')
@@ -423,11 +430,67 @@ describe('single-product image actions', () => {
     expect(server.products[0].skus[0].spec_1.value).toBe('白色')
     expect(server.products[0].product_height.value).toBe(140)
     expect(server.products[0].product_height.confirmed).toBe(true)
+    expect(server.products[0].main_image_title.value).toBe('河狸先盖个章')
+    expect(server.products[0].main_image_title.source).toBe('manual')
+    expect(server.products[0].title.value).toBe('Original title')
+    expect(server.products[0].main_image_subtitle.value).toBe('桌面创意摆件')
+    expect(server.products[0].material.value).toBe('PETG')
+    expect(server.products[0].component_colors).toEqual(['奶茶棕', '白'])
+    expect(server.products[0].component_colors_source).toBe('manual')
     await attributes.setValue('')
+    await wrapper.find<HTMLInputElement>('[data-label="材质"] input').setValue('')
+    wrapper.find('[data-label="组成颜色"]').findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', [])
     await wrapper.findAll('button').find((button) => button.text() === '保存草稿')!.trigger('click')
     await flushPromises()
     expect(server.products[0].form_data.attributes).toBe('')
     expect(attributes.element.value).toBe('')
+    expect(server.products[0].material.value).toBe('')
+    expect(server.products[0].component_colors).toEqual([])
+  })
+
+  it.each([false, true])('checks saved missing fields before running, continue=%s', async (proceed) => {
+    server.template_key = 'douyin-miaoshou-v1'
+    server.image_text_language = 'zh-CN'
+    vi.mocked(api.validateBatch).mockResolvedValue({
+      valid: true, product_count: 1, sku_count: 1, import_ready_count: 0, issues: [],
+    })
+    if (!proceed) confirm.mockRejectedValueOnce('cancel')
+    await mountPage()
+    await wrapper.find<HTMLInputElement>('[data-label="主标题"] input').setValue('')
+    await wrapper.findAll('button').find((button) => button.text() === '确认并运行')!.trigger('click')
+    await flushPromises()
+    expect(server.products[0].main_image_title.value).toBe('')
+    expect(confirm).toHaveBeenCalledWith(
+      expect.stringContaining('主标题、组成颜色、完整长×宽×高'), '主图信息不完整', expect.any(Object),
+    )
+    expect(api.validateBatch).toHaveBeenCalledTimes(proceed ? 1 : 0)
+    expect(api.confirmProduct).toHaveBeenCalledTimes(proceed ? 1 : 0)
+    expect(api.runBatch).toHaveBeenCalledTimes(proceed ? 1 : 0)
+  })
+
+  it('saves edited text before retrying only the template image', async () => {
+    server.template_key = 'douyin-miaoshou-v1'
+    server.image_text_language = 'zh-CN'
+    server.products[0].status = 'completed'
+    server.products[0].component_colors = ['棕']
+    server.products[0].product_length.value = 86
+    server.products[0].product_width.value = 66
+    server.products[0].product_height.value = 72
+    const result = retryableImages()
+    result.strategy_version = 'zh-cn-six-v2'
+    result.slots[0].slot = '00_product_main_text'
+    result.images[0].slot = '00_product_main_text'
+    vi.mocked(api.listGeneratedImages).mockResolvedValue({ products: [result] })
+    await mountPage()
+    await wrapper.find<HTMLInputElement>('[data-label="主标题"] input').setValue('河狸先来盖个章')
+    useWorkspaceStore().activeTab = 'results'
+    await flushPromises()
+    await wrapper.findAll('button[title="重新生成此图片"]')[0].trigger('click')
+    await flushPromises()
+    expect(server.products[0].main_image_title.value).toBe('河狸先来盖个章')
+    expect(api.retryGeneratedImage).toHaveBeenCalledWith('product-1', '00_product_main_text')
+    expect(api.retryGeneratedImage).toHaveBeenCalledTimes(1)
+    expect(confirm).not.toHaveBeenCalled()
   })
 
   it('uploads into an empty section and preserves unsaved text and image roles through refresh', async () => {

@@ -8,7 +8,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import Any, Generic, TypeVar
+import re
+from typing import Any, Generic, Literal, TypeVar
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -198,6 +199,11 @@ class ProductDraft(BaseModel):
     version: int = Field(default=1, ge=1)
     status: ProductStatus = ProductStatus.DRAFT
     title: SourceField[str] = Field(default_factory=SourceField[str])
+    main_image_title: SourceField[str] = Field(default_factory=SourceField[str])
+    main_image_subtitle: SourceField[str] = Field(
+        default_factory=lambda: SourceField[str](value="创意按压摆件"),
+    )
+    material: SourceField[str] = Field(default_factory=lambda: SourceField[str](value="PLA"))
     core_keyword: SourceField[str] = Field(default_factory=SourceField[str])
     spu: SourceField[str] = Field(default_factory=SourceField[str])
     category_id: SourceField[str] = Field(default_factory=SourceField[str])
@@ -209,6 +215,7 @@ class ProductDraft(BaseModel):
     product_height: SourceField[float] = Field(default_factory=SourceField[float])
     # 商品组成色属于同一 SKU 的固定外观，不参与 SKU/规格变体展开。
     component_colors: list[str] = Field(default_factory=list)
+    component_colors_source: Literal["default", "manual", "extracted", "sku_spec_name"] = "default"
     size_template_id: SourceField[str] = Field(default_factory=SourceField[str])
     listing: ListingDraft = Field(default_factory=ListingDraft)
     # 视觉模型从商品 TXT 提取的通用表单字段，保留原始结构供审计和导出适配。
@@ -222,6 +229,22 @@ class ProductDraft(BaseModel):
     updated_at: datetime = Field(default_factory=utc_now)
     measurement_schema_version: str = "mm-v1"
     generation_snapshot: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def migrate_main_image_fields(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        value = dict(value)
+        form = value.get("form_data") or {}
+        for field, legacy_key in (("main_image_title", "product_name"), ("material", "material")):
+            if field not in value and isinstance(form, dict) and form.get(legacy_key):
+                text = str(form[legacy_key])
+                # Older processing drafts stored the generated 3D prefix as product_name.
+                if field == "main_image_title" and form.get("product_processing_profile") == "miaoshou-v1":
+                    text = re.sub(r"^3\s*d\s*打印\s*", "", text, count=1, flags=re.I)
+                value[field] = {"value": text, "source": "structured_file"}
+        return value
 
     @field_validator("skus")
     @classmethod

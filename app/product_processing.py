@@ -163,21 +163,22 @@ def size_price(dimensions_mm: tuple[float | None, ...]) -> float | None:
 def build_draft(facts: ProductExtraction, draft: ProductDraft | None = None) -> ProductDraft:
     """Only fill blank fields; IDs are generated once and checkpointed before image generation."""
     draft = draft or ProductDraft()
+    from app.domain.main_image import fill_component_colors, fill_main_image_fields
 
     def fill(target, value):
-        if target.value in (None, "") and value not in (None, ""):
+        if target.source != FieldSource.MANUAL and target.value in (None, "") and value not in (None, ""):
             return SourceField(value=value, source=FieldSource.VISION, source_file=PROCESSING_KIND, confirmed=False)
         return target
 
     name = "3D打印" + re.sub(r"3\s*d\s*打印", "", facts.product_name.strip(), flags=re.I).strip()
     draft.spu = fill(draft.spu, "SPU-" + uuid4().hex[:20].upper())
     draft.title = fill(draft.title, name)
+    fill_main_image_fields(draft, {"product_name": facts.product_name}, source=FieldSource.VISION, source_file=PROCESSING_KIND)
     for field, value in zip(("product_length", "product_width", "product_height"), facts.dimensions_mm):
         setattr(draft, field, fill(getattr(draft, field), value))
-    if not draft.component_colors:
-        draft.component_colors = facts.component_colors
+    fill_component_colors(draft, facts.component_colors)
     defaults = {
-        "title_zh": name, "product_name": name,
+        "title_zh": name, "product_name": facts.product_name.strip(),
         "attributes": f"设计灵感：{facts.design_inspiration}\n功能：{facts.function}",
         "dimension_details": facts.dimension_evidence,
         "product_processing_profile": "miaoshou-v1",

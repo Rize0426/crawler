@@ -268,11 +268,11 @@ def miaoshou_product_rows(
     )
     if isinstance(attributes, list):
         attributes = "；".join(str(value).strip() for value in attributes if str(value).strip())
-    plain = assets.generated_by_slot.get("00_product_main_plain", "")
+    text_main = assets.generated_by_slot.get("00_product_main_text", "")
     detail_slots = tuple(
         assets.generated_by_slot.get(slot, "")
         for slot in (
-            "00_product_main_plain", "00_product_main_text",
+            "00_product_main_text", "00_product_main_plain",
             "01_lifestyle_atmosphere", "02_detail_closeup",
             "03_features_function", "04_dimensions_specs",
         )
@@ -298,7 +298,7 @@ def miaoshou_product_rows(
             "spec_3": _miaoshou_spec_value(sku.spec_3),
             "sku": sku_value, "price": price, "inventory": stock,
             "sku_image": assets.sku_by_id.get(str(sku.id), "") if sku.upload_sku_image else "",
-            "main_image_1": plain, "main_image_2": "", "main_image_3": "", "main_image_4": "", "main_image_5": "",
+            "main_image_1": text_main, "main_image_2": "", "main_image_3": "", "main_image_4": "", "main_image_5": "",
             "detail_images": ",".join(detail_urls), "attributes": str(attributes),
         }
         for field in ("spu", "title", "sku", "price", "inventory", "main_image_1", "detail_images"):
@@ -309,7 +309,7 @@ def miaoshou_product_rows(
                     spu=_field_value(product.spu), sku=str(sku_value or ""), field=field, excel_row=row,
                 ))
         urls = list(detail_urls)
-        if not assets.verified or not plain.startswith("https://") or len(urls) != 6 or not all(url.startswith("https://") for url in urls):
+        if not assets.verified or not text_main.startswith("https://") or len(urls) != 6 or not all(url.startswith("https://") for url in urls):
             issues.append(ValidationIssue(
                 level=IssueLevel.ERROR, code="MIAOSHOU_IMAGES_NOT_READY",
                 message="妙手模板要求六个生成槽位均为已验证 HTTPS 地址",

@@ -5,112 +5,6 @@
     "version": "1.0.0"
   },
   "paths": {
-    "/api/v1/single-image-jobs": {
-      "get": {
-        "summary": "List Single Image Jobs",
-        "description": "返回当前用户的单图历史，最新创建的任务排在最前。",
-        "operationId": "list_single_image_jobs_api_v1_single_image_jobs_get",
-        "parameters": [
-          {
-            "name": "x-user-id",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-User-Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/SingleImageJobResponse"
-                  },
-                  "title": "Response List Single Image Jobs Api V1 Single Image Jobs Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      },
-      "post": {
-        "summary": "Create Single Image Job",
-        "description": "校验并保存一张商品图，随后把耗时流程投入 worker。",
-        "operationId": "create_single_image_job_api_v1_single_image_jobs_post",
-        "parameters": [
-          {
-            "name": "x-user-id",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-User-Id"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "multipart/form-data": {
-              "schema": {
-                "$ref": "#/components/schemas/Body_create_single_image_job_api_v1_single_image_jobs_post"
-              }
-            }
-          }
-        },
-        "responses": {
-          "202": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SingleImageJobResponse"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/v1/batches": {
       "post": {
         "summary": "Create Batch",
@@ -218,7 +112,7 @@
     "/api/v1/platform-templates": {
       "get": {
         "summary": "List Platform Templates",
-        "description": "向新建批次页面提供唯一可信的模板选项。",
+        "description": "Return the server-owned template options used by batch creation.",
         "operationId": "list_platform_templates_api_v1_platform_templates_get",
         "parameters": [
           {
@@ -249,117 +143,6 @@
                     "$ref": "#/components/schemas/PlatformTemplateResponse"
                   },
                   "title": "Response List Platform Templates Api V1 Platform Templates Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/batches/{batch_id}": {
-      "delete": {
-        "summary": "Delete Batch",
-        "description": "删除非运行批次及其数据库明细和受管文件。",
-        "operationId": "delete_batch_api_v1_batches__batch_id__delete",
-        "parameters": [
-          {
-            "name": "batch_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Batch Id"
-            }
-          },
-          {
-            "name": "x-user-id",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-User-Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/MessageResponse"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      },
-      "get": {
-        "summary": "Get Batch",
-        "operationId": "get_batch_api_v1_batches__batch_id__get",
-        "parameters": [
-          {
-            "name": "batch_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Batch Id"
-            }
-          },
-          {
-            "name": "x-user-id",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-User-Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/BatchDetail"
                 }
               }
             }
@@ -443,10 +226,11 @@
         }
       }
     },
-    "/api/v1/products/{product_id}": {
-      "get": {
-        "summary": "Get Product",
-        "operationId": "get_product_api_v1_products__product_id__get",
+    "/api/v1/products/{product_id}/assets": {
+      "post": {
+        "summary": "Upload Product Assets",
+        "description": "将图片直接加入已有商品，整组校验成功后才写入草稿。",
+        "operationId": "upload_product_assets_api_v1_products__product_id__assets_post",
         "parameters": [
           {
             "name": "product_id",
@@ -475,8 +259,18 @@
             }
           }
         ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_upload_product_assets_api_v1_products__product_id__assets_post"
+              }
+            }
+          }
+        },
         "responses": {
-          "200": {
+          "201": {
             "description": "Successful Response",
             "content": {
               "application/json": {
@@ -497,7 +291,9 @@
             }
           }
         }
-      },
+      }
+    },
+    "/api/v1/products/{product_id}": {
       "patch": {
         "summary": "Patch Product",
         "description": "保存前按批次、商品顺序加锁，运行开始后不再接受新表单版本。",
@@ -562,13 +358,10 @@
             }
           }
         }
-      }
-    },
-    "/api/v1/products/{product_id}/assets": {
-      "post": {
-        "summary": "Upload Product Assets",
-        "description": "将图片直接加入已有商品，整组校验成功后才写入草稿。",
-        "operationId": "upload_product_assets_api_v1_products__product_id__assets_post",
+      },
+      "get": {
+        "summary": "Get Product",
+        "operationId": "get_product_api_v1_products__product_id__get",
         "parameters": [
           {
             "name": "product_id",
@@ -597,18 +390,8 @@
             }
           }
         ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "multipart/form-data": {
-              "schema": {
-                "$ref": "#/components/schemas/Body_upload_product_assets_api_v1_products__product_id__assets_post"
-              }
-            }
-          }
-        },
         "responses": {
-          "201": {
+          "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
@@ -764,6 +547,74 @@
         }
       }
     },
+    "/api/v1/batches/{batch_id}/product-processing": {
+      "post": {
+        "summary": "Upload Product Processing",
+        "operationId": "upload_product_processing_api_v1_batches__batch_id__product_processing_post",
+        "parameters": [
+          {
+            "name": "batch_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Batch Id"
+            }
+          },
+          {
+            "name": "x-user-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_upload_product_processing_api_v1_batches__batch_id__product_processing_post"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Upload Product Processing Api V1 Batches  Batch Id  Product Processing Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/batches/{batch_id}/imports": {
       "post": {
         "summary": "Upload Import",
@@ -875,74 +726,6 @@
                     "additionalProperties": true
                   },
                   "title": "Response List Imports Api V1 Batches  Batch Id  Imports Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/batches/{batch_id}/product-processing": {
-      "post": {
-        "summary": "Upload Product Processing",
-        "operationId": "upload_product_processing_api_v1_batches__batch_id__product_processing_post",
-        "parameters": [
-          {
-            "name": "batch_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Batch Id"
-            }
-          },
-          {
-            "name": "x-user-id",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-User-Id"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "multipart/form-data": {
-              "schema": {
-                "$ref": "#/components/schemas/Body_upload_product_processing_api_v1_batches__batch_id__product_processing_post"
-              }
-            }
-          }
-        },
-        "responses": {
-          "202": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Upload Product Processing Api V1 Batches  Batch Id  Product Processing Post"
                 }
               }
             }
@@ -1097,6 +880,71 @@
       }
     },
     "/api/v1/batches/{batch_id}/imports/{import_id}": {
+      "delete": {
+        "summary": "Delete Import",
+        "description": "删除导入记录，并撤销该导入尚未执行的商品草稿。",
+        "operationId": "delete_import_api_v1_batches__batch_id__imports__import_id__delete",
+        "parameters": [
+          {
+            "name": "batch_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Batch Id"
+            }
+          },
+          {
+            "name": "import_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Import Id"
+            }
+          },
+          {
+            "name": "x-user-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
       "get": {
         "summary": "Get Import",
         "operationId": "get_import_api_v1_batches__batch_id__imports__import_id__get",
@@ -1162,11 +1010,13 @@
             }
           }
         }
-      },
-      "delete": {
-        "summary": "Delete Import",
-        "description": "删除导入记录，并撤销该导入尚未执行的商品草稿。",
-        "operationId": "delete_import_api_v1_batches__batch_id__imports__import_id__delete",
+      }
+    },
+    "/api/v1/batches/{batch_id}/run": {
+      "post": {
+        "summary": "Run Batch",
+        "description": "运行请求持锁固化最后保存的表单，再提交状态并派发队列消息。",
+        "operationId": "run_batch_api_v1_batches__batch_id__run_post",
         "parameters": [
           {
             "name": "batch_id",
@@ -1179,13 +1029,117 @@
             }
           },
           {
-            "name": "import_id",
+            "name": "x-user-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BatchRunRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/maintenance/recover": {
+      "post": {
+        "summary": "Recover Jobs",
+        "description": "手动触发数据库恢复扫描，适用于 Redis 清空或 worker 重启后。",
+        "operationId": "recover_jobs_api_v1_maintenance_recover_post",
+        "parameters": [
+          {
+            "name": "x-user-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/products/{product_id}/retry": {
+      "post": {
+        "summary": "Retry Product",
+        "description": "重试仍使用确认版本；用户保存过新版本时在入队前刷新输入快照。",
+        "operationId": "retry_product_api_v1_products__product_id__retry_post",
+        "parameters": [
+          {
+            "name": "product_id",
             "in": "path",
             "required": true,
             "schema": {
               "type": "string",
               "format": "uuid",
-              "title": "Import Id"
+              "title": "Product Id"
             }
           },
           {
@@ -1206,7 +1160,7 @@
           }
         ],
         "responses": {
-          "200": {
+          "202": {
             "description": "Successful Response",
             "content": {
               "application/json": {
@@ -1296,10 +1250,11 @@
         }
       }
     },
-    "/api/v1/batches/{batch_id}/validate": {
-      "post": {
-        "summary": "Validate Batch",
-        "operationId": "validate_batch_api_v1_batches__batch_id__validate_post",
+    "/api/v1/batches/{batch_id}": {
+      "delete": {
+        "summary": "Delete Batch",
+        "description": "删除非运行批次及其数据库明细和受管文件。",
+        "operationId": "delete_batch_api_v1_batches__batch_id__delete",
         "parameters": [
           {
             "name": "batch_id",
@@ -1334,7 +1289,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ValidationResponse"
+                  "$ref": "#/components/schemas/MessageResponse"
                 }
               }
             }
@@ -1350,13 +1305,10 @@
             }
           }
         }
-      }
-    },
-    "/api/v1/batches/{batch_id}/run": {
-      "post": {
-        "summary": "Run Batch",
-        "description": "运行请求持锁固化最后保存的表单，再提交状态并派发队列消息。",
-        "operationId": "run_batch_api_v1_batches__batch_id__run_post",
+      },
+      "get": {
+        "summary": "Get Batch",
+        "operationId": "get_batch_api_v1_batches__batch_id__get",
         "parameters": [
           {
             "name": "batch_id",
@@ -1385,80 +1337,13 @@
             }
           }
         ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/BatchRunRequest"
-              }
-            }
-          }
-        },
         "responses": {
-          "202": {
+          "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/MessageResponse"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/products/{product_id}/retry": {
-      "post": {
-        "summary": "Retry Product",
-        "description": "重试仍使用确认版本；用户保存过新版本时在入队前刷新输入快照。",
-        "operationId": "retry_product_api_v1_products__product_id__retry_post",
-        "parameters": [
-          {
-            "name": "product_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Product Id"
-            }
-          },
-          {
-            "name": "x-user-id",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-User-Id"
-            }
-          }
-        ],
-        "responses": {
-          "202": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/MessageResponse"
+                  "$ref": "#/components/schemas/BatchDetail"
                 }
               }
             }
@@ -1533,12 +1418,21 @@
         }
       }
     },
-    "/api/v1/maintenance/recover": {
+    "/api/v1/batches/{batch_id}/validate": {
       "post": {
-        "summary": "Recover Jobs",
-        "description": "手动触发数据库恢复扫描，适用于 Redis 清空或 worker 重启后。",
-        "operationId": "recover_jobs_api_v1_maintenance_recover_post",
+        "summary": "Validate Batch",
+        "operationId": "validate_batch_api_v1_batches__batch_id__validate_post",
         "parameters": [
+          {
+            "name": "batch_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Batch Id"
+            }
+          },
           {
             "name": "x-user-id",
             "in": "header",
@@ -1557,12 +1451,12 @@
           }
         ],
         "responses": {
-          "202": {
+          "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/MessageResponse"
+                  "$ref": "#/components/schemas/ValidationResponse"
                 }
               }
             }
@@ -1634,10 +1528,65 @@
         }
       }
     },
-    "/api/v1/batches/{batch_id}/artifacts": {
+    "/api/v1/batches/{batch_id}/result.xlsx": {
       "get": {
-        "summary": "List Artifacts",
-        "operationId": "list_artifacts_api_v1_batches__batch_id__artifacts_get",
+        "summary": "Download Batch Result",
+        "operationId": "download_batch_result_api_v1_batches__batch_id__result_xlsx_get",
+        "parameters": [
+          {
+            "name": "batch_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Batch Id"
+            }
+          },
+          {
+            "name": "x-user-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/batches/{batch_id}/refresh-export": {
+      "post": {
+        "summary": "Refresh Batch Export",
+        "description": "显式使用当前资产与表单快照重建批次 XLSX。",
+        "operationId": "refresh_batch_export_api_v1_batches__batch_id__refresh_export_post",
         "parameters": [
           {
             "name": "batch_id",
@@ -1672,12 +1621,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "additionalProperties": true
-                  },
-                  "title": "Response List Artifacts Api V1 Batches  Batch Id  Artifacts Get"
+                  "$ref": "#/components/schemas/MessageResponse"
                 }
               }
             }
@@ -1733,187 +1677,6 @@
             "content": {
               "application/json": {
                 "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/artifacts/{artifact_id}/preview": {
-      "get": {
-        "summary": "Preview Artifact",
-        "description": "把 Excel/JSON/TXT 产物转换为受限的在线预览数据。",
-        "operationId": "preview_artifact_api_v1_artifacts__artifact_id__preview_get",
-        "parameters": [
-          {
-            "name": "artifact_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Artifact Id"
-            }
-          },
-          {
-            "name": "x-user-id",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-User-Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Preview Artifact Api V1 Artifacts  Artifact Id  Preview Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/assets/{asset_id}/preview": {
-      "get": {
-        "summary": "Preview Asset",
-        "description": "预览私有原始图片；先沿商品和批次链路校验所有权。",
-        "operationId": "preview_asset_api_v1_assets__asset_id__preview_get",
-        "parameters": [
-          {
-            "name": "asset_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Asset Id"
-            }
-          },
-          {
-            "name": "download",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": false,
-              "title": "Download"
-            }
-          },
-          {
-            "name": "x-user-id",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-User-Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/batches/{batch_id}/generated-images": {
-      "get": {
-        "summary": "List Generated Images",
-        "description": "按稳定槽位顺序返回生成图片及其策略元数据，不暴露本机文件路径。",
-        "operationId": "list_generated_images_api_v1_batches__batch_id__generated_images_get",
-        "parameters": [
-          {
-            "name": "batch_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Batch Id"
-            }
-          },
-          {
-            "name": "x-user-id",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-User-Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GeneratedImagesResponse"
-                }
               }
             }
           },
@@ -2053,11 +1816,75 @@
         }
       }
     },
-    "/api/v1/batches/{batch_id}/refresh-export": {
-      "post": {
-        "summary": "Refresh Batch Export",
-        "description": "显式使用当前资产与表单快照重建批次 XLSX。",
-        "operationId": "refresh_batch_export_api_v1_batches__batch_id__refresh_export_post",
+    "/api/v1/assets/{asset_id}/preview": {
+      "get": {
+        "summary": "Preview Asset",
+        "description": "预览私有原始图片；先沿商品和批次链路校验所有权。",
+        "operationId": "preview_asset_api_v1_assets__asset_id__preview_get",
+        "parameters": [
+          {
+            "name": "asset_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Asset Id"
+            }
+          },
+          {
+            "name": "download",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Download"
+            }
+          },
+          {
+            "name": "x-user-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/batches/{batch_id}/artifacts": {
+      "get": {
+        "summary": "List Artifacts",
+        "operationId": "list_artifacts_api_v1_batches__batch_id__artifacts_get",
         "parameters": [
           {
             "name": "batch_id",
@@ -2092,7 +1919,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/MessageResponse"
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  "title": "Response List Artifacts Api V1 Batches  Batch Id  Artifacts Get"
                 }
               }
             }
@@ -2110,10 +1942,10 @@
         }
       }
     },
-    "/api/v1/batches/{batch_id}/result.xlsx": {
+    "/api/v1/batches/{batch_id}/validated-result.xlsx": {
       "get": {
-        "summary": "Download Batch Result",
-        "operationId": "download_batch_result_api_v1_batches__batch_id__result_xlsx_get",
+        "summary": "Download Validated Batch Result",
+        "operationId": "download_validated_batch_result_api_v1_batches__batch_id__validated_result_xlsx_get",
         "parameters": [
           {
             "name": "batch_id",
@@ -2164,19 +1996,78 @@
         }
       }
     },
-    "/api/v1/batches/{batch_id}/validated-result.xlsx": {
+    "/api/v1/artifacts/{artifact_id}/preview": {
       "get": {
-        "summary": "Download Validated Batch Result",
-        "operationId": "download_validated_batch_result_api_v1_batches__batch_id__validated_result_xlsx_get",
+        "summary": "Preview Artifact",
+        "description": "把 Excel/JSON/TXT 产物转换为受限的在线预览数据。",
+        "operationId": "preview_artifact_api_v1_artifacts__artifact_id__preview_get",
         "parameters": [
           {
-            "name": "batch_id",
+            "name": "artifact_id",
             "in": "path",
             "required": true,
             "schema": {
               "type": "string",
               "format": "uuid",
-              "title": "Batch Id"
+              "title": "Artifact Id"
+            }
+          },
+          {
+            "name": "x-user-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Preview Artifact Api V1 Artifacts  Artifact Id  Preview Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/products/{product_id}/optimized-copy.txt": {
+      "get": {
+        "summary": "Download Optimized Copy",
+        "operationId": "download_optimized_copy_api_v1_products__product_id__optimized_copy_txt_get",
+        "parameters": [
+          {
+            "name": "product_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Product Id"
             }
           },
           {
@@ -2279,19 +2170,20 @@
         }
       }
     },
-    "/api/v1/products/{product_id}/optimized-copy.txt": {
+    "/api/v1/batches/{batch_id}/generated-images": {
       "get": {
-        "summary": "Download Optimized Copy",
-        "operationId": "download_optimized_copy_api_v1_products__product_id__optimized_copy_txt_get",
+        "summary": "List Generated Images",
+        "description": "按稳定槽位顺序返回生成图片及其策略元数据，不暴露本机文件路径。",
+        "operationId": "list_generated_images_api_v1_batches__batch_id__generated_images_get",
         "parameters": [
           {
-            "name": "product_id",
+            "name": "batch_id",
             "in": "path",
             "required": true,
             "schema": {
               "type": "string",
               "format": "uuid",
-              "title": "Product Id"
+              "title": "Batch Id"
             }
           },
           {
@@ -2316,7 +2208,114 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/GeneratedImagesResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/single-image-jobs": {
+      "get": {
+        "summary": "List Single Image Jobs",
+        "operationId": "list_single_image_jobs_api_v1_single_image_jobs_get",
+        "parameters": [
+          {
+            "name": "x-user-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SingleImageJobResponse"
+                  },
+                  "title": "Response List Single Image Jobs Api V1 Single Image Jobs Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Create Single Image Job",
+        "description": "Validate an uploaded product image and dispatch its worker job.",
+        "operationId": "create_single_image_job_api_v1_single_image_jobs_post",
+        "parameters": [
+          {
+            "name": "x-user-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_create_single_image_job_api_v1_single_image_jobs_post"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SingleImageJobResponse"
+                }
               }
             }
           },
@@ -2390,7 +2389,6 @@
       },
       "delete": {
         "summary": "Delete Single Image Job",
-        "description": "删除已结束的单图任务及其本地产物。",
         "operationId": "delete_single_image_job_api_v1_single_image_jobs__job_id__delete",
         "parameters": [
           {
@@ -3731,6 +3729,15 @@
           "title": {
             "$ref": "#/components/schemas/SourceField_str_"
           },
+          "main_image_title": {
+            "$ref": "#/components/schemas/SourceField_str_"
+          },
+          "main_image_subtitle": {
+            "$ref": "#/components/schemas/SourceField_str_"
+          },
+          "material": {
+            "$ref": "#/components/schemas/SourceField_str_"
+          },
           "core_keyword": {
             "$ref": "#/components/schemas/SourceField_str_"
           },
@@ -3764,6 +3771,17 @@
             },
             "type": "array",
             "title": "Component Colors"
+          },
+          "component_colors_source": {
+            "type": "string",
+            "enum": [
+              "default",
+              "manual",
+              "extracted",
+              "sku_spec_name"
+            ],
+            "title": "Component Colors Source",
+            "default": "default"
           },
           "size_template_id": {
             "$ref": "#/components/schemas/SourceField_str_"
@@ -3870,6 +3888,15 @@
           "title": {
             "$ref": "#/components/schemas/SourceField_str_"
           },
+          "main_image_title": {
+            "$ref": "#/components/schemas/SourceField_str_"
+          },
+          "main_image_subtitle": {
+            "$ref": "#/components/schemas/SourceField_str_"
+          },
+          "material": {
+            "$ref": "#/components/schemas/SourceField_str_"
+          },
           "core_keyword": {
             "$ref": "#/components/schemas/SourceField_str_"
           },
@@ -3903,6 +3930,17 @@
             },
             "type": "array",
             "title": "Component Colors"
+          },
+          "component_colors_source": {
+            "type": "string",
+            "enum": [
+              "default",
+              "manual",
+              "extracted",
+              "sku_spec_name"
+            ],
+            "title": "Component Colors Source",
+            "default": "default"
           },
           "size_template_id": {
             "$ref": "#/components/schemas/SourceField_str_"

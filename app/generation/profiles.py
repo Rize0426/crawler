@@ -63,14 +63,14 @@ def image_profile(
             raise ValueError("MIAOSHOU_IMAGE_LANGUAGE_MUST_BE_ZH_CN")
         detail_size = ZH_DETAIL_OUTPUT_SIZE
         slots = [
-            ImageSlotSpec(PRODUCT_MAIN_PLAIN_SLOT, "generated_main", 1, PRODUCT_MAIN_OUTPUT_SIZE, "主图位置1、详情首图"),
-            ImageSlotSpec(PRODUCT_MAIN_TEXT_SLOT, "generated_main", 2, PRODUCT_MAIN_OUTPUT_SIZE, "详情第2张"),
+            ImageSlotSpec(PRODUCT_MAIN_TEXT_SLOT, "generated_main", 1, PRODUCT_MAIN_OUTPUT_SIZE, "主图位置1、详情首图"),
+            ImageSlotSpec(PRODUCT_MAIN_PLAIN_SLOT, "generated_main", 2, PRODUCT_MAIN_OUTPUT_SIZE, "详情第2张"),
         ]
         slots.extend(
             ImageSlotSpec(str(module["slot"]), "detail", index + 3, detail_size, str(module.get("brief") or "详情图"))
             for index, module in enumerate(detail_modules)
         )
-        return ImageProfile("zh-cn-six", "zh-cn-six-v1", tuple(slots))
+        return ImageProfile("zh-cn-six", "zh-cn-six-v2", tuple(slots))
     if template_key == "amazon-us-v1":
         detail_options = detail_image_generation_options("amazon", normalized)
         return ImageProfile(
