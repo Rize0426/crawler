@@ -2,7 +2,6 @@
 
 ## 稳定入口
 
-- 商品流水线：python -m app.pipeline。
 - Amazon 浏览器采集：python -m app.product_sources.amazon。
 - 规则中心：python -m app.rule_center。
 - Web API：app.api.main:app。
@@ -12,10 +11,10 @@
 ## 模块边界
 
 - app/rule_center：规则抓取、SQLite 版本库和差异巡检，与商品 PostgreSQL 数据库隔离。
-- app/pipeline：商品流程上下文、阶段与公共检索/排序编排。
+- app/pipeline：Web worker 与单图流程共用的商品阶段、上下文、检索/排序能力；不提供独立命令行入口。
 - app/product_sources：Amazon/淘宝采集契约、路由和适配器。
 - app/vision、app/generation：批次与单图共用的视觉和生成能力。
-- app/api、app/worker：稳定 HTTP 和任务注册入口。
+- app/api：main.py 直接组合批次创建、批次列表、商品、导入、工作流、产物和单图任务 router；route_support.py 提供共享依赖与辅助逻辑。routes.py 仅作兼容聚合 facade；app/worker 保持稳定任务注册入口。
 
 ## 不变约束
 

@@ -16,7 +16,7 @@ from xml.etree import ElementTree
 from fastapi import UploadFile
 from openpyxl import load_workbook
 
-from app.api import routes
+from app.api import import_routes as routes
 from app.export.batch_excel import VerifiedAssetUrls, export_batch
 from app.export.templates import get_platform_template
 from app.generation.images import image_prompt, load_image_modules

@@ -15,7 +15,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from app.api import routes
+from app.api import product_routes as routes
+from app.api import route_support
 from app.api.dependencies import current_user_id
 from app.db.session import get_db
 from app.domain.contracts import AssetRole, InputAsset, ProductDraft
@@ -85,6 +86,9 @@ class ProductAssetTests(unittest.TestCase):
         settings_patch = patch.object(routes, "get_settings", return_value=self.settings)
         settings_patch.start()
         self.addCleanup(settings_patch.stop)
+        support_settings_patch = patch.object(route_support, "get_settings", return_value=self.settings)
+        support_settings_patch.start()
+        self.addCleanup(support_settings_patch.stop)
         self.upload_url = f"/api/v1/products/{draft.id}/assets"
 
     @staticmethod

@@ -3,9 +3,10 @@
 ## 已完成
 
 - 规则中心归入 app/rule_center，命令参数保持不变并统一通过模块入口执行。
-- 商品流水线实现归入 app/pipeline/runner.py，并拆出 search、ranking、detail_budget 和
-  detail_enrichment。
+- Web/worker 与单图共用的商品流程能力归入 app/pipeline，并拆出 stages、search、ranking、
+  detail_budget 和 detail_enrichment；独立商品流水线 CLI 已移除。
 - Amazon 适配器、浏览器采集器和图片 URL 规则归入 app/product_sources/amazon。
+- API handler 已按批次创建/列表、商品、导入、批次工作流、产物和单图任务拆分；main.py 直接注册域 router，旧 routes.py 仅保留兼容聚合。
 - app 与测试均不再导入根目录兼容模块，旧 Python/BAT 入口已删除。
 - .gitignore 已覆盖实际 runtime-logs、前端构建产物、缓存、日志和规则 SQLite；docs 仅纳入
   已分类的 architecture、development 和 operations 文档。
@@ -14,14 +15,14 @@
 
 - 规则中心：4 passed。
 - 流水线、单图、商品数据源与 Amazon 浏览器采集：109 passed，2 subtests passed。
-- 规则中心、商品流水线、Amazon 采集和单图流程的正式模块命令均可用。
+- 规则中心、Amazon 采集和单图流程的正式模块命令均可用；商品批次由 Web/worker 执行。
 
 ## 完整门槛
 
 - 后端：265 passed，30 subtests passed；与迁移前基线一致。
 - 前端：lint、type-check、21 个 Vitest 用例和生产 build 全部通过。
 - Compose：基础配置与淘宝浏览器 override 均通过 config --quiet。
-- 导入与入口：API、worker、pipeline、单图、数据源和规则中心均可导入；正式 CLI 帮助正常。
+- 导入与入口：API、worker、pipeline 共享模块、单图、数据源和规则中心均可导入。
 - 静态语法：compileall 与新增模块 py_compile 通过。
 - 差异检查：git diff --check 通过。
 

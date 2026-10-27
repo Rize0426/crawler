@@ -13,7 +13,7 @@ from uuid import uuid4
 import rarfile
 from starlette.datastructures import UploadFile
 
-from app.api import routes
+from app.api import import_routes as routes
 from app.importers.service import import_archive
 
 

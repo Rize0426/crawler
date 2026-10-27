@@ -31,6 +31,12 @@ from app.importers.vision import _analysis_prompt
 from app.pipeline.context import PipelineContext, context_from_product
 from app.pipeline.stages import validate_input
 from app.api import routes as api_routes
+from app.api import product_routes as product_api
+from app.api import import_routes as import_api
+from app.api import batch_workflow_routes as workflow_api
+from app.api import artifact_routes as artifact_api
+from app.api import single_image_routes as single_routes
+from app.api import route_support
 from app.worker import actors as worker_actors
 from app.api.schemas import BatchRunRequest, BulkUpdateRequest, ProductPatch, SingleImageRetryRequest
 
@@ -154,7 +160,7 @@ class BatchFormRunTests(unittest.TestCase):
                 )
                 original = json.dumps(record.draft, sort_keys=True)
                 draft.title.value = "Changed After Run"
-                with patch.object(api_routes, "sync_product_children") as sync, patch.object(
+                with patch.object(product_api, "sync_product_children") as sync, patch.object(
                     api_routes.run_product, "send",
                 ) as send, self.assertRaises(HTTPException) as raised:
                     api_routes.patch_product(
@@ -210,7 +216,7 @@ class BatchFormRunTests(unittest.TestCase):
             draft=other.model_dump(mode="json"), assets=[], skus=[], spu=None,
         )
         db.records.append(other_record)
-        with patch.object(api_routes, "refresh_batch_status"):
+        with patch.object(product_api, "refresh_batch_status"):
             response = api_routes.confirm_product(record.id, db, "test-user")
         self.assertEqual(response.status, ProductStatus.READY)
 
@@ -260,7 +266,7 @@ class BatchFormRunTests(unittest.TestCase):
             with self.subTest(status=status):
                 _, record, draft, db = self.make_state(batch_status=status, product_status=status)
                 draft.title.value = "Saved After Completion"
-                with patch.object(api_routes, "sync_product_children"):
+                with patch.object(product_api, "sync_product_children"):
                     response = api_routes.patch_product(
                         record.id, ProductPatch(version=1, draft=draft), db, "test-user",
                     )
@@ -297,8 +303,8 @@ class BatchFormRunTests(unittest.TestCase):
                 self.assertEqual(identifier, str(record.id))
                 self.assertEqual(token, record.dispatch_token)
 
-            with patch.object(api_routes, "get_settings", return_value=SimpleNamespace(storage_root=storage_root)), patch.object(
-                api_routes, "context_from_product", side_effect=freeze,
+            with patch.object(route_support, "get_settings", return_value=SimpleNamespace(storage_root=storage_root)), patch.object(
+                route_support, "context_from_product", side_effect=freeze,
             ), patch.object(api_routes.run_product, "send", side_effect=dispatch) as send:
                 api_routes.run_batch(batch.id, BatchRunRequest(), db, "test-user")
             frozen = json.loads((output / "inputs" / "product_facts.json").read_text(encoding="utf-8"))
@@ -331,7 +337,7 @@ class BatchFormRunTests(unittest.TestCase):
 
         batch, record, _, db = self.make_state()
         original = json.dumps(record.draft, sort_keys=True)
-        with patch.object(api_routes, "context_from_product", side_effect=OSError("storage unavailable")), patch.object(
+        with patch.object(route_support, "context_from_product", side_effect=OSError("storage unavailable")), patch.object(
             api_routes.run_product, "send",
         ) as send, self.assertRaisesRegex(OSError, "storage unavailable"):
             api_routes.run_batch(batch.id, BatchRunRequest(), db, "test-user")
@@ -348,7 +354,7 @@ class BatchFormRunTests(unittest.TestCase):
             with self.subTest(status=status):
                 batch, record, _, db = self.make_state()
                 db.imports = [SimpleNamespace(id=uuid4(), status=status, created_at=datetime.now(timezone.utc))]
-                with patch.object(api_routes, "_snapshot_generation_inputs") as freeze, patch.object(
+                with patch.object(workflow_api, "_snapshot_generation_inputs") as freeze, patch.object(
                     api_routes.run_product, "send",
                 ) as send, self.assertRaises(HTTPException) as raised:
                     api_routes.run_batch(batch.id, BatchRunRequest(), db, "test-user")
@@ -381,8 +387,8 @@ class BatchFormRunTests(unittest.TestCase):
             previous.version = 2
             previous.listing.english_title.value = "Stale Listing"
             context_from_product(previous, output)
-            with patch.object(api_routes, "get_settings", return_value=SimpleNamespace(storage_root=storage_root)), patch.object(
-                api_routes, "context_from_product", wraps=context_from_product,
+            with patch.object(route_support, "get_settings", return_value=SimpleNamespace(storage_root=storage_root)), patch.object(
+                route_support, "context_from_product", wraps=context_from_product,
             ) as freeze, patch.object(api_routes.run_product, "send") as send:
                 api_routes.retry_product(record.id, db, "test-user")
             facts = json.loads((output / "inputs" / "product_facts.json").read_text(encoding="utf-8"))
@@ -405,7 +411,7 @@ class BatchFormRunTests(unittest.TestCase):
 
         _, record, _, db = self.make_state(batch_status="completed_with_blockers", product_status="failed")
         db.failed_step = SimpleNamespace(error_code="IMAGE_GENERATION_FAILED", attempt=1)
-        with patch.object(api_routes, "context_from_product") as freeze, patch.object(
+        with patch.object(route_support, "context_from_product") as freeze, patch.object(
             api_routes.run_product, "send",
         ) as send:
             response = api_routes.retry_product(record.id, db, "test-user")
@@ -420,7 +426,7 @@ class BatchFormRunTests(unittest.TestCase):
         """首个重试响应丢失后的重放不能再次投递，也不能把状态机 ValueError 暴露为 500。"""
 
         _, record, _, db = self.make_state(batch_status="queued", product_status="queued")
-        with patch.object(api_routes, "context_from_product") as freeze, patch.object(
+        with patch.object(route_support, "context_from_product") as freeze, patch.object(
             api_routes.run_product, "send",
         ) as send:
             response = api_routes.retry_product(record.id, db, "test-user")
@@ -441,8 +447,8 @@ class BatchFormRunTests(unittest.TestCase):
                 json.dumps({"failures": [{"reason": "empty_candidate_pool"}]}), encoding="utf-8",
             )
             (output / "reference_candidate_pool.json").write_text("[]", encoding="utf-8")
-            with patch.object(api_routes, "get_settings", return_value=SimpleNamespace(storage_root=Path(directory))), patch.object(
-                api_routes, "context_from_product",
+            with patch.object(route_support, "get_settings", return_value=SimpleNamespace(storage_root=Path(directory))), patch.object(
+                route_support, "context_from_product",
             ), patch.object(api_routes.run_product, "send") as send:
                 api_routes.retry_product(record.id, db, "test-user")
             self.assertTrue((output / "reference_candidate_pool.json").exists())
@@ -473,8 +479,8 @@ class BatchFormRunTests(unittest.TestCase):
 
         db = Db(batch, [record])
         with tempfile.TemporaryDirectory() as directory, patch.object(
-            api_routes, "get_settings", return_value=SimpleNamespace(storage_root=Path(directory)),
-        ), patch.object(api_routes, "context_from_product"), patch.object(
+            route_support, "get_settings", return_value=SimpleNamespace(storage_root=Path(directory)),
+        ), patch.object(route_support, "context_from_product"), patch.object(
             api_routes.run_product, "send",
         ) as product_send, patch.object(api_routes.run_image_generation_slot, "send") as image_send:
             response = api_routes.retry_generated_image(record.id, task.slot, db, "test-user")
@@ -771,7 +777,7 @@ class ContractTests(unittest.TestCase):
             def all(self):
                 return self.values
 
-        response = api_routes._single_job_response(EmptyDb(), job)
+        response = single_routes._single_job_response(EmptyDb(), job)
         self.assertEqual(response.stage_snapshot["description"]["product_title_zh"], "保温水壶")
         self.assertNotIn("product_title_en", response.stage_snapshot["description"])
 
@@ -794,7 +800,7 @@ class ContractTests(unittest.TestCase):
                 return SimpleNamespace(all=lambda: [])
 
         db = RecordingDb()
-        api_routes._single_job_response(db, job)
+        single_routes._single_job_response(db, job)
         self.assertIn("managed_files.owner_id", str(db.statement))
 
     def test_single_image_response_redacts_nested_storage_paths(self) -> None:
@@ -823,7 +829,7 @@ class ContractTests(unittest.TestCase):
         )
 
         db = SimpleNamespace(scalars=lambda _statement: SimpleNamespace(all=lambda: []))
-        response = api_routes._single_job_response(db, job)
+        response = single_routes._single_job_response(db, job)
         serialized = response.model_dump(mode="json")
         self.assertNotIn(r"D:\storage", json.dumps(serialized))
         self.assertEqual(
@@ -863,10 +869,10 @@ class ContractTests(unittest.TestCase):
                     self.committed = True
 
             db = DeleteDb()
-            with patch.object(api_routes, "_owned_single_job", return_value=job), patch.object(
-                api_routes, "get_settings", return_value=SimpleNamespace(storage_root=storage_root),
+            with patch.object(single_routes, "_owned_single_job", return_value=job), patch.object(
+                single_routes, "get_settings", return_value=SimpleNamespace(storage_root=storage_root),
             ):
-                response = api_routes.delete_single_image_job(job_id, db, "test-user")
+                response = single_routes.delete_single_image_job(job_id, db, "test-user")
 
             self.assertEqual(response.message, "任务已删除")
             self.assertTrue(db.committed)
@@ -887,9 +893,9 @@ class ContractTests(unittest.TestCase):
             def scalar(self, _statement, _params):
                 return False
 
-        with patch.object(api_routes, "_owned_single_job", return_value=job):
+        with patch.object(single_routes, "_owned_single_job", return_value=job):
             with self.assertRaises(HTTPException) as raised:
-                api_routes.delete_single_image_job(job_id, LockedDb(), "test-user")
+                single_routes.delete_single_image_job(job_id, LockedDb(), "test-user")
 
         self.assertEqual(raised.exception.status_code, 409)
         self.assertIn("停止中", raised.exception.detail)
@@ -923,11 +929,11 @@ class ContractTests(unittest.TestCase):
                     self.rolled_back = True
 
             db = FailingDb()
-            with patch.object(api_routes, "_owned_single_job", return_value=job), patch.object(
-                api_routes, "get_settings", return_value=SimpleNamespace(storage_root=storage_root),
+            with patch.object(single_routes, "_owned_single_job", return_value=job), patch.object(
+                single_routes, "get_settings", return_value=SimpleNamespace(storage_root=storage_root),
             ):
                 with self.assertRaisesRegex(RuntimeError, "database unavailable"):
-                    api_routes.delete_single_image_job(job_id, db, "test-user")
+                    single_routes.delete_single_image_job(job_id, db, "test-user")
 
             self.assertTrue(db.rolled_back)
             self.assertTrue(input_path.exists())
@@ -942,10 +948,10 @@ class ContractTests(unittest.TestCase):
             stage_snapshot={"image_attempt_counts": {"00_product_main_plain": 2}},
         )
         db = SimpleNamespace(commit=lambda: None)
-        with patch.object(api_routes, "_owned_single_job", return_value=job) as owned_job, patch.object(
-            api_routes.run_single_image_job, "send",
+        with patch.object(single_routes, "_owned_single_job", return_value=job) as owned_job, patch.object(
+            single_routes.run_single_image_job, "send",
         ) as send:
-            response = api_routes.retry_single_image_job(
+            response = single_routes.retry_single_image_job(
                 job.id,
                 SingleImageRetryRequest(slot="00_product_main_plain"),
                 db,
@@ -973,7 +979,7 @@ class ContractTests(unittest.TestCase):
 
         db = LockCheckingDb()
         self.assertIs(
-            api_routes._owned_single_job(db, job_id, "test-user", for_update=True),
+            single_routes._owned_single_job(db, job_id, "test-user", for_update=True),
             job,
         )
         self.assertIsNotNone(db.statement._for_update_arg)

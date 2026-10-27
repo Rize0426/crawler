@@ -7,6 +7,7 @@ storage
 %SystemDrive%
 .review-artifacts
 .tmp_rarfile
+.VSCodeCounter
 .pytest_cache
 docs
 execution-checklists

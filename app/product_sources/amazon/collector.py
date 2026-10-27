@@ -410,7 +410,10 @@ def collect_amazon(
                             url, wait_until="domcontentloaded",
                             timeout=min(NAVIGATION_TIMEOUT_MS, max(1, int(remaining * 1000))),
                         )
-                        status = response.status if response is not None else None
+                        response_status = getattr(response, "status", None)
+                        # Playwright exposes an integer status; ignore absent or malformed
+                        # response objects (including unconfigured test doubles).
+                        status = response_status if isinstance(response_status, int) else None
                         page_audit["http_status"] = status
                         if status is not None and status >= 400:
                             raise RuntimeError(f"Amazon 搜索返回 HTTP {status}，未获得有效搜索页面")

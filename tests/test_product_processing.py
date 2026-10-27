@@ -21,7 +21,8 @@ from app.product_processing import image_asset
 from app.domain.contracts import AssetRole, StepStatus
 from app.pipeline.context import context_from_product
 from app.pipeline.stages import generate_images
-from app.api import routes
+from app.api import import_routes as routes
+from app.api import batch_workflow_routes as workflow_routes
 from app.generation.rate_limit import ImageGenerationCancelled
 from app.worker import actors
 
@@ -45,7 +46,7 @@ class ProductProcessingTests(TestCase):
         db.scalars.return_value.all.side_effect = [[SimpleNamespace(status="cancelled")], []]
         with patch.object(routes, "_owned_batch", return_value=SimpleNamespace(status="draft")):
             with self.assertRaises(HTTPException) as caught:
-                routes.run_batch(uuid4(), None, db, "test")
+                workflow_routes.run_batch(uuid4(), None, db, "test")
         # It reaches product validation instead of the 409 import-in-progress gate.
         self.assertEqual(caught.exception.status_code, 422)
 

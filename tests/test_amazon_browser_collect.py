@@ -42,6 +42,27 @@ def _playwright_mock(*, page_url: str = "https://www.amazon.com/s?k=query", titl
 
 
 class AmazonBrowserCollectBudgetTests(unittest.TestCase):
+    def test_http_error_response_stops_search_and_is_audited(self) -> None:
+        manager, page = _playwright_mock()
+        page.goto.return_value.status = 503
+
+        with (
+            patch.object(amazon_collector, "sync_playwright", return_value=manager),
+            patch.object(amazon_collector, "find_chrome", return_value=None),
+            patch.object(amazon_collector.time, "sleep"),
+            patch.object(amazon_collector, "parse_search_page") as parse,
+        ):
+            products, audit = amazon_collector.collect_amazon(
+                queries=["query", "second"], pages=1, details=0,
+                headed=False, save_html=False, delay_ms=0,
+            )
+
+        self.assertEqual(products, [])
+        self.assertEqual(audit["stop_reason"], "upstream_http_error")
+        self.assertEqual(audit["page_audits"][0]["http_status"], 503)
+        self.assertEqual(page.goto.call_count, 1)
+        parse.assert_not_called()
+
     def test_detail_snapshot_targets_product_gallery_and_description_images(self) -> None:
         """详情图片选择范围限定在当前商品图库与 A+ 内容。"""
 

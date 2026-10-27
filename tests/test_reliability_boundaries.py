@@ -14,6 +14,8 @@ from urllib.error import HTTPError
 from app.http_client import http_json
 from app.io_utils import atomic_output_path, save_json
 from app.api import routes as api_routes
+from app.api import batch_workflow_routes as workflow_api
+from app.api import route_support
 from app.db.models import ArtifactRecord, JobAttemptRecord, ManagedFileRecord, ProductRecord
 
 
@@ -67,7 +69,7 @@ class AtomicOutputTests(unittest.TestCase):
             sibling = missing.parent / "keep.txt"
             sibling.write_text("keep", encoding="utf-8")
             with patch.object(
-                api_routes, "get_settings", return_value=type("Settings", (), {"storage_root": storage_root})(),
+                route_support, "get_settings", return_value=type("Settings", (), {"storage_root": storage_root})(),
             ), patch.object(api_routes.shutil, "rmtree") as remove:
                 api_routes._remove_storage_path(missing)
 
@@ -111,9 +113,11 @@ class AtomicOutputTests(unittest.TestCase):
             artifact.write_text("keep", encoding="utf-8")
             db = FailingDb(SimpleNamespace(id=batch_id, owner_id="test-user"))
             with patch.object(
-                api_routes, "get_settings", return_value=SimpleNamespace(storage_root=storage_root),
+                workflow_api, "get_settings", return_value=SimpleNamespace(storage_root=storage_root),
+            ), patch.object(
+                route_support, "get_settings", return_value=SimpleNamespace(storage_root=storage_root),
             ), self.assertRaisesRegex(RuntimeError, "database unavailable"):
-                api_routes.delete_batch(batch_id, db, "test-user")
+                workflow_api.delete_batch(batch_id, db, "test-user")
 
             self.assertTrue(db.rolled_back)
             self.assertEqual(artifact.read_text(encoding="utf-8"), "keep")

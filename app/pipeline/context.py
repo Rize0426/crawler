@@ -1,8 +1,4 @@
-"""商品级流水线上下文。
-
-上下文把所有输入路径显式绑定到一个商品。CLI 兼容入口可以使用
-``default_context``，Web worker 则必须从数据库快照构建上下文。
-"""
+"""将 Web 商品快照转换为显式的商品级流水线上下文。"""
 
 from __future__ import annotations
 
@@ -84,64 +80,6 @@ class PipelineContext(BaseModel):
         return path
 
 
-def default_context(
-    output_dir: Path | None = None,
-    *,
-    options: ServiceOptions | None = None,
-    product_source: ProductSourceKind | str | None = None,
-    image_text_language: ImageTextLanguage | str = ImageTextLanguage.EN,
-    template_key: str = "amazon-us-v1",
-) -> PipelineContext:
-    """为原 CLI 构建兼容上下文；业务阶段自身不读取 ``app.paths``。"""
-
-    from app.paths import (
-        ASSET_GUIDE,
-        IMAGE_MODULES_CONFIG,
-        INITIAL_SAMPLE_DIR,
-        PRODUCT_FACTS,
-        REFERENCE_IMAGES,
-        ROOT,
-        SEED_IMAGE,
-        SEED_TXT,
-        image_prompt_path,
-    )
-    from app.export.templates import get_platform_template
-
-    language = ImageTextLanguage(image_text_language)
-    if product_source is None:
-        from app.product_sources import source_route_for_language
-
-        source = source_route_for_language(language).source
-    else:
-        source = ProductSourceKind(product_source)
-    platform_template = get_platform_template(template_key)
-
-    seed_images = sorted(
-        path for path in INITIAL_SAMPLE_DIR.iterdir()
-        if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}
-    ) or [SEED_IMAGE]
-    return PipelineContext(
-        seed_listing_path=SEED_TXT,
-        asset_guide_path=ASSET_GUIDE,
-        seed_images=seed_images,
-        input_assets=[
-            PipelineAssetRef(path=path, role="main" if index == 0 else "other", position=index)
-            for index, path in enumerate(seed_images)
-        ],
-        reference_images=REFERENCE_IMAGES,
-        product_facts_path=PRODUCT_FACTS,
-        import_template_path=platform_template.template_path,
-        import_mapping_path=platform_template.mapping_path,
-        image_prompt_path=image_prompt_path(language, source),
-        image_modules_path=IMAGE_MODULES_CONFIG,
-        output_dir=output_dir or ROOT / "output" / "cli",
-        service_options=options or ServiceOptions(),
-        product_source=source,
-        image_text_language=language,
-        template_key=template_key,
-    )
-
-
 def context_from_product(
     draft: ProductDraft,
     output_dir: Path,
@@ -158,7 +96,7 @@ def context_from_product(
     subject_retry_strategy: bool = False,
     image_task_attempt: int = 1,
 ) -> PipelineContext:
-    """把数据库商品快照转换为旧 CLI 能力所需的显式商品级输入文件。"""
+    """把数据库商品快照物化为 worker 与生成阶段使用的商品级输入文件。"""
 
     from app.export.templates import get_platform_template
     from app.paths import ASSET_GUIDE, IMAGE_MODULES_CONFIG, image_prompt_path

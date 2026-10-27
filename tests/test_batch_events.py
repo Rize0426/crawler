@@ -5,7 +5,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 from uuid import uuid4
 
-from app.api import routes
+from app.api import batch_workflow_routes as routes
 from app.domain.contracts import BatchStatus
 
 

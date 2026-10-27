@@ -104,23 +104,50 @@ def batch_detail(db: Session, batch_id: UUID) -> BatchDetail:
     )
 
 
-def batch_summaries(db: Session) -> list[BatchSummary]:
-    records = db.scalars(select(BatchRecord).order_by(BatchRecord.created_at.desc())).all()
-    results: list[BatchSummary] = []
-    for record in records:
-        product_count = db.scalar(select(func.count()).select_from(ProductRecord).where(ProductRecord.batch_id == record.id)) or 0
-        sku_count = db.scalar(
-            select(func.count()).select_from(SkuRecord).join(ProductRecord).where(ProductRecord.batch_id == record.id)
-        ) or 0
-        results.append(BatchSummary(
+def batch_summaries(db: Session, owner_id: str) -> list[BatchSummary]:
+    """Read only one owner's batch summaries with counts in a single SQL query."""
+
+    owned_batches = (
+        select(BatchRecord.id.label("batch_id"))
+        .where(BatchRecord.owner_id == owner_id)
+        .subquery()
+    )
+    product_counts = (
+        select(ProductRecord.batch_id.label("batch_id"), func.count().label("product_count"))
+        .join(owned_batches, owned_batches.c.batch_id == ProductRecord.batch_id)
+        .group_by(ProductRecord.batch_id)
+        .subquery()
+    )
+    sku_counts = (
+        select(ProductRecord.batch_id.label("batch_id"), func.count(SkuRecord.id).label("sku_count"))
+        .join(SkuRecord, SkuRecord.product_id == ProductRecord.id)
+        .join(owned_batches, owned_batches.c.batch_id == ProductRecord.batch_id)
+        .group_by(ProductRecord.batch_id)
+        .subquery()
+    )
+    rows = db.execute(
+        select(
+            BatchRecord,
+            func.coalesce(product_counts.c.product_count, 0),
+            func.coalesce(sku_counts.c.sku_count, 0),
+        )
+        .where(BatchRecord.owner_id == owner_id)
+        .join(owned_batches, owned_batches.c.batch_id == BatchRecord.id)
+        .outerjoin(product_counts, product_counts.c.batch_id == BatchRecord.id)
+        .outerjoin(sku_counts, sku_counts.c.batch_id == BatchRecord.id)
+        .order_by(BatchRecord.created_at.desc())
+    ).all()
+    return [
+        BatchSummary(
             id=record.id, name=record.name, status=BatchStatus(record.status),
             product_count=product_count, sku_count=sku_count,
             platform=record.platform, marketplace=record.marketplace,
             language=record.language, template_key=record.template_key,
             product_source=getattr(record, "product_source", "amazon"),
             image_text_language=record.image_text_language,
-        ))
-    return results
+        )
+        for record, product_count, sku_count in rows
+    ]
 
 
 def refresh_batch_status(db: Session, batch_id: UUID) -> BatchStatus:

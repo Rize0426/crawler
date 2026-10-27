@@ -16,6 +16,9 @@ from openpyxl import load_workbook
 
 from app.api.validation import validate_product
 from app.api import routes as api_routes
+from app.api import artifact_routes as artifact_api
+from app.api import import_routes as import_api
+from app.api.batch_routes import list_platform_templates
 from app.domain.contracts import AssetRole, FieldSource, InputAsset, ProductDraft, SkuDraft, SourceField
 from app.export.batch_excel import VerifiedAssetUrls, export_batch
 from app.export.copy_adapter import adapt_listing_for_template
@@ -75,7 +78,7 @@ SKU库存：100
 """
 
     def test_template_api_exposes_miaoshou_form_contract(self) -> None:
-        templates = api_routes.list_platform_templates("owner")
+        templates = list_platform_templates("owner")
         template = next(item for item in templates if item.key == "douyin-miaoshou-v1")
         self.assertEqual(template.form_profile, "miaoshou-v1")
         self.assertEqual(template.title_label, "中文商品标题")
@@ -172,7 +175,7 @@ SKU库存：100
         self.assertEqual(draft.form_data["material"], "视觉补充材质")
 
     def test_old_import_summary_is_normalized_for_miaoshou(self) -> None:
-        summary = api_routes._template_import_summary({
+        summary = import_api._template_import_summary({
             "detected_fields": ["商品标题"],
             "missing_fields": ["spu", "类目 ID", "重量", "品牌 ID", "SKU", "价格", "库存"],
         }, "douyin-miaoshou-v1")
@@ -338,11 +341,11 @@ SKU库存：100
                     return artifact
                 return None
 
-        with patch.object(api_routes, "_owned_batch", return_value=batch):
+        with patch.object(artifact_api, "_owned_batch", return_value=batch):
             for action in (
-                lambda: api_routes.download_optimized_copy(product_id, Db(), "owner"),
-                lambda: api_routes.download_artifact(artifact_id, Db(), "owner"),
-                lambda: api_routes.preview_artifact(artifact_id, Db(), "owner"),
+                lambda: artifact_api.download_optimized_copy(product_id, Db(), "owner"),
+                lambda: artifact_api.download_artifact(artifact_id, Db(), "owner"),
+                lambda: artifact_api.preview_artifact(artifact_id, Db(), "owner"),
             ):
                 with self.subTest(action=action), self.assertRaises(HTTPException) as raised:
                     action()
@@ -374,25 +377,25 @@ SKU库存：100
                     def scalars(self, _statement):
                         return SimpleNamespace(all=lambda: [artifact])
 
-                with patch.object(api_routes, "_owned_batch", return_value=batch), patch.object(
-                    api_routes, "get_settings", return_value=SimpleNamespace(storage_root=Path(directory)),
+                with patch.object(artifact_api, "_owned_batch", return_value=batch), patch.object(
+                    artifact_api, "get_settings", return_value=SimpleNamespace(storage_root=Path(directory)),
                 ):
-                    response = api_routes.download_batch_result(batch_id, Db(), "owner")
+                    response = artifact_api.download_batch_result(batch_id, Db(), "owner")
                     self.assertEqual(response.filename, filename)
                     self.assertEqual(Path(response.path).suffix, ".xlsx")
-                    self.assertEqual(api_routes.list_artifacts(batch_id, Db(), "owner")[0]["filename"], filename)
-                    preview = api_routes.preview_artifact(artifact.id, Db(), "owner")
+                    self.assertEqual(artifact_api.list_artifacts(batch_id, Db(), "owner")[0]["filename"], filename)
+                    preview = artifact_api.preview_artifact(artifact.id, Db(), "owner")
                     self.assertEqual(preview["type"], "table")
                     if template_key == "douyin-miaoshou-v1":
                         self.assertEqual(preview["sheet"], "示例1模板")
                         self.assertEqual(len(preview["rows"][1]), 17)
                         artifact.filename = "妙手批量导入.csv"
                         artifact.storage_path = str(Path(directory) / artifact.filename)
-                        self.assertEqual(api_routes.list_artifacts(batch_id, Db(), "owner"), [])
+                        self.assertEqual(artifact_api.list_artifacts(batch_id, Db(), "owner"), [])
                         for action in (
-                            lambda: api_routes.download_batch_result(batch_id, Db(), "owner"),
-                            lambda: api_routes.download_artifact(artifact.id, Db(), "owner"),
-                            lambda: api_routes.preview_artifact(artifact.id, Db(), "owner"),
+                            lambda: artifact_api.download_batch_result(batch_id, Db(), "owner"),
+                            lambda: artifact_api.download_artifact(artifact.id, Db(), "owner"),
+                            lambda: artifact_api.preview_artifact(artifact.id, Db(), "owner"),
                         ):
                             with self.assertRaises(HTTPException) as raised:
                                 action()
@@ -432,9 +435,9 @@ SKU库存：100
                 return SimpleNamespace(all=lambda: values)
 
         with tempfile.TemporaryDirectory() as directory, patch.object(
-            api_routes, "get_settings", return_value=SimpleNamespace(storage_root=Path(directory)),
+            artifact_api, "get_settings", return_value=SimpleNamespace(storage_root=Path(directory)),
         ):
-            payload = api_routes.list_generated_images(batch_id, Db(), "owner")
+            payload = artifact_api.list_generated_images(batch_id, Db(), "owner")
 
         by_product = {str(item["product_id"]): item for item in payload["products"]}
         old_result = by_product[str(historical_id)]
@@ -457,7 +460,7 @@ SKU库存：100
         with tempfile.TemporaryDirectory() as directory, patch.object(
             api_routes, "get_settings", return_value=SimpleNamespace(storage_root=Path(directory)),
         ):
-            refreshed = api_routes.list_generated_images(batch_id, Db(), "owner")
+            refreshed = artifact_api.list_generated_images(batch_id, Db(), "owner")
         updated = next(
             image for product in refreshed["products"] for image in product["images"] if image["id"] == replaced_id
         )
@@ -481,10 +484,10 @@ SKU库存：100
             manifest.write_text(json.dumps({"data": {
                 "image_strategy": historical.version, "slots": [item.slot for item in historical.slots],
             }}), encoding="utf-8")
-            with patch.object(api_routes, "_owned_batch", return_value=batch), patch.object(
-                api_routes, "get_settings", return_value=SimpleNamespace(storage_root=Path(directory)),
+            with patch.object(artifact_api, "_owned_batch", return_value=batch), patch.object(
+                artifact_api, "get_settings", return_value=SimpleNamespace(storage_root=Path(directory)),
             ):
-                result = api_routes.list_generated_images(batch_id, Db(), "owner")["products"][0]
+                result = artifact_api.list_generated_images(batch_id, Db(), "owner")["products"][0]
             self.assertEqual(result["expected_count"], 6)
             self.assertEqual([item["slot"] for item in result["slots"]], [item.slot for item in historical.slots])
             self.assertEqual([item["order"] for item in result["slots"]], list(range(1, 7)))

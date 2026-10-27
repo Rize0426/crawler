@@ -6,7 +6,13 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.routes import router
+from app.api.artifact_routes import router as artifact_router
+from app.api.batch_list_routes import router as batch_list_router
+from app.api.batch_routes import router as batch_router
+from app.api.batch_workflow_routes import router as batch_workflow_router
+from app.api.import_routes import router as import_router
+from app.api.product_routes import router as product_router
+from app.api.single_image_routes import router as single_image_router
 from app.settings import get_settings
 from app.worker.actors import recover_stale_jobs
 
@@ -34,7 +40,13 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-app.include_router(router)
+app.include_router(batch_router)
+app.include_router(batch_list_router)
+app.include_router(product_router)
+app.include_router(import_router)
+app.include_router(batch_workflow_router)
+app.include_router(artifact_router)
+app.include_router(single_image_router)
 
 
 @app.get("/health")

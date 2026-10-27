@@ -185,15 +185,43 @@ curl -fsS http://127.0.0.1:8000/health
 
 ## 更新部署
 
-拉取已审核代码后重新构建镜像：
+更新前暂停提交新任务，并等待正在运行的商品和图片任务结束。不要删除数据库、任务文件或
+淘宝登录态卷。API、worker 和前端应从同一份代码构建；API 启动时会自动执行 Alembic 数据库升级。
 
-~~~bash
-git pull --ff-only
-docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml --profile production up -d --build
-docker compose -f docker-compose.yml -f deploy/taobao-browser/docker-compose.taobao.yml --profile production ps
+### Windows 本机 Docker（默认，不构建淘宝专用镜像）
+
+在项目根目录执行。此流程直接构建当前工作区内容，不会拉取或覆盖本机代码：
+
+~~~powershell
+docker compose -f docker-compose.yml --profile production stop -t 60 worker image-worker
+docker compose -f docker-compose.yml --profile production build api worker image-worker frontend
+docker compose -f docker-compose.yml --profile production up -d
+docker compose -f docker-compose.yml --profile production ps
+Invoke-RestMethod http://127.0.0.1:8000/health
 ~~~
 
-API 容器启动时会自动执行 Alembic 数据库升级。API 与 worker 必须使用同一版本镜像。更新前不要删除 PostgreSQL、任务存储或淘宝 Profile 卷。
+上述命令不加载淘宝浏览器 override，因此不会构建淘宝专用的 Xvfb/noVNC 镜像层。若不使用
+production 反向代理，可去掉 `--profile production`；也可用 `docker compose up -d --build`
+一次完成基础服务的构建和启动。
+
+### Linux 虚拟机 Docker（默认，不构建淘宝专用镜像）
+
+在虚拟机项目目录拉取已审核代码，然后使用基础 Compose 重建：
+
+~~~bash
+cd /opt/crawler
+git pull --ff-only
+docker compose -f docker-compose.yml --profile production stop -t 60 worker image-worker
+docker compose -f docker-compose.yml --profile production build api worker image-worker frontend
+docker compose -f docker-compose.yml --profile production up -d
+docker compose -f docker-compose.yml --profile production ps
+curl -fsS http://127.0.0.1:8000/health
+~~~
+
+此流程不构建淘宝专用的 Xvfb/noVNC 镜像层。若不使用 production 反向代理，可去掉
+`--profile production`。确认 API、worker、image-worker 和 frontend 均运行正常后，再恢复任务提交。
+需要淘宝持久化浏览器时，再单独按 `deploy/taobao-browser/README.md` 操作，不要将其 override
+加入本次默认更新构建。
 
 ## 数据与停止服务
 

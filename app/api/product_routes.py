@@ -1,0 +1,214 @@
+"""Business-domain API routes."""
+
+from __future__ import annotations
+
+from fastapi import APIRouter
+from app.api.route_support import *  # noqa: F401,F403
+from app.api.route_support import _owned_batch, _remove_storage_path, _require_editable_products
+
+router = APIRouter(prefix="/api/v1")
+
+
+def _editable_product(db: Session, product_id: UUID, user_id: str, version: int) -> ProductRecord:
+    """图片编辑与草稿保存共用所有权、执行锁和乐观版本检查。"""
+
+    reference = db.get(ProductRecord, product_id)
+    if not reference:
+        raise HTTPException(status_code=404, detail="商品不存在")
+    batch = _owned_batch(db, reference.batch_id, user_id, for_update=True)
+    # 活动批次先拒绝，避免等待 worker 已持有的商品写锁。
+    _require_editable_products(batch, [])
+    record = db.scalar(select(ProductRecord).where(
+        ProductRecord.id == product_id,
+    ).options(selectinload(ProductRecord.skus)).with_for_update().execution_options(populate_existing=True))
+    if not record:
+        raise HTTPException(status_code=404, detail="商品不存在")
+    _require_editable_products(batch, [record])
+    if record.version != version:
+        raise HTTPException(status_code=409, detail={
+            "code": "VERSION_CONFLICT", "server_version": record.version, "server_draft": record.draft,
+        })
+    return record
+
+
+@router.post("/batches/{batch_id}/products", response_model=ProductDraft, status_code=201)
+def create_product(batch_id: UUID, draft: ProductDraft, db: Db, user_id: User) -> ProductDraft:
+    batch = _owned_batch(db, batch_id, user_id, for_update=True)
+    _require_editable_products(batch, [])
+    existing = db.get(ProductRecord, draft.id)
+    if existing is not None:
+        if existing.batch_id != batch_id:
+            raise HTTPException(status_code=409, detail="商品 ID 已被其他批次使用")
+        return product_from_record(existing)
+    count = db.scalar(
+        select(func.count()).select_from(ProductRecord).where(ProductRecord.batch_id == batch_id)
+    ) or 0
+    if count >= get_settings().max_batch_products:
+        raise HTTPException(status_code=422, detail="单批最多 20 个商品")
+    draft.batch_id = batch_id
+    record = ProductRecord(
+        id=draft.id, batch_id=batch_id, version=draft.version, status=draft.status.value,
+        spu=draft.spu.value, draft=draft.model_dump(mode="json"),
+    )
+    db.add(record)
+    db.flush()
+    sync_product_children(db, record, draft)
+    db.commit()
+    return draft
+
+
+@router.post("/products/{product_id}/assets", response_model=ProductDraft, status_code=201)
+def upload_product_assets(
+    product_id: UUID, db: Db, user_id: User,
+    files: list[UploadFile] = File(...),
+    version: int = Form(..., ge=1),
+    role: AssetRole = Form(AssetRole.OTHER),
+) -> ProductDraft:
+    """将图片直接加入已有商品，整组校验成功后才写入草稿。"""
+
+    record = _editable_product(db, product_id, user_id, version)
+    draft = product_from_record(record)
+    settings = get_settings()
+    if not files:
+        raise HTTPException(status_code=422, detail="请选择图片")
+    if len(draft.assets) + len(files) > settings.max_product_images:
+        raise HTTPException(status_code=422, detail=f"单商品最多 {settings.max_product_images} 张图片")
+    suffixes = [Path(upload.filename or "").suffix.lower() for upload in files]
+    if any(suffix not in {".jpg", ".jpeg", ".png", ".webp"} for suffix in suffixes):
+        raise HTTPException(status_code=422, detail="仅支持 JPG、JPEG、PNG 或 WebP 图片")
+    folder = settings.storage_root / "batches" / str(record.batch_id) / "product-assets" / str(product_id) / str(uuid4())
+    folder.mkdir(parents=True, exist_ok=False)
+    position = max((asset.position for asset in draft.assets), default=-1) + 1
+    new_assets: list[InputAsset] = []
+    total_bytes = 0
+    try:
+        for index, (upload, suffix) in enumerate(zip(files, suffixes)):
+            path = folder / f"{uuid4()}{suffix}"
+            with path.open("wb") as target:
+                while chunk := upload.file.read(1024 * 1024):
+                    total_bytes += len(chunk)
+                    if total_bytes > settings.max_upload_bytes:
+                        raise HTTPException(status_code=422, detail="图片总大小超过上传限制")
+                    target.write(chunk)
+            try:
+                with Image.open(path) as decoded:
+                    width, height = decoded.size
+                    mime = Image.MIME.get(decoded.format or "")
+                    if width * height > settings.max_image_pixels:
+                        raise ValueError("图片像素尺寸过大")
+                    if mime not in {"image/jpeg", "image/png", "image/webp"}:
+                        raise ValueError("图片内容类型不受支持")
+                    decoded.verify()
+                with Image.open(path) as decoded:
+                    decoded.load()
+            except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as error:
+                raise HTTPException(status_code=422, detail=f"图片无法解码：{upload.filename}") from error
+            new_assets.append(InputAsset(
+                role=AssetRole.OTHER if role == AssetRole.MAIN and index else role,
+                path=str(path.resolve()), filename=Path(upload.filename or path.name).name[:255],
+                mime_type=mime, width=width, height=height,
+                sha256=hashlib.sha256(path.read_bytes()).hexdigest(), position=position + index,
+            ))
+        if role == AssetRole.MAIN:
+            for asset in draft.assets:
+                if asset.role == AssetRole.MAIN:
+                    asset.role = AssetRole.OTHER
+                    asset.sku_id = None
+        draft.assets.extend(new_assets)
+        draft.version = record.version + 1
+        record.version = draft.version
+        record.draft = draft.model_dump(mode="json")
+        sync_product_children(db, record, draft)
+        db.commit()
+    except Exception:
+        db.rollback()
+        _remove_storage_path(folder)
+        raise
+    return draft
+
+
+@router.patch("/products/{product_id}", response_model=ProductDraft)
+def patch_product(product_id: UUID, payload: ProductPatch, db: Db, user_id: User) -> ProductDraft:
+    """保存前按批次、商品顺序加锁，运行开始后不再接受新表单版本。"""
+
+    record = _editable_product(db, product_id, user_id, payload.version)
+    draft = payload.draft.model_copy(deep=True)
+    draft.id = record.id
+    draft.batch_id = record.batch_id
+    draft.version = record.version + 1
+    record.version = draft.version
+    record.spu = draft.spu.value
+    record.status = draft.status.value
+    record.draft = draft.model_dump(mode="json")
+    sync_product_children(db, record, draft)
+    db.commit()
+    return draft
+
+
+@router.get("/products/{product_id}", response_model=ProductDraft)
+def get_product(product_id: UUID, db: Db, user_id: User) -> ProductDraft:
+    record = db.get(ProductRecord, product_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="商品不存在")
+    _owned_batch(db, record.batch_id, user_id)
+    return product_from_record(record)
+
+
+@router.delete("/products/{product_id}/assets/{asset_id}", response_model=ProductDraft)
+def delete_product_asset(
+    product_id: UUID, asset_id: UUID, db: Db, user_id: User,
+    version: int = Query(..., ge=1),
+) -> ProductDraft:
+    """移除当前商品的图片关联，保留导入源文件与历史执行输入。"""
+
+    record = _editable_product(db, product_id, user_id, version)
+    draft = product_from_record(record)
+    if not any(asset.id == asset_id for asset in draft.assets):
+        raise HTTPException(status_code=404, detail="商品图片不存在")
+    draft.assets = [asset for asset in draft.assets if asset.id != asset_id]
+    draft.version = record.version + 1
+    record.version = draft.version
+    record.draft = draft.model_dump(mode="json")
+    sync_product_children(db, record, draft)
+    db.commit()
+    return draft
+
+
+@router.post("/products/{product_id}/confirm", response_model=ProductDraft)
+def confirm_product(product_id: UUID, db: Db, user_id: User) -> ProductDraft:
+    reference = db.get(ProductRecord, product_id)
+    if not reference:
+        raise HTTPException(status_code=404, detail="商品不存在")
+    record = _editable_product(db, product_id, user_id, reference.version)
+    batch = _owned_batch(db, record.batch_id, user_id)
+    draft = product_from_record(record)
+    if draft.status == ProductStatus.READY:
+        return draft
+    batch_drafts = [
+        product_from_record(item)
+        for item in db.scalars(
+            select(ProductRecord)
+            .where(ProductRecord.batch_id == batch.id)
+            .order_by(ProductRecord.created_at, ProductRecord.id)
+        ).all()
+    ]
+    issues = [
+        issue for issue in validate_products(batch_drafts, batch.template_key)
+        if issue.product_id == draft.id
+    ]
+    if issues:
+        raise HTTPException(status_code=422, detail=[issue.model_dump(mode="json") for issue in issues])
+    try:
+        ensure_product_transition(draft.status, ProductStatus.READY)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    draft.status = ProductStatus.READY
+    draft.version += 1
+    record.status = draft.status.value
+    record.version = draft.version
+    record.draft = draft.model_dump(mode="json")
+    refresh_batch_status(db, record.batch_id)
+    db.commit()
+    return draft
+
+

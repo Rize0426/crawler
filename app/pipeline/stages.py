@@ -469,7 +469,7 @@ def generate_images(context: PipelineContext) -> StageResult:
 
         product_copy = current.seed_listing_path.read_text(encoding="utf-8-sig").strip()
         facts = json.loads(current.product_facts_path.read_text(encoding="utf-8-sig"))
-        # Web 批次使用当前确认表单快照；旧 CLI 无此键时才回退到 seed。
+        # 批次使用当前确认表单快照；缺少该字段的历史输入才回退到 seed。
         if "generation_product_copy" in facts:
             product_copy = str(facts["generation_product_copy"] or "").strip()
         specification_copy = str(facts.get("specification_copy") or "").strip()
