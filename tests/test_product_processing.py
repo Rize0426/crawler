@@ -40,7 +40,192 @@ def extraction():
     }
 
 
+def template_extraction():
+    return {
+        **extraction(),
+        "title_block": {
+            "image_index": 0, "bbox": [.02, .4, .7, .45], "text": "11/02 小狗护食员",
+            "spans": [{"text": "11/02 小狗护食员", "font_height": .04}],
+        },
+        "action_story": {
+            "image_index": 0, "bbox": [.5, .7, .98, .95],
+            "text": "动作故事\n按下骨头\n前爪转动\n松手复位",
+            "steps": [
+                {"caption": "按下骨头", "fact": "按压前方骨头造型按键"},
+                {"caption": "前爪转动", "fact": "前爪随之转动"},
+                {"caption": "松手复位", "fact": "松手后复位"},
+            ],
+        },
+    }
+
+
 class ProductProcessingTests(TestCase):
+    def test_template_blocks_override_inferred_name_and_function(self):
+        payload = {
+            **template_extraction(), "product_name": "小狗食物容器",
+            "function": "可用于储存食品", "function_evidence": "根据商品名推断",
+        }
+        facts = ProductExtraction.model_validate(payload)
+        self.assertEqual(facts.product_name, "小狗护食员")
+        self.assertEqual(facts.function, "按压前方骨头造型按键；前爪随之转动；松手后复位")
+        self.assertEqual(facts.function_evidence, payload["action_story"]["text"])
+        draft = build_draft(facts)
+        self.assertEqual(draft.title.value, "3D打印小狗护食员")
+        self.assertEqual(draft.main_image_title.value, "小狗护食员")
+        self.assertIn(f"功能：{facts.function}", draft.form_data["attributes"])
+        self.assertNotIn("储存食品", draft.form_data["attributes"])
+
+    def test_largest_title_removes_numeric_prefix_but_preserves_raw_evidence(self):
+        for title in (
+            "10/30 仓鼠存钱认真", "10 / 30仓鼠存钱认真", "2026/10/30 仓鼠存钱认真",
+            "10-30 仓鼠存钱认真", "10.30 仓鼠存钱认真",
+            "48 仓鼠存钱认真", "48、仓鼠存钱认真", "48. 仓鼠存钱认真",
+        ):
+            payload = template_extraction()
+            payload["title_block"]["text"] = title
+            payload["title_block"]["spans"][0]["text"] = title
+            with self.subTest(title=title):
+                facts = ProductExtraction.model_validate(payload)
+                self.assertEqual(facts.product_name, "仓鼠存钱认真")
+                self.assertEqual(facts.title_block.text, title)
+        for title in ("3D打印小狗护食员", "360度旋转摆件", "3.5mm模型", "小狗护食员2号"):
+            payload = template_extraction()
+            payload["title_block"]["text"] = title
+            payload["title_block"]["spans"][0]["text"] = title
+            with self.subTest(title=title):
+                self.assertEqual(ProductExtraction.model_validate(payload).product_name, title)
+        payload = template_extraction()
+        payload["title_block"]["text"] = "10/30"
+        payload["title_block"]["spans"][0]["text"] = "10/30"
+        with self.assertRaises(ValidationError):
+            ProductExtraction.model_validate(payload)
+
+    def test_title_uses_font_size_instead_of_entire_row_or_separator_position(self):
+        cases = (
+            (
+                "10/30 仓鼠存钱认真 | 存了，又看看；看看，又存了。",
+                [("10/30 ", .06), ("仓鼠存钱认真", .04), ("|", .025),
+                 ("存了，又看看；看看，又存了。", .018)],
+                "仓鼠存钱认真",
+            ),
+            (
+                "11/02 小狗护食员 按一下，看一看",
+                [("11/02 ", .06), ("小狗护食员", .04), (" 按一下，看一看", .018)],
+                "小狗护食员",
+            ),
+            (
+                "桌面互动玩具｜河狸盖个章",
+                [("桌面互动玩具", .018), ("｜", .025), ("河狸盖个章", .04)],
+                "河狸盖个章",
+            ),
+            (
+                "仓鼠存钱\n认真 | 存了，又看看",
+                [("仓鼠存钱", .04), ("认真", .04), ("|", .025), ("存了，又看看", .018)],
+                "仓鼠存钱认真",
+            ),
+            (
+                "河狸 盖个章 小小互动",
+                [("河狸 ", .04), ("盖个章", .0395), (" 小小互动", .03)],
+                "河狸 盖个章",
+            ),
+        )
+        for raw, spans, expected in cases:
+            payload = template_extraction()
+            payload["title_block"].update(
+                text=raw, spans=[{"text": text, "font_height": height} for text, height in spans],
+            )
+            with self.subTest(raw=raw):
+                facts = ProductExtraction.model_validate(payload)
+                self.assertEqual(facts.product_name, expected)
+                self.assertEqual(facts.title_block.text, raw)
+                draft = build_draft(facts)
+                self.assertEqual(draft.main_image_title.value, expected)
+                self.assertEqual(draft.title.value, "3D打印" + expected)
+
+    def test_title_rejects_invented_spans_or_invalid_font_heights(self):
+        for span in (
+            {"text": "模型另起的名称", "font_height": .04},
+            {"text": "小狗护食员", "font_height": 0},
+            {"text": "小狗护食员", "font_height": float("nan")},
+            {"text": "小狗护食员", "font_height": float("inf")},
+        ):
+            payload = template_extraction()
+            payload["title_block"]["spans"] = [span]
+            with self.subTest(span=span), self.assertRaises(ValidationError):
+                ProductExtraction.model_validate(payload)
+
+    def test_legacy_cache_without_blocks_keeps_existing_fields(self):
+        facts = ProductExtraction.model_validate(extraction())
+        self.assertIsNone(facts.title_block)
+        self.assertIsNone(facts.action_story)
+        self.assertEqual(facts.product_name, extraction()["product_name"])
+        self.assertEqual(facts.function, extraction()["function"])
+
+    def test_rejects_invalid_template_bounds_and_out_of_panel_captions(self):
+        for bbox in ([0, 0, float("nan"), 1], [0, 0, 1.1, 1], [.5, .1, .4, .2]):
+            with self.subTest(bbox=bbox), self.assertRaises(ValidationError):
+                ProductExtraction.model_validate({
+                    **template_extraction(), "title_block": {
+                        **template_extraction()["title_block"], "bbox": bbox,
+                    },
+                })
+        story = template_extraction()["action_story"]
+        for step in (
+            {"caption": "其他分块中的文案", "fact": "新增功能"},
+            {"caption": "按下骨头", "fact": " "},
+        ):
+            with self.subTest(step=step), self.assertRaises(ValidationError):
+                ProductExtraction.model_validate({
+                    **template_extraction(), "action_story": {**story, "steps": [step]},
+                })
+        with self.assertRaises(ValidationError):
+            ProductExtraction.model_validate({
+                **template_extraction(), "action_story": {
+                    **story, "text": story["text"].replace("动作故事", "结构概念"),
+                },
+            })
+
+    def test_new_request_without_action_story_discards_inferred_function(self):
+        with TemporaryDirectory() as directory:
+            image = Path(directory) / "reference.jpg"
+            Image.new("RGB", (100, 100), "white").save(image)
+            payload = {
+                **template_extraction(), "action_story": None,
+                "function": "由名称推断的用途", "function_evidence": "其他分块",
+            }
+            with patch("app.product_processing.vision_request_slot"), patch(
+                "app.product_processing.http_json", return_value={"output_text": json.dumps(payload)},
+            ):
+                result = extract_product([image], {
+                    "AIHUB_IMAGE_BASE_URL": "https://test.invalid/v1", "AIHUB_IMAGE_API_KEY": "test",
+                })
+            self.assertEqual(result["facts"]["function"], "")
+            self.assertEqual(result["facts"]["function_evidence"], "")
+            self.assertEqual(result["facts"]["product_name"], "小狗护食员")
+            self.assertEqual(result["extraction_version"], "template-font-spans-v2")
+
+    def test_new_request_requires_title_evidence_and_valid_block_image_indices(self):
+        with TemporaryDirectory() as directory:
+            image = Path(directory) / "reference.jpg"
+            Image.new("RGB", (100, 100), "white").save(image)
+            cases = [{**template_extraction(), "title_block": None}]
+            without_spans = template_extraction()
+            without_spans["title_block"]["spans"] = []
+            cases.append(without_spans)
+            for key in ("title_block", "action_story"):
+                payload = template_extraction()
+                payload[key]["image_index"] = 1
+                cases.append(payload)
+            for payload in cases:
+                with self.subTest(payload=payload), patch(
+                    "app.product_processing.vision_request_slot",
+                ), patch(
+                    "app.product_processing.http_json", return_value={"output_text": json.dumps(payload)},
+                ), self.assertRaisesRegex(ValueError, "PRODUCT_EXTRACTION_FAILED"):
+                    extract_product([image], {
+                        "AIHUB_IMAGE_BASE_URL": "https://test.invalid/v1", "AIHUB_IMAGE_API_KEY": "test",
+                    })
+
     def test_cancelled_import_does_not_block_batch_validation(self):
         db = Mock()
         db.scalars.return_value.all.side_effect = [[SimpleNamespace(status="cancelled")], []]
@@ -258,10 +443,12 @@ class ProductProcessingTests(TestCase):
             config = {"AIHUB_IMAGE_BASE_URL": "https://test.invalid/v1", "AIHUB_IMAGE_API_KEY": "test"}
             with patch("app.product_processing.vision_request_slot"), patch(
                 "app.product_processing.http_json",
-                return_value={"output_text": json.dumps(extraction())},
+                return_value={"output_text": json.dumps(template_extraction())},
             ) as request:
                 result = extract_product([image], config)
                 self.assertEqual(result["model"], "gpt-5.6-terra")
+                self.assertEqual(result["facts"]["title_block"], template_extraction()["title_block"])
+                self.assertEqual(result["facts"]["function_evidence"], template_extraction()["action_story"]["text"])
                 request.assert_called_once()
                 self.assertEqual(request.call_args_list[0].kwargs["payload"]["model"], "gpt-5.6-terra")
                 self.assertEqual(request.call_args_list[0].args[0], "https://test.invalid/v1/responses")
@@ -300,7 +487,7 @@ class ProductProcessingTests(TestCase):
                     }
                     with patch("app.product_processing.vision_request_slot"), patch(
                         "app.product_processing.http_json",
-                        return_value={"choices": [{"message": {"content": json.dumps(extraction())}}]},
+                        return_value={"choices": [{"message": {"content": json.dumps(template_extraction())}}]},
                     ) as request:
                         result = extract_product([image], config)
                     self.assertEqual(result["model"], "gpt-5.6-terra")

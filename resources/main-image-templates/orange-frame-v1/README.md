@@ -23,7 +23,7 @@
 
 样张商品使用仓库已有 `output/product-processing-check/white-main.jpg`。样张标题、材质、颜色和尺寸均为排版演示值，不是对该商品事实的识别或确认。
 
-底板沿用最初 1254 参考图的装饰框和固定底栏标签，副标题底板本地重绘。最新弧形样张使用 Noto Sans SC 850 字重、圆化笔画边角、逐字倾斜、拱形基线、渐变填充与多层描边。参考图没有提供原始字体；本地弯曲效果可用，但普通字体仍比参考图的卡通字形方正，不能逐像素复刻。
+底板沿用最初 1254 参考图的装饰框和固定底栏标签，副标题底板本地重绘。当前生产渲染使用 Noto Sans SC 700 字重，保留字体原生抗锯齿，不再模糊并二值化字形；同时收细多层描边，保留复杂字的小间隙。逐字倾斜、拱形基线和渐变填充继续保留。历史弧形样张使用 850 字重和圆化笔画，不能代表当前复杂字的清晰度。
 
 独立主标题直接取提取到的商品名称，允许人工改动，不修改中文商品标题。副标题默认“创意按压摆件”，材质默认 PLA，所有字段以人工最终保存值为准。颜色最多取前四项，再按固定字号实测宽度，从末项逐项去掉直至单行可容纳；不删除表单的完整颜色列表。
 
@@ -47,7 +47,7 @@
 .venv/Scripts/python.exe scripts/render_curved_main_template.py --reference-480 resources/main-image-templates/orange-frame-v1/curve-tests/uploaded-reference-480.png --sample-product output/product-processing-check/white-main.jpg
 ```
 
-生产入口为 `app/generation/main_template.py`，从 `layout.json` 读取安全区，使用随附字体。主标题最大字号 186、逐字旋转 ±11°，副标题 ±3°。模板、字体和渲染版本均参与流水线缓存。旧直排样张与 `curve-tests/` 保留用于历史对比。
+生产入口为 `app/generation/main_template.py`，从 `layout.json` 读取安全区，使用随附字体。主标题最大字号 186、逐字旋转 ±11°，副标题 ±3°。当前渲染版本为 `orange-frame-arc-v2`，模板、字体和渲染版本均参与流水线缓存。旧直排样张与 `curve-tests/` 保留用于历史对比。
 
 生产图文主图替换 XLSX K 列“主图位置1”，也作为 P 列“商品详情图”首张。纯白主图作为第二张，保留四张详情图。没有图文主图时导出报错，不以旧图或白底图代替。
 

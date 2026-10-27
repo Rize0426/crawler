@@ -1,6 +1,6 @@
 {
   "template_id": "orange-frame-v1",
-  "asset_status": "integrated_arc_v1",
+  "asset_status": "integrated_arc_v2",
   "canvas_size": [
     1254,
     1254
@@ -54,7 +54,7 @@
     ],
     "maximum_font_px": 186,
     "arc_rotation_degrees": 11,
-    "font_weight": 850
+    "font_weight": 700
   },
   "defaults": {
     "material": "PLA",

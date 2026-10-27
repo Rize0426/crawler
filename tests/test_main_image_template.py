@@ -110,7 +110,10 @@ class TemplateRendererTests(TestCase):
         ), patch("app.http_client.http_json", side_effect=AssertionError("No network allowed")):
             source = Path(directory) / "white.jpg"
             subject_image().save(source)
-            for title in ("河狸盖个章", "河狸先盖个章", "河狸先来盖个章"):
+            for title in (
+                "河狸盖个章", "河狸先盖个章", "河狸先来盖个章",
+                "仓鼠存钱罐", "麒麟机械摆件", "蜜獾齿轮储蓄罐",
+            ):
                 with self.subTest(title=title):
                     output = Path(directory) / f"{len(title)}.jpg"
                     result = generate_local_product_main_image(

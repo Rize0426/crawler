@@ -13,7 +13,7 @@ from typing import Any
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 ROOT = Path(__file__).resolve().parents[2] / "resources/main-image-templates/orange-frame-v1"
-RENDERER_VERSION = "orange-frame-arc-v1"
+RENDERER_VERSION = "orange-frame-arc-v2"
 
 
 @lru_cache(maxsize=4)
@@ -32,9 +32,9 @@ def template_fingerprint() -> dict[str, str]:
     }
 
 
-def _font(size: int, *, heavy: bool = True) -> ImageFont.FreeTypeFont:
+def _font(size: int) -> ImageFont.FreeTypeFont:
     font = ImageFont.truetype(str(ROOT / "NotoSansSC-VF.ttf"), size)
-    font.set_variation_by_axes([850 if heavy else 700])
+    font.set_variation_by_axes([700])
     return font
 
 
@@ -43,10 +43,10 @@ def _glyph(character: str, font: ImageFont.FreeTypeFont, *, outlined: bool) -> I
     pad = 24
     mask = Image.new("L", (max(1, bbox[2] - bbox[0]) + pad * 2, max(1, bbox[3] - bbox[1]) + pad * 2))
     ImageDraw.Draw(mask).text((pad - bbox[0], pad - bbox[1]), character, font=font, fill=255)
-    mask = mask.filter(ImageFilter.GaussianBlur(3.4 if outlined else .6)).point(lambda value: 255 if value >= 128 else 0)
+    # Preserve the font's antialiasing and small counters before the final downsample.
     result = Image.new("RGBA", mask.size)
     if outlined:
-        for radius, color, offset in ((12, "#FFD09A", 5), (10, "#FF9F27", 0), (7, "#FFFFFF", 0)):
+        for radius, color, offset in ((9, "#FFD09A", 3), (7, "#FF9F27", 0), (4, "#FFFFFF", 0)):
             layer = Image.new("RGBA", mask.size, color)
             layer.putalpha(mask.filter(ImageFilter.MaxFilter(radius * 2 + 1)))
             result.alpha_composite(layer, (0, offset))
@@ -99,10 +99,10 @@ def _place_arc(canvas: Image.Image, text: str, box: list[int], *, outlined: bool
 
 def _single_line(canvas: Image.Image, text: str, box: list[int], size: int) -> dict[str, Any]:
     draw = ImageDraw.Draw(canvas)
-    font = _font(size, heavy=False)
+    font = _font(size)
     while text and draw.textlength(text, font=font) > box[2] - box[0] and size > 16:
         size -= 1
-        font = _font(size, heavy=False)
+        font = _font(size)
     if draw.textlength(text, font=font) > box[2] - box[0]:
         raise ValueError("材质或尺寸文字过长，无法放入模板，请调整后重试")
     bbox = draw.textbbox((0, 0), text, font=font)
@@ -126,7 +126,7 @@ def render_template(subject: Image.Image, fields: dict[str, Any]) -> tuple[Image
     subtitle = _place_arc(canvas, text("main_image_subtitle"), boxes["subtitle"], outlined=False)
     colors = list(dict.fromkeys(str(value).strip() for value in fields.get("component_colors", []) if str(value).strip()))
     displayed = colors[:4]
-    draw, font = ImageDraw.Draw(canvas), _font(30, heavy=False)
+    draw, font = ImageDraw.Draw(canvas), _font(30)
     while displayed and draw.textlength("/".join(displayed), font=font) > boxes["colors"][2] - boxes["colors"][0]:
         displayed.pop()
     values = fields.get("dimensions_mm") or []
