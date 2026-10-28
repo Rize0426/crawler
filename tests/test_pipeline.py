@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from openpyxl import load_workbook
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from app.pipeline import stages as pipeline_stages
 from app.pipeline import detail_budget as pipeline_detail_budget
@@ -873,6 +873,44 @@ class PipelineLogicTests(unittest.TestCase):
                 self.assertEqual(generated.size, image_generation.PRODUCT_MAIN_OUTPUT_SIZE)
                 self.assertEqual(generated.getpixel((0, 0)), (255, 255, 255))
             self.assertLess(output.stat().st_size, image_generation.PRODUCT_MAIN_MAX_BYTES)
+
+    def test_product_main_image_flattens_transparency_to_white_at_exact_output_size(self) -> None:
+        """服务端返回的透明主图即使正好 480x480，也必须合成到白底。"""
+
+        image_buffer = BytesIO()
+        generated = Image.new("RGBA", image_generation.PRODUCT_MAIN_OUTPUT_SIZE, (0, 0, 0, 0))
+        ImageDraw.Draw(generated).rectangle((120, 120, 359, 359), fill=(40, 60, 80, 255))
+        generated.save(image_buffer, format="PNG")
+        encoded = base64.b64encode(image_buffer.getvalue()).decode("ascii")
+        config = {
+            "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
+            "AIHUB_IMAGE_API_KEY": "test-key",
+            "AIHUB_TEXT_MODEL": "gpt-main",
+            "AIHUB_IMAGE_MODEL": "gpt-image-test",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            input_image = root / "input.jpg"
+            output = root / "product-main.jpg"
+            Image.new("RGB", (32, 32), "blue").save(input_image)
+            with patch.object(
+                image_generation, "http_multipart_json",
+                return_value={"data": [{"b64_json": encoded}]},
+            ):
+                result = image_generation.generate_product_main_image(
+                    config, "prompt", output, input_image,
+                )
+
+            self.assertTrue(result["ok"])
+            with Image.open(output) as saved:
+                self.assertEqual(saved.size, image_generation.PRODUCT_MAIN_OUTPUT_SIZE)
+                self.assertEqual(saved.getpixel((0, 0)), (255, 255, 255))
+                self.assertLessEqual(
+                    sum(abs(actual - expected) for actual, expected in zip(
+                        saved.getpixel((240, 240)), (40, 60, 80),
+                    )),
+                    4,
+                )
 
     def test_transient_image_503_waits_before_second_attempt(self) -> None:
         """图片服务 503 时遵守 Retry-After，再进行本轮唯一一次重试。"""

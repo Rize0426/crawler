@@ -392,6 +392,43 @@ class ProductProcessingTests(TestCase):
             generate.assert_not_called()
             references.assert_not_called()
 
+    def test_six_image_plain_slot_manual_retry_calls_image_model(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            main = root / "main.jpg"
+            Image.new("RGB", (480, 480), "white").save(main)
+            product = build_draft(ProductExtraction.model_validate(extraction()))
+            product.assets = [image_asset(main, AssetRole.MAIN)]
+            context = context_from_product(
+                product, root / "pipeline", template_key="douyin-miaoshou-v1",
+                image_text_language="zh-CN", requested_image_slot="00_product_main_plain",
+                force_image_generation=True, image_task_attempt=2,
+            )
+            generated = root / "pipeline" / "images" / "00_product_main_plain.retry-2.jpg"
+            generated.parent.mkdir(parents=True)
+
+            def model_generate(_config, _prompt, output, input_image, **_kwargs):
+                self.assertEqual(input_image.resolve(), main.resolve())
+                self.assertNotEqual(output, main)
+                Image.new("RGB", (480, 480), "white").save(output)
+                return {"ok": True, "output": str(output.resolve()), "attempts": 1}
+
+            with patch("app.config.load_dotenv", return_value={}), patch(
+                "app.generation.images.generate_product_main_image", side_effect=model_generate,
+            ) as model, patch(
+                "app.generation.images.generate_local_product_main_image",
+                side_effect=AssertionError("manual retry must not use local renderer"),
+            ), patch("app.vision.reference_service.ensure_generation_references") as references:
+                result = generate_images(context)
+
+            self.assertEqual(result.status, StepStatus.SUCCEEDED)
+            image = result.data["images"][0]
+            self.assertTrue(image["ok"])
+            self.assertNotIn("reused_product_processing", image)
+            self.assertEqual(Path(image["output"]), generated.resolve())
+            model.assert_called_once()
+            references.assert_not_called()
+
     def test_price_boundaries_and_missing_axes(self):
         for sides, expected in (
             ((75, 62, 65), 12.99), ((100, 50, 50), 15.99),

@@ -467,6 +467,7 @@ def generate_images(context: PipelineContext) -> StageResult:
             detail_image_generation_options,
             generate_detail_image,
             generate_local_product_main_image,
+            generate_product_main_image,
             image_prompt,
             load_image_modules,
             plain_product_main_image_prompt,
@@ -687,6 +688,19 @@ def generate_images(context: PipelineContext) -> StageResult:
                     result = {"ok": False, "skipped": True, "error": "按运行配置跳过生图"}
                 elif not current.seed_images:
                     result = {"ok": False, "error": "缺少用户输入主图，无法生成商品主图", "attempts": 0}
+                elif (
+                    slot == "00_product_main_plain"
+                    and current.template_key == "douyin-miaoshou-v1"
+                    and current.force_image_generation
+                ):
+                    result = generate_product_main_image(
+                        config, prompt,
+                        current.output_dir / "images" / f"{slot}{retry_suffix}.jpg",
+                        current.seed_images[0],
+                        request_idempotency_key=request_key,
+                        progress_callback=lambda snapshot, slot=slot, completed=len(results): slot_progress(snapshot, slot, completed),
+                        cancel_check=current.cancel_check,
+                    )
                 elif (
                     slot == "00_product_main_plain"
                     and not current.force_image_generation and not current.subject_retry_strategy

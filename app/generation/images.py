@@ -769,7 +769,13 @@ def _generate_image_from_references(
     def save_encoded(encoded: str) -> tuple[int, int, int]:
         """解码接口图片并完整适配到目标尺寸，不裁掉任何原始内容。"""
 
-        image = Image.open(BytesIO(base64.b64decode(encoded, validate=True))).convert("RGB")
+        image = Image.open(BytesIO(base64.b64decode(encoded, validate=True)))
+        if white_padding:
+            image = image.convert("RGBA")
+            background = Image.new("RGBA", image.size, "white")
+            image = Image.alpha_composite(background, image).convert("RGB")
+        else:
+            image = image.convert("RGB")
         if image.size != output_size:
             if white_padding:
                 background = Image.new("RGB", output_size, "white")
@@ -781,6 +787,10 @@ def _generate_image_from_references(
             top = (output_size[1] - foreground.height) // 2
             background.paste(foreground, (left, top))
             image = background
+        elif white_padding:
+            canvas = Image.new("RGB", output_size, "white")
+            canvas.paste(image, ((output_size[0] - image.width) // 2, (output_size[1] - image.height) // 2))
+            image = canvas
         with atomic_output_path(output) as temporary:
             if max_output_bytes is None:
                 image.save(temporary, quality=95)
