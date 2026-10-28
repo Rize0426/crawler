@@ -737,6 +737,44 @@ def build_image_payload(
     }
 
 
+def _white_background_check(image: Image.Image) -> dict[str, Any]:
+    """Screen the unpadded background without treating dark subject pixels as background."""
+
+    preview = image.convert("RGB")
+    preview.thumbnail((256, 256), Image.Resampling.LANCZOS)
+    width, height = preview.size
+    border_x, border_y = max(1, round(width * .05)), max(1, round(height * .05))
+    corner_x, corner_y = max(1, round(width * .12)), max(1, round(height * .12))
+
+    def white_fraction(box: tuple[int, int, int, int]) -> float:
+        pixels = list(preview.crop(box).getdata())
+        return sum(min(pixel) >= 242 and max(pixel) - min(pixel) <= 18 for pixel in pixels) / len(pixels)
+
+    borders = [
+        white_fraction(box) for box in (
+            (0, 0, width, border_y), (0, height - border_y, width, height),
+            (0, 0, border_x, height), (width - border_x, 0, width, height),
+        )
+    ]
+    corners = [
+        white_fraction(box) for box in (
+            (0, 0, corner_x, corner_y), (width - corner_x, 0, width, corner_y),
+            (0, height - corner_y, corner_x, height),
+            (width - corner_x, height - corner_y, width, height),
+        )
+    ]
+    return {
+        "method": "white-border-and-corners-v1",
+        "passed": sum(borders) / len(borders) >= .90 and sum(value >= .90 for value in corners) >= 3,
+        "border_white_fractions": [round(value, 4) for value in borders],
+        "corner_white_fractions": [round(value, 4) for value in corners],
+    }
+
+
+class _WhiteBackgroundInvalid(ValueError):
+    pass
+
+
 def _generate_image_from_references(
     config: dict[str, str],
     prompt: str,
@@ -766,14 +804,21 @@ def _generate_image_from_references(
     if not all((base_url, api_key, text_model, image_model)):
         return {"ok": False, "error": "Incomplete AIHUB text/image configuration"}
 
+    background_check: dict[str, Any] | None = None
+
     def save_encoded(encoded: str) -> tuple[int, int, int]:
         """解码接口图片并完整适配到目标尺寸，不裁掉任何原始内容。"""
 
+        nonlocal background_check
         image = Image.open(BytesIO(base64.b64decode(encoded, validate=True)))
         if white_padding:
             image = image.convert("RGBA")
             background = Image.new("RGBA", image.size, "white")
             image = Image.alpha_composite(background, image).convert("RGB")
+            # Validate before padding; a white frame must not hide an opaque dark background.
+            background_check = _white_background_check(image)
+            if not background_check["passed"]:
+                raise _WhiteBackgroundInvalid("白底主图背景校验未通过，上游返回的背景不是白色")
         else:
             image = image.convert("RGB")
         if image.size != output_size:
@@ -787,10 +832,6 @@ def _generate_image_from_references(
             top = (output_size[1] - foreground.height) // 2
             background.paste(foreground, (left, top))
             image = background
-        elif white_padding:
-            canvas = Image.new("RGB", output_size, "white")
-            canvas.paste(image, ((output_size[0] - image.width) // 2, (output_size[1] - image.height) // 2))
-            image = canvas
         with atomic_output_path(output) as temporary:
             if max_output_bytes is None:
                 image.save(temporary, quality=95)
@@ -829,7 +870,7 @@ def _generate_image_from_references(
     for attempt in range(1, retries + 2):
         # Give the preferred model one normal retry before using the fallback for
         # the final request in the existing three-attempt budget.
-        use_fallback = len(image_models) > 1 and attempt == retries + 1
+        use_fallback = len(image_models) > 1 and retries > 0 and attempt == retries + 1
         current_model = image_models[1] if use_fallback else image_models[0]
         model_key = (
             idempotency_key if current_model == image_model else
@@ -897,6 +938,7 @@ def _generate_image_from_references(
                 "model_attempts": model_attempts, "output": str(output.resolve()), "width": width,
                 "height": height, "file_size_bytes": file_size_bytes, "attempts": attempt,
                 **({"upload_audit": upload_audit} if upload_audit else {}),
+                **({"background_check": background_check} if background_check else {}),
             }
             close_uploads()
             return result
@@ -943,6 +985,7 @@ def _generate_image_from_references(
         "degraded": False,
         "attempts": attempt,
         **({"upload_audit": upload_audit} if upload_audit else {}),
+        **({"background_check": background_check} if background_check else {}),
     }
     close_uploads()
     return result
@@ -953,6 +996,8 @@ def _image_request_error(
 ) -> tuple[str, str]:
     """把网关状态翻译为用户可操作的图片服务错误。"""
 
+    if isinstance(error, _WhiteBackgroundInvalid):
+        return "IMAGE_BACKGROUND_NOT_WHITE", str(error)
     if isinstance(error, HttpRequestError) and error.status_code == 404:
         return (
             "IMAGE_MODEL_UNAVAILABLE",
@@ -1034,11 +1079,12 @@ def generate_product_main_image(
     progress_callback: Any | None = None,
     cancel_check: Any | None = None,
 ) -> dict[str, Any]:
-    """仅使用用户输入白底图生成商品主图，接口不接受外部参考图列表。"""
+    """Generate a white main image, with at most one request to correct an opaque background."""
 
     if not input_image.is_file():
         return {"ok": False, "error": "用户输入白底主图文件缺失，禁止发起生图请求", "attempts": 0}
-    return _generate_image_from_references(
+    request_key = request_idempotency_key or uuid.uuid4().hex
+    result = _generate_image_from_references(
         config,
         prompt,
         output,
@@ -1049,7 +1095,45 @@ def generate_product_main_image(
         output_size=PRODUCT_MAIN_OUTPUT_SIZE,
         request_size=PRODUCT_MAIN_REQUEST_SIZE,
         max_output_bytes=PRODUCT_MAIN_MAX_BYTES,
-        request_idempotency_key=request_idempotency_key,
+        request_idempotency_key=request_key,
         progress_callback=progress_callback,
         cancel_check=cancel_check,
     )
+    if result.get("error_code") != "IMAGE_BACKGROUND_NOT_WHITE":
+        return result
+    if cancel_check and cancel_check():
+        raise ImageGenerationCancelled("图片任务已取消")
+    if progress_callback:
+        progress_callback({"state": "repairing_background", "message": "背景未通过白底校验，正在修复"})
+    repair_prompt = (
+        prompt
+        + "\nBackground correction: the previous result failed the white-background check. "
+        "Use the supplied original product reference as the sole subject evidence. "
+        "Replace ONLY the background with opaque pure white (#FFFFFF), including all four corners "
+        "and the surrounding margin. Keep the exact product, pose, assembled parts, proportions, "
+        "material, texture and ALL component colors, including black and dark parts. "
+        "Do not recolor the product, add a dark panel, frame, scene, text or extra objects. "
+        "Keep the complete product centered with 10% white margin on each side."
+    )
+    repaired = _generate_image_from_references(
+        config, repair_prompt, output, [input_image], 0,
+        reference_mode="input_main_only", white_padding=True,
+        output_size=PRODUCT_MAIN_OUTPUT_SIZE, request_size=PRODUCT_MAIN_REQUEST_SIZE,
+        max_output_bytes=PRODUCT_MAIN_MAX_BYTES,
+        request_idempotency_key=hashlib.sha256(f"{request_key}:white-background-repair-v1".encode()).hexdigest(),
+        progress_callback=progress_callback, cancel_check=cancel_check,
+    )
+    initial_attempts = int(result.get("attempts") or 0)
+    repaired["model_attempts"] = [
+        {**item, "phase": "initial"} for item in result.get("model_attempts", [])
+    ] + [
+        {**item, "attempt": initial_attempts + item["attempt"], "phase": "background_repair"}
+        for item in repaired.get("model_attempts", [])
+    ]
+    repaired["attempts"] = initial_attempts + int(repaired.get("attempts") or 0)
+    repaired["background_repair"] = {
+        "attempted": True, "max_requests": 1,
+        "initial_check": result.get("background_check"),
+        "final_check": repaired.get("background_check"),
+    }
+    return repaired

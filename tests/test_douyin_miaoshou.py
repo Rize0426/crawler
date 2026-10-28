@@ -8,12 +8,14 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from fastapi import HTTPException
 from openpyxl import load_workbook
+from PIL import Image
 
+from app.api.service import sync_product_children
 from app.api.validation import validate_product
 from app.api import routes as api_routes
 from app.api import artifact_routes as artifact_api
@@ -28,6 +30,8 @@ from app.importers.service import apply_vision_form_data, complete_missing_field
 from app.importers.vision import _form_data_from_text
 from app.pipeline.context import context_from_product
 from app.pipeline.stages import export_product
+from app.product_processing import image_asset
+from app.worker import actors
 from app.worker.actors import _import_summary_required_fields, _stages_for_template
 
 
@@ -279,6 +283,67 @@ SKU库存：100
             self.assertEqual(rows[3][3], "蓝")
             self.assertIsNone(rows[2][11])
             self.assertEqual(rows[2][7:9], (12.5, 10))
+
+    def test_retried_oss_urls_replace_same_slots_and_keep_xlsx_order(self) -> None:
+        profile = image_profile("douyin-miaoshou-v1", "zh-CN")
+        slots = [item.slot for item in profile.slots]
+        template = get_platform_template("douyin-miaoshou-v1")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            product = make_product()
+            original = root / "white-main.jpg"
+            Image.new("RGB", (480, 480), "white").save(original)
+            product.assets = [image_asset(original, AssetRole.MAIN)]
+            for position, slot in enumerate(slots, 1):
+                path = root / f"{slot}.jpg"
+                Image.new("RGB", (480, 480), "white").save(path)
+                asset = image_asset(path, actors._generated_role(slot), position)
+                asset.origin, asset.slot = "generated", slot
+                product.assets.append(asset)
+            record = SimpleNamespace(
+                id=product.id, draft=product.model_dump(mode="json"), assets=[], skus=[],
+            )
+            db = Mock()
+            sync_product_children(db, record, product)
+            for asset in record.assets:
+                asset.public_verified = True
+                asset.public_url = f"https://cdn.example/old/{asset.slot or 'prepared'}.jpg"
+            identities = {asset.slot: (asset.id, asset.position) for asset in record.assets}
+            expected = {slot: f"https://cdn.example/old/{slot}.jpg" for slot in slots}
+            # Retry/upload order differs from presentation/export order.
+            for slot in ("00_product_main_plain", "00_product_main_text", "02_detail_closeup"):
+                retry = root / f"{slot}.retry-2.jpg"
+                Image.new("RGB", (480, 480), "silver").save(retry)
+                actors._apply_stage_data(db, record, "generate_images", {
+                    "images": [{"ok": True, "slot": slot, "output": str(retry)}],
+                })
+                changed = next(asset for asset in record.assets if asset.slot == slot)
+                self.assertFalse(changed.public_verified)
+                self.assertIsNone(changed.public_url)
+                url = f"https://cdn.example/new/{slot}.retry-2.jpg"
+                db.scalars.return_value.all.return_value = record.assets
+                actors._apply_stage_data(db, record, "upload_assets", {"assets": {
+                    "details": [{
+                        "slot": slot, "local_path": str(retry), "ok": True,
+                        "public_reachable": True, "public_url": url,
+                    }],
+                }})
+                expected[slot] = url
+                self.assertEqual({asset.slot: (asset.id, asset.position) for asset in record.assets}, identities)
+            # Export gathers current verified DB slots, independent of filenames and upload order.
+            urls = actors._verified_asset_urls(list(reversed(record.assets)))
+            self.assertEqual(urls.generated_by_slot, expected)
+            report = export_batch(
+                "retry-batch", [ProductDraft.model_validate(record.draft)],
+                {str(product.id): urls}, root / "export", template.template_path,
+                template.mapping_path, template_key=template.key,
+            )
+            self.assertEqual(report["import_ready_row_count"], len(product.skus))
+            for kind in ("full", "ready"):
+                for row in workbook_rows(report["artifacts"][kind])[2:]:
+                    self.assertEqual(row[10], expected["00_product_main_text"])
+                    self.assertEqual(row[11:15], (None, None, None, None))
+                    self.assertEqual(row[15].split(","), [expected[slot] for slot in slots])
 
     def test_export_fills_both_first_spec_columns_when_only_one_has_a_value(self) -> None:
         product = make_product()

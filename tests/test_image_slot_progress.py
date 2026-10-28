@@ -1,15 +1,19 @@
 """Slot progress remains observable until the replacement image is uploaded."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
+from PIL import Image
+
 from app.db.models import ImageGenerationTaskRecord
-from app.domain.contracts import ProductDraft, StepStatus
+from app.domain.contracts import AssetRole, ProductDraft, StepStatus
+from app.product_processing import image_asset
 from app.vision.generated_subject import DETAIL_SUBJECT_SLOTS
 from app.generation.rate_limit import ImageGenerationCancelled
 from app.vision.contracts import VisionTransientFailure
@@ -17,6 +21,76 @@ from app.worker import actors
 
 
 class ImageSlotProgressTests(TestCase):
+    def test_queued_template_retry_reads_source_after_lock_and_holds_lock_through_upload(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            old, new = root / "old.jpg", root / "plain.retry-2.jpg"
+            Image.new("RGB", (480, 480), "black").save(old)
+            Image.new("RGB", (480, 480), "white").save(new)
+            draft = ProductDraft(status="completed", assets=[image_asset(old, AssetRole.MAIN)])
+            product = SimpleNamespace(
+                id=draft.id, batch_id=uuid4(), draft=draft.model_dump(mode="json"),
+                status="completed", stage_snapshot={},
+            )
+            batch = SimpleNamespace(
+                template_key="douyin-miaoshou-v1", image_text_language="zh-CN",
+                product_source="amazon",
+            )
+            step = SimpleNamespace(id=uuid4(), config_version="v1")
+            task = ImageGenerationTaskRecord(
+                id=uuid4(), product_id=product.id, step_id=step.id, slot="00_product_main_text",
+                status="queued", attempt=1, manual_retry=True, dispatch_token="token",
+            )
+            asset = SimpleNamespace(public_url="https://oss.test/old.jpg", public_verified=True)
+            db = MagicMock()
+            db.__enter__.return_value = db
+            db.scalar.return_value = asset
+            db.scalars.return_value.all.return_value = [task]
+            held = False
+
+            @contextmanager
+            def lock(*_args, **_kwargs):
+                nonlocal held
+                plain = image_asset(new, AssetRole.GENERATED_MAIN_PLAIN)
+                plain.origin, plain.slot = "generated", "00_product_main_plain"
+                draft.assets.append(plain)
+                product.draft = draft.model_dump(mode="json")
+                held = True
+                try:
+                    yield
+                finally:
+                    self.assertEqual(task.status, "succeeded")
+                    self.assertTrue(asset.public_verified)
+                    held = False
+
+            def generate(context):
+                self.assertTrue(held)
+                self.assertEqual(context.seed_images[0].resolve(), new.resolve())
+                return SimpleNamespace(status=StepStatus.SUCCEEDED, data={
+                    "images": [{"ok": True, "slot": task.slot, "output": str(root / "text.retry-2.jpg")}],
+                })
+
+            def upload(*_args, **_kwargs):
+                self.assertTrue(held)
+                return {"ok": True, "public_reachable": True, "public_url": "https://oss.test/new.jpg"}
+
+            with patch.object(actors, "SessionLocal", return_value=db), patch.object(
+                actors, "_lock_image_task_records", return_value=(batch, product, step, task),
+            ), patch.object(
+                actors, "get_settings", return_value=SimpleNamespace(storage_root=root),
+            ), patch("app.generation.rate_limit.product_image_generation_lock", side_effect=lock), patch.object(
+                actors, "generate_images", side_effect=generate,
+            ), patch("app.config.load_dotenv", return_value={}), patch(
+                "app.config.oss_is_configured", return_value=True,
+            ), patch("app.assets.oss.OssAssetStore", return_value=SimpleNamespace(upload=upload)), patch.object(
+                actors, "_apply_stage_data",
+            ) as apply:
+                apply.side_effect = lambda *_args: self.assertTrue(held)
+                actors.run_image_generation_slot.fn(str(task.id), "token")
+            self.assertFalse(held)
+            self.assertEqual(task.status, "succeeded")
+            self.assertEqual(asset.public_url, "https://oss.test/new.jpg")
+
     def test_image_cancellation_exception_stays_cancelled(self):
         draft = ProductDraft(status="generating_images")
         product = SimpleNamespace(

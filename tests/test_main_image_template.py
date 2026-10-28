@@ -160,6 +160,54 @@ class TemplateRendererTests(TestCase):
 
 
 class TemplatePipelineTests(TestCase):
+    def test_template_retry_uses_published_plain_instead_of_prepared_main_or_unpublished_candidate(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            prepared, corrected, candidate = [root / name for name in ("white-main.jpg", "plain.retry-2.jpg", "plain.retry-3.jpg")]
+            Image.new("RGB", (480, 480), "black").save(prepared)
+            subject_image().save(corrected)
+            Image.new("RGB", (480, 480), "red").save(candidate)
+            original = image_asset(prepared, AssetRole.MAIN)
+            draft = ProductDraft(assets=[original])
+            destination = root / "pipeline"
+            context = context_from_product(
+                draft, destination, template_key="douyin-miaoshou-v1",
+                image_text_language="zh-CN", requested_image_slot="00_product_main_text",
+            )
+            with patch("app.config.load_dotenv", return_value={}), patch(
+                "app.generation.images.generate_product_main_image",
+            ) as paid, patch("app.vision.reference_service.ensure_generation_references") as references:
+                first = generate_images(context)
+                self.assertEqual(first.status, StepStatus.SUCCEEDED)
+                self.assertEqual(first.data["images"][0]["source_sha256"], original.sha256)
+                plain = image_asset(corrected, AssetRole.GENERATED_MAIN_PLAIN)
+                plain.origin, plain.slot = "generated", "00_product_main_plain"
+                draft.assets.append(plain)
+                # A later failed upload must not override the image accepted into the draft.
+                (destination / "00_product_main_plain.response.json").write_text(json.dumps({
+                    "ok": True, "output": str(candidate),
+                }), encoding="utf-8")
+                updated = context_from_product(
+                    draft, destination, template_key="douyin-miaoshou-v1",
+                    image_text_language="zh-CN", requested_image_slot="00_product_main_text",
+                    force_image_generation=True, image_task_attempt=2,
+                )
+                self.assertEqual(updated.seed_images[0].resolve(), corrected.resolve())
+                second = generate_images(updated)
+                self.assertEqual(second.status, StepStatus.SUCCEEDED)
+                result = second.data["images"][0]
+                self.assertEqual(result["source_sha256"], plain.sha256)
+                self.assertNotEqual(result["input_key"], first.data["images"][0]["input_key"])
+                self.assertIn(".retry-2", result["output"])
+                self.assertEqual(draft.assets[0].sha256, original.sha256)
+                paid.assert_not_called()
+                references.assert_not_called()
+            plain.valid = False
+            self.assertEqual(clean_main_source(draft, destination).resolve(), prepared.resolve())
+            plain.valid = True
+            corrected.unlink()
+            self.assertEqual(clean_main_source(draft, destination).resolve(), prepared.resolve())
+
     def test_clean_source_tracing_never_reuses_labeled_output(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

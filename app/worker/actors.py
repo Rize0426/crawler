@@ -2027,7 +2027,7 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
     resume_product_id: UUID | None = None
     retry: tuple[str, int] | None = None
     subject_review_dispatch: tuple[str, str] | None = None
-    with SessionLocal() as db:
+    with SessionLocal() as db, ExitStack() as generation_locks:
         batch, product, step, task = _lock_image_task_records(db, identifier)
         if task is None or task.status != "queued" or task.dispatch_token != dispatch_token:
             return
@@ -2065,47 +2065,48 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
             **(product.stage_snapshot or {}), "stage": "generate_images", "state": "starting",
             "current_image_slot": task.slot, "updated_at": _utc_now().isoformat(),
         }
-        draft = ProductDraft.model_validate(product.draft)
-        context = context_from_product(
-            draft,
-            get_settings().storage_root / "batches" / str(product.batch_id) / "pipeline" / "products" / str(product.id),
-            config_version=step.config_version,
-            product_source=getattr(batch, "product_source", "amazon") if batch else "amazon",
-            image_text_language=batch.image_text_language if batch else "en",
-            template_key=batch.template_key if batch else "amazon-us-v1",
-            progress_callback=lambda snapshot: _image_task_progress(identifier, snapshot),
-            cancel_check=lambda: _image_task_cancelled(identifier),
-            requested_image_slot=task.slot,
-            force_image_generation=manual_retry,
-            subject_retry_strategy=subject_retry_strategy,
-            image_task_attempt=task.attempt,
-        )
         db.commit()
         try:
             from app.generation.rate_limit import product_image_generation_lock
 
-            with product_image_generation_lock(
-                str(product.id), cancel_check=context.cancel_check,
+            # Keep the product lock through OSS publication so queued template retries see the new plain image.
+            generation_locks.enter_context(product_image_generation_lock(
+                str(product.id), cancel_check=lambda: _image_task_cancelled(identifier),
+            ))
+            batch, product, step, task = _lock_image_task_records(db, identifier)
+            if (
+                task is None or product is None or step is None or task.status == "cancelled"
+                or product.status == ProductStatus.CANCELLED.value or _batch_cancelled(batch)
             ):
-                batch, product, step, task = _lock_image_task_records(db, identifier)
-                if (
-                    task is None or product is None or step is None or task.status == "cancelled"
-                    or product.status == ProductStatus.CANCELLED.value or _batch_cancelled(batch)
-                ):
-                    return
-                task.status = "running"
-                task.progress = {
-                    "state": "preparing_inputs" if task.slot in {
-                        "00_product_main_plain", "00_product_main_text",
-                    } else "preparing_references",
-                    "vision_transient_retries": vision_transient_retries,
-                    **({"resume_pipeline_after_retry": True} if resume_pipeline_after_retry else {}),
-                    **({"subject_retry_strategy": True, "subject_retry_count": subject_retry_count}
-                       if subject_retry_strategy else {}),
-                    "updated_at": _utc_now().isoformat(),
-                }
-                db.commit()
-                result = generate_images(context)
+                return
+            draft = ProductDraft.model_validate(product.draft)
+            context = context_from_product(
+                draft,
+                get_settings().storage_root / "batches" / str(product.batch_id) / "pipeline" / "products" / str(product.id),
+                config_version=step.config_version,
+                product_source=getattr(batch, "product_source", "amazon") if batch else "amazon",
+                image_text_language=batch.image_text_language if batch else "en",
+                template_key=batch.template_key if batch else "amazon-us-v1",
+                progress_callback=lambda snapshot: _image_task_progress(identifier, snapshot),
+                cancel_check=lambda: _image_task_cancelled(identifier),
+                requested_image_slot=task.slot,
+                force_image_generation=manual_retry,
+                subject_retry_strategy=subject_retry_strategy,
+                image_task_attempt=task.attempt,
+            )
+            task.status = "running"
+            task.progress = {
+                "state": "preparing_inputs" if task.slot in {
+                    "00_product_main_plain", "00_product_main_text",
+                } else "preparing_references",
+                "vision_transient_retries": vision_transient_retries,
+                **({"resume_pipeline_after_retry": True} if resume_pipeline_after_retry else {}),
+                **({"subject_retry_strategy": True, "subject_retry_count": subject_retry_count}
+                   if subject_retry_strategy else {}),
+                "updated_at": _utc_now().isoformat(),
+            }
+            db.commit()
+            result = generate_images(context)
         except ImageGenerationCancelled:
             batch, product, step, task = _lock_image_task_records(db, identifier)
             if task is None:

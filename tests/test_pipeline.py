@@ -828,7 +828,9 @@ class PipelineLogicTests(unittest.TestCase):
         """独立商品主图请求只能上传用户输入图，并用白色适配非标准尺寸输出。"""
 
         image_buffer = BytesIO()
-        Image.new("RGB", (32, 16), "red").save(image_buffer, format="PNG")
+        generated = Image.new("RGB", (320, 160), "white")
+        ImageDraw.Draw(generated).rectangle((80, 40, 239, 119), fill="red")
+        generated.save(image_buffer, format="PNG")
         encoded = base64.b64encode(image_buffer.getvalue()).decode("ascii")
         config = {
             "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
@@ -916,7 +918,9 @@ class PipelineLogicTests(unittest.TestCase):
         """图片服务 503 时遵守 Retry-After，再进行本轮唯一一次重试。"""
 
         image_buffer = BytesIO()
-        Image.new("RGB", (32, 32), "red").save(image_buffer, format="PNG")
+        generated = Image.new("RGB", (320, 320), "white")
+        ImageDraw.Draw(generated).rectangle((80, 80, 239, 239), fill="red")
+        generated.save(image_buffer, format="PNG")
         encoded = base64.b64encode(image_buffer.getvalue()).decode("ascii")
         config = {
             "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",

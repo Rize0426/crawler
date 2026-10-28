@@ -35,9 +35,9 @@ def response(payload: bytes) -> MagicMock:
     return result
 
 
-def image_bytes(size=(300, 300)) -> bytes:
+def image_bytes(size=(300, 300), color="blue") -> bytes:
     stream = BytesIO()
-    Image.new("RGB", size, "blue").save(stream, format="JPEG")
+    Image.new("RGB", size, color).save(stream, format="JPEG")
     return stream.getvalue()
 
 
@@ -175,7 +175,7 @@ class TransferRetryTests(unittest.TestCase):
             with patch.object(images, "image_request_slot", return_value=gate), patch.object(
                 images, "http_multipart_json", side_effect=[
                     TimeoutError("read timed out"), IncompleteRead(b"partial"),
-                    {"data": [{"b64_json": base64.b64encode(image_bytes()).decode()}]},
+                    {"data": [{"b64_json": base64.b64encode(image_bytes(size=(300, 300), color="white")).decode()}]},
                 ],
             ) as request, patch.object(images.time, "sleep", side_effect=backoff):
                 result = images.generate_product_main_image(

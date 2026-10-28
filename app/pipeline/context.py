@@ -25,6 +25,13 @@ def _has_nonblank_value(value: object) -> bool:
 
 def clean_main_source(draft: ProductDraft, output_dir: Path) -> Path | None:
     """Follow generated main images back to the recorded unlabelled source."""
+    # Manual retries enter the draft after upload verification; response files may describe failed uploads.
+    for asset in reversed(draft.assets):
+        if (
+            asset.valid and asset.origin == "generated" and asset.slot == "00_product_main_plain"
+            and Path(asset.path).is_file()
+        ):
+            return Path(asset.path)
     mains = [asset for asset in draft.assets if asset.valid and asset.role.value == "main"]
     if not mains:
         return None
