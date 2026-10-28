@@ -233,9 +233,7 @@ def _miaoshou_sku_spec_name(sku: Any) -> str:
     explicit = _miaoshou_spec_value(getattr(sku, "sku_spec_name", None))
     if explicit:
         return explicit
-    # 兼容新增独立字段之前保存的草稿：没有明确值时仍按原规则从规格列推导。
-    values = [_miaoshou_spec_value(getattr(sku, name)) for name in ("spec_1", "spec_2", "spec_3")]
-    return " / ".join(value for value in values if value)
+    return "颜色" if _miaoshou_spec_value(sku.spec_1) else ""
 
 
 def miaoshou_title(product: ProductDraft) -> str:
@@ -287,9 +285,6 @@ def miaoshou_product_rows(
         stock = _field_value(sku.stock)
         sku_spec_name = _miaoshou_sku_spec_name(sku)
         spec_1 = _miaoshou_spec_value(sku.spec_1)
-        explicit_sku_spec_name = _miaoshou_spec_value(getattr(sku, "sku_spec_name", None))
-        if not spec_1 and explicit_sku_spec_name:
-            spec_1 = explicit_sku_spec_name
         values = {
             "spu": _field_value(product.spu), "title": title,
             "sku_spec_name": sku_spec_name,

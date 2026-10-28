@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 import zipfile
@@ -9,7 +10,7 @@ from pathlib import Path
 
 from app.assets.oss import aggregate_uploaded_images
 from app.domain.contracts import ProductDraft
-from app.importers.service import import_archive, import_loose_files, merge_txt_context
+from app.importers.service import import_archive, import_json, import_loose_files, merge_txt_context
 
 
 class CoreOptimizationTests(unittest.TestCase):
@@ -58,6 +59,20 @@ class CoreOptimizationTests(unittest.TestCase):
 
         draft = ProductDraft()
         self.assertIsNone(draft.skus[0].spec_2.value)
+
+    def test_structured_skus_default_color_name_and_migrate_legacy_value(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "skus.json"
+            path.write_text(json.dumps({"skus": [
+                {"sku": "SKU-1", "spec_1": "焦糖棕"},
+                {"sku": "SKU-2", "sku_spec_name": "奶油白", "spec_1": "奶油白"},
+            ]}, ensure_ascii=False), encoding="utf-8")
+            draft = import_json(path)
+
+        self.assertEqual([sku.sku_spec_name.value for sku in draft.skus], ["颜色", "颜色"])
+        self.assertEqual([sku.spec_1.value for sku in draft.skus], ["焦糖棕", "奶油白"])
+        self.assertFalse(draft.skus[0].sku_spec_name.warnings)
+        self.assertTrue(draft.skus[1].sku_spec_name.warnings)
 
     def test_uploaded_images_are_deduplicated_and_main_is_first(self) -> None:
         """明确标记的主图优先；重复 URL 只保留一份。"""

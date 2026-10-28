@@ -18,6 +18,7 @@ describe('批次 SKU 与规格图片交互', () => {
     expect(source).toContain('v-model="sku.sku_spec_name.value"')
     expect(source).toContain('markManual(sku.sku_spec_name)')
     expect(source).toContain('v-model="sku.spec_1.value"')
+    expect(source).toContain('sku.sku_spec_name.warnings')
   })
 
   it('规格图片按三个 SKU 槽位管理', () => {

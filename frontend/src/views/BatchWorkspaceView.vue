@@ -1046,7 +1046,7 @@ onBeforeUnmount(() => {
                   </div>
                   <el-form label-position="top" class="form-grid sku-form-grid" :disabled="editingLocked">
                     <el-form-item :label="isMiaoshouForm ? 'SKU编码' : 'SKU 编码'" required><el-input v-model="sku.sku.value" maxlength="150" show-word-limit @update:model-value="markManual(sku.sku)" /></el-form-item>
-                    <el-form-item v-if="isMiaoshouForm" label="SKU规格名称"><el-input v-model="sku.sku_spec_name.value" placeholder="例如：颜色" @update:model-value="markManual(sku.sku_spec_name)" /></el-form-item>
+                    <el-form-item v-if="isMiaoshouForm" label="SKU规格名称"><el-input v-model="sku.sku_spec_name.value" placeholder="例如：颜色" @update:model-value="markManual(sku.sku_spec_name)" /><small v-for="warning in sku.sku_spec_name.source !== 'manual' ? sku.sku_spec_name.warnings : []" :key="warning" class="field-source error-text">{{ warning }}</small></el-form-item>
                     <el-form-item label="规格 1" :required="!isMiaoshouForm"><el-input v-model="sku.spec_1.value" :placeholder="isMiaoshouForm ? '例如：白色' : 'color:Black'" @update:model-value="markManual(sku.spec_1)" /></el-form-item>
                     <el-form-item label="规格 2"><el-input v-model="sku.spec_2.value" :placeholder="isMiaoshouForm ? '例如：L（可选）' : 'size:L（可选）'" @update:model-value="markManual(sku.spec_2)" /></el-form-item>
                     <el-form-item label="规格 3"><el-input v-model="sku.spec_3.value" placeholder="可选" @update:model-value="markManual(sku.spec_3)" /></el-form-item>

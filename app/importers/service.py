@@ -175,6 +175,40 @@ def _sku_value_from_line(label: str, value: str, field_name: str) -> Any:
     return value.strip()
 
 
+_SKU_ATTRIBUTE_NAMES = {"颜色", "色彩", "尺码", "尺寸", "款式", "型号", "材质", "规格"}
+_COLOR_VALUE_ENDING = re.compile(r"(?:色|红|橙|黄|绿|青|蓝|紫|粉|棕|褐|黑|白|灰|金|银)$")
+
+
+def _legacy_color_spec_name(value: str) -> bool:
+    if value in _SKU_ATTRIBUTE_NAMES:
+        return False
+    parts = [part.strip() for part in re.split(r"[,，、;/；|]+", value) if part.strip()]
+    return bool(parts) and all(_COLOR_VALUE_ENDING.search(part) for part in parts)
+
+
+def _normalize_import_sku(sku: SkuDraft, source_file: str) -> SkuDraft:
+    """导入时区分属性名称和值，并标记可识别的旧版错列。"""
+
+    name = str(sku.sku_spec_name.value or "").strip()
+    spec_1 = str(sku.spec_1.value or "").strip()
+    legacy_value = name and name not in _SKU_ATTRIBUTE_NAMES and (
+        name == spec_1 or _legacy_color_spec_name(name)
+    )
+    if legacy_value:
+        if not spec_1:
+            sku.spec_1 = sku.sku_spec_name.model_copy(deep=True)
+        warning = f"原文件将“{name}”写在 SKU规格名称，已按旧格式迁移为“颜色”；请核对规格1。"
+        sku.sku_spec_name = SourceField[str](
+            value="颜色", source=FieldSource.DEFAULT, source_file=source_file,
+            confirmed=False, warnings=[warning],
+        )
+    elif not name and spec_1:
+        sku.sku_spec_name = SourceField[str](
+            value="颜色", source=FieldSource.DEFAULT, source_file=source_file, confirmed=False,
+        )
+    return sku
+
+
 def _parse_txt_skus(lines: list[str], source_file: str) -> list[SkuDraft]:
     """按 SKU 编号分组解析规格、价格和库存，支持标签归一化及任意顺序。"""
 
@@ -211,11 +245,6 @@ def _parse_txt_skus(lines: list[str], source_file: str) -> list[SkuDraft]:
     def finish_current() -> None:
         nonlocal current
         if current.get("sku"):
-            # 妙手的两列相互独立；源文件只给出其中一项时，另一项按需求回填同值。
-            if not current.get("spec_1") and current.get("sku_spec_name"):
-                current["spec_1"] = current["sku_spec_name"]
-            elif not current.get("sku_spec_name") and current.get("spec_1"):
-                current["sku_spec_name"] = current["spec_1"]
             records.append(current)
         current = {}
 
@@ -256,7 +285,7 @@ def _parse_txt_skus(lines: list[str], source_file: str) -> list[SkuDraft]:
         for field_name in ("sku", "sku_spec_name", "spec_1", "spec_2", "spec_3", "price", "stock"):
             if record.get(field_name) not in (None, ""):
                 setattr(sku, field_name, _source(record[field_name], source_file))
-        result.append(sku)
+        result.append(_normalize_import_sku(sku, source_file))
     return result
 
 
@@ -868,7 +897,7 @@ def import_json(path: Path, draft: ProductDraft | None = None) -> ProductDraft:
                 if not isinstance(item["upload_sku_image"], bool):
                     raise ValueError("SKU_IMAGE_UPLOAD_FLAG_INVALID: upload_sku_image 必须为布尔值")
                 sku.upload_sku_image = item["upload_sku_image"]
-            skus.append(sku)
+            skus.append(_normalize_import_sku(sku, path.name))
         if skus:
             result.skus = skus
     return fill_import_sku_colors(result)

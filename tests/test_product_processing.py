@@ -445,7 +445,7 @@ class ProductProcessingTests(TestCase):
             self.assertEqual(draft.title.value, "3D打印小狗护食员")
             self.assertEqual(draft.product_length.value, 75)
             self.assertEqual(len(draft.skus), 1)
-            self.assertEqual(draft.skus[0].sku_spec_name.value, "焦糖棕")
+            self.assertEqual(draft.skus[0].sku_spec_name.value, "颜色")
             self.assertEqual(draft.skus[0].spec_1.value, "焦糖棕")
             self.assertEqual(draft.skus[0].stock.value, 100)
             self.assertIn("待打样验证", draft.form_data["attributes"])
@@ -455,12 +455,16 @@ class ProductProcessingTests(TestCase):
         draft.title = SourceField(value="人工标题", source=FieldSource.MANUAL)
         draft.spu.value = "existing-spu"
         draft.skus[0].sku.value = "existing-sku"
+        draft.skus[0].sku_spec_name = SourceField(value="款式", source=FieldSource.MANUAL)
+        draft.skus[0].spec_1 = SourceField(value="手工款", source=FieldSource.MANUAL)
         draft.skus[0].stock.value = 17
         draft.form_data["attributes"] = "人工属性"
         result = build_draft(ProductExtraction.model_validate(extraction()), draft)
         self.assertEqual(result.title.value, "人工标题")
         self.assertEqual(result.spu.value, "existing-spu")
         self.assertEqual(result.skus[0].sku.value, "existing-sku")
+        self.assertEqual(result.skus[0].sku_spec_name.value, "款式")
+        self.assertEqual(result.skus[0].spec_1.value, "手工款")
         self.assertEqual(result.skus[0].stock.value, 17)
         self.assertEqual(result.form_data["attributes"], "人工属性")
 

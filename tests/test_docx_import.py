@@ -119,7 +119,7 @@ class DocxImportTests(unittest.TestCase):
         self.assertEqual([item.stock.value for item in draft.skus], [100, 20])
         self.assertEqual(draft.form_data["attributes"], ATTRIBUTES)
 
-    def test_docx_keeps_sku_spec_fields_independent_and_fills_either_missing_field(self):
+    def test_docx_keeps_sku_spec_fields_independent_and_migrates_legacy_values(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             draft, audit = self.import_document(
@@ -127,9 +127,10 @@ class DocxImportTests(unittest.TestCase):
             )
             self.assertTrue(audit["ok"])
             self.assertEqual(
-                [item.sku_spec_name.value for item in draft.skus], ["颜色", "蓝色"],
+                [item.sku_spec_name.value for item in draft.skus], ["颜色", "颜色"],
             )
             self.assertEqual([item.spec_1.value for item in draft.skus], ["白色", "蓝色"])
+            self.assertIn("请核对规格1", draft.skus[1].sku_spec_name.warnings[0])
             self.assertEqual(draft.form_data["attributes"], ATTRIBUTES)
 
             template = get_platform_template("douyin-miaoshou-v1")
@@ -150,7 +151,7 @@ class DocxImportTests(unittest.TestCase):
                 workbook.close()
 
         self.assertEqual(rows[2][2:4], ("颜色", "白色"))
-        self.assertEqual(rows[3][2:4], ("蓝色", "蓝色"))
+        self.assertEqual(rows[3][2:4], ("颜色", "蓝色"))
 
         # 供应商也可能把规格名称放在编码、价格和库存之后，仍应归入同一 SKU。
         sku_first = """商品ID：000199
@@ -162,8 +163,9 @@ SKU规格名称：绿色"""
             draft, _ = self.import_document(
                 Path(directory) / "sku-first.docx", DOCUMENT + "\n" + sku_first,
             )
-        self.assertEqual(draft.skus[0].sku_spec_name.value, "绿色")
+        self.assertEqual(draft.skus[0].sku_spec_name.value, "颜色")
         self.assertEqual(draft.skus[0].spec_1.value, "绿色")
+        self.assertTrue(draft.skus[0].sku_spec_name.warnings)
 
         spec_1_only = """商品ID：000199
 规格1名称：红色
@@ -174,8 +176,32 @@ SKU库存：40"""
             draft, _ = self.import_document(
                 Path(directory) / "spec-1-only.docx", DOCUMENT + "\n" + spec_1_only,
             )
-        self.assertEqual(draft.skus[0].sku_spec_name.value, "红色")
+        self.assertEqual(draft.skus[0].sku_spec_name.value, "颜色")
         self.assertEqual(draft.skus[0].spec_1.value, "红色")
+        self.assertFalse(draft.skus[0].sku_spec_name.warnings)
+
+    def test_docx_does_not_invent_a_value_from_an_attribute_name(self):
+        text = """商品ID：000199
+SKU规格名称：颜色
+SKU编码：SKU-203
+SKU价格：39.99
+SKU库存：40"""
+        with tempfile.TemporaryDirectory() as directory:
+            draft, _ = self.import_document(Path(directory) / "name-only.docx", DOCUMENT + "\n" + text)
+        self.assertEqual(draft.skus[0].sku_spec_name.value, "颜色")
+        self.assertIsNone(draft.skus[0].spec_1.value)
+
+    def test_docx_preserves_an_explicit_non_color_attribute_name(self):
+        text = """商品ID：000199
+SKU规格名称：尺码
+规格1：L
+SKU编码：SKU-204
+SKU价格：39.99
+SKU库存：40"""
+        with tempfile.TemporaryDirectory() as directory:
+            draft, _ = self.import_document(Path(directory) / "size.docx", DOCUMENT + "\n" + text)
+        self.assertEqual(draft.skus[0].sku_spec_name.value, "尺码")
+        self.assertEqual(draft.skus[0].spec_1.value, "L")
 
     def test_component_or_cavity_dimensions_never_fill_overall_size(self):
         for dimensions in (

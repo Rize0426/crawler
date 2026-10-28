@@ -70,6 +70,9 @@ class MainImageFieldsTests(TestCase):
                 encoding="utf-8",
             )
             draft = import_txt(path)
+            self.assertEqual(draft.skus[0].sku_spec_name.value, "颜色")
+            self.assertEqual(draft.skus[0].spec_1.value, "焦糖棕/奶油白")
+            self.assertTrue(draft.skus[0].sku_spec_name.warnings)
             self.assertEqual(draft.main_image_title.value, "河狸先盖个章")
             self.assertEqual(draft.material.value, "PETG")
             self.assertEqual(draft.main_image_subtitle.value, "桌面创意摆件")

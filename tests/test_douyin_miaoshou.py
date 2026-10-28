@@ -141,8 +141,9 @@ SKU库存：100
 
         self.assertEqual(draft.spu.value, "SPU-199")
         self.assertEqual(draft.title.value, "3D打印风车小屋拼装模型 / 创意桌面建筑摆件")
-        self.assertEqual(draft.skus[0].sku_spec_name.value, "白色")
+        self.assertEqual(draft.skus[0].sku_spec_name.value, "颜色")
         self.assertEqual(draft.skus[0].spec_1.value, "白色")
+        self.assertIn("请核对规格1", draft.skus[0].sku_spec_name.warnings[0])
         self.assertEqual(draft.skus[0].sku.value, "SKU-199")
         self.assertEqual(draft.skus[0].price.value, 14.99)
         self.assertEqual(draft.skus[0].stock.value, 100)
@@ -277,9 +278,9 @@ SKU库存：100
                 self.assertEqual(main, details[0])
                 self.assertEqual(details, [generated[item.slot] for item in profile.slots])
                 self.assertEqual(len(details), 6)
-            self.assertEqual(rows[2][2], "红")
+            self.assertEqual(rows[2][2], "颜色")
             self.assertEqual(rows[2][3], "红")
-            self.assertEqual(rows[3][2], "蓝")
+            self.assertEqual(rows[3][2], "颜色")
             self.assertEqual(rows[3][3], "蓝")
             self.assertIsNone(rows[2][11])
             self.assertEqual(rows[2][7:9], (12.5, 10))
@@ -345,7 +346,7 @@ SKU库存：100
                     self.assertEqual(row[11:15], (None, None, None, None))
                     self.assertEqual(row[15].split(","), [expected[slot] for slot in slots])
 
-    def test_export_fills_both_first_spec_columns_when_only_one_has_a_value(self) -> None:
+    def test_export_does_not_copy_attribute_name_into_spec_value(self) -> None:
         product = make_product()
         product.skus[0].sku_spec_name = source("颜色")
         product.skus[0].spec_1 = SourceField()
@@ -363,8 +364,8 @@ SKU库存：100
             )
             rows = workbook_rows(report["artifacts"]["full"])
 
-        self.assertEqual(rows[2][2:4], ("颜色", "颜色"))
-        self.assertEqual(rows[3][2:4], ("蓝色", "蓝色"))
+        self.assertEqual(rows[2][2:4], ("颜色", None))
+        self.assertEqual(rows[3][2:4], ("颜色", "蓝色"))
 
     def test_export_never_falls_back_to_plain_when_template_main_is_missing(self) -> None:
         generated = {item.slot: f"https://cdn.example/{item.slot}.jpg" for item in image_profile(

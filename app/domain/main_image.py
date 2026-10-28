@@ -42,11 +42,13 @@ def fill_component_colors(draft: ProductDraft, colors: Any) -> None:
 
 def fill_import_sku_colors(draft: ProductDraft) -> ProductDraft:
     if not draft.component_colors and draft.component_colors_source != "manual":
-        name = next((str(sku.sku_spec_name.value).strip() for sku in draft.skus
-                     if sku.sku_spec_name.value and str(sku.sku_spec_name.value).strip()), "")
-        if name:
+        value = next((str(sku.spec_1.value).strip() for sku in draft.skus
+                      if str(sku.sku_spec_name.value or "").strip() == "颜色"
+                      and sku.spec_1.value and str(sku.spec_1.value).strip()), "")
+        if value:
             draft.component_colors = list(dict.fromkeys(
-                part.strip() for part in re.split(r"[,，、;/；|]+", name) if part.strip()
+                part.strip() for part in re.split(r"[,，、;/；|]+", value) if part.strip()
             ))
+            # 沿用已存草稿的来源标记，后续显式组成色仍可覆盖自动回填。
             draft.component_colors_source = "sku_spec_name"
     return draft
