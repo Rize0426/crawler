@@ -7,6 +7,7 @@ import json
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from app.domain.contracts import ImageTextLanguage, ProductDraft
 from app.http_client import http_json
@@ -197,8 +198,15 @@ def _translate_english_retrieval(
     )
     audit["called"] = True
     for route in routes:
+        api_style = route.get("api_style", "chat_completions")
+        endpoint = route["base_url"] + (
+            "/responses" if api_style == "responses" else "/chat/completions"
+        )
+        route_audit = {
+            "channel": route["channel"], "model": route["model"],
+            "api_host": urlsplit(endpoint).hostname, "endpoint": urlsplit(endpoint).path,
+        }
         try:
-            api_style = route.get("api_style", "chat_completions")
             if api_style not in {"chat_completions", "responses"}:
                 raise ValueError(f"Unsupported text fallback API style: {api_style}")
             if api_style == "responses":
@@ -234,17 +242,16 @@ def _translate_english_retrieval(
             parsed = _response_object(response)
             resolved = _validated_english_retrieval(parsed)
             audit["attempts"].append({
-                "channel": route["channel"], "model": route["model"], "ok": True,
+                **route_audit, "ok": True, "response_id": response.get("id"),
             })
             audit.update({
-                "ok": True, "model": route["model"], "channel": route["channel"],
+                **route_audit, "ok": True,
                 "response_id": response.get("id"),
             })
             return resolved, audit
         except Exception as error:
             audit["attempts"].append({
-                "channel": route["channel"], "model": route["model"],
-                "ok": False, "error": str(error)[:500],
+                **route_audit, "ok": False, "error": str(error)[:500],
             })
     audit["error"] = str(audit["attempts"][-1]["error"])
     return {}, audit

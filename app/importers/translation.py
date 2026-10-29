@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 from app.domain.contracts import FieldSource, ProductDraft, SourceField
 from app.http_client import http_json
@@ -104,21 +105,12 @@ def _needs_translation(value: Any) -> bool:
     return value in (None, "") or _contains_cjk(value)
 
 
-def translate_missing_listing_fields(
-    draft: ProductDraft,
-    config: dict[str, str] | None = None,
-    *,
-    source_file: str = "listing_translation",
-) -> tuple[ProductDraft, dict[str, Any]]:
-    """把中文原文转换为缺失的 Amazon US Listing 字段。"""
-
-    sources = _translation_sources(draft)
+def _pending_translation(draft: ProductDraft, sources: dict[str, Any]) -> dict[str, Any]:
     existing_bullets = [item.value for item in draft.listing.bullet_points]
     pending_bullets = [
         sources["bullet_points"][index] if index < len(sources["bullet_points"]) and _needs_translation(existing_bullets[index]) else ""
         for index in range(5)
     ]
-    pending_bullet_indexes = [index for index, value in enumerate(pending_bullets) if value]
     pending: dict[str, Any] = {}
     if sources["title"] and _needs_translation(draft.listing.english_title.value):
         pending["title"] = sources["title"]
@@ -128,105 +120,159 @@ def translate_missing_listing_fields(
         pending["description"] = sources["description"]
     if sources["search_terms"] and _needs_translation(draft.listing.search_terms.value):
         pending["search_terms"] = sources["search_terms"]
+    return pending
 
+
+def _translation_routes(settings: dict[str, str]) -> list[dict[str, str]]:
+    base_url = (settings.get("AIHUB_BASE_URL") or settings.get("AIHUB_IMAGE_BASE_URL") or "").rstrip("/")
+    api_key = settings.get("AIHUB_API_KEY") or settings.get("AIHUB_IMAGE_API_KEY") or ""
+    model = (settings.get("AIHUB_TEXT_MODEL") or settings.get("AIHUB_LIGHT_TEXT_MODEL") or "").strip()
+    routes: list[dict[str, str]] = []
+    if base_url and api_key and model:
+        routes.append({
+            "channel": "primary", "base_url": base_url, "api_key": api_key, "model": model,
+        })
+        routes.extend({
+            "channel": "same_channel_fallback", "base_url": base_url,
+            "api_key": api_key, "model": fallback_model,
+        } for fallback_model in dict.fromkeys(
+            value.strip() for value in settings.get("AIHUB_TEXT_FALLBACK_MODELS", "").split(",")
+            if value.strip() and value.strip() != model
+        ))
+    alternate_model = settings.get("AIHUB_TEXT_FALLBACK_MODEL", "").strip()
+    explicit_base = settings.get("AIHUB_TEXT_FALLBACK_BASE_URL", "").rstrip("/")
+    alternate_base = explicit_base or settings.get("AIHUB_IMAGE_BASE_URL", "").rstrip("/")
+    alternate_key = settings.get("AIHUB_TEXT_FALLBACK_API_KEY") or settings.get("AIHUB_IMAGE_API_KEY") or ""
+    if alternate_model and alternate_base and alternate_key:
+        routes.append({
+            "channel": "alternate_fallback", "base_url": alternate_base, "api_key": alternate_key,
+            "model": alternate_model,
+            "api_style": settings.get("AIHUB_TEXT_FALLBACK_API_STYLE", "").strip().lower() or (
+                "chat_completions" if explicit_base else "responses"
+            ),
+        })
+    return routes
+
+
+def _translation_response(response: dict[str, Any]) -> dict[str, Any]:
+    content = response.get("output_text")
+    if not content:
+        choices = response.get("choices") or []
+        if choices and isinstance(choices[0], dict):
+            content = (choices[0].get("message") or {}).get("content")
+    if not content:
+        content = "".join(
+            str(part.get("text") or "")
+            for item in response.get("output") or []
+            if isinstance(item, dict)
+            for part in item.get("content") or []
+            if isinstance(part, dict) and part.get("type") == "output_text"
+        )
+    return _json_object(content)
+
+
+def translate_missing_listing_fields(
+    draft: ProductDraft,
+    config: dict[str, str] | None = None,
+    *,
+    source_file: str = "listing_translation",
+) -> tuple[ProductDraft, dict[str, Any]]:
+    """按主备通道补齐英文 Listing，保留已成功的字段和逐次调用审计。"""
+
+    sources = _translation_sources(draft)
+    pending = _pending_translation(draft, sources)
     requested = list(pending)
     audit: dict[str, Any] = {
         "called": False, "ok": not requested, "model": None,
         "requested_fields": requested, "translated_fields": [],
+        "remaining_fields": requested, "attempts": [],
     }
     if not requested:
         return draft, audit
-
-    settings = config or {}
-    base_url = (settings.get("AIHUB_BASE_URL") or settings.get("AIHUB_IMAGE_BASE_URL") or "").rstrip("/")
-    api_key = settings.get("AIHUB_API_KEY") or settings.get("AIHUB_IMAGE_API_KEY") or ""
-    model = (settings.get("AIHUB_TEXT_MODEL") or settings.get("AIHUB_LIGHT_TEXT_MODEL") or "").strip()
-    if not base_url or not api_key or not model:
+    routes = _translation_routes(config or {})
+    if not routes:
         audit["reason"] = "text_translation_not_configured"
-        audit["remaining_fields"] = requested
         return draft, audit
 
-    prompt = (
+    instruction = (
         "将以下中文商品原文转换为自然、简洁、符合 Amazon 美国站表单的英语 Listing。"
         "不得新增事实、品牌、功能、尺寸或合规承诺；title 使用英文可打印字符并控制在 30-150 字符，"
         "bullet_points 每条保持简洁清晰。只返回 JSON 对象，"
         "键名必须与输入一致。bullet_points 必须保持 5 个位置，空字符串位置保持空。\n"
-        f"输入：{json.dumps(pending, ensure_ascii=False)}"
     )
-    audit.update({"called": True, "model": model})
-    try:
-        response = http_json(
-            f"{base_url}/chat/completions",
-            payload={
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": "Return one valid JSON object only."},
-                    {"role": "user", "content": prompt},
-                ],
-                "temperature": 0,
-                "max_tokens": 2400,
-            },
-            api_key=api_key,
-            timeout=60,
-            retries=0,
-        )
-        choice = (response.get("choices") or [{}])[0]
-        message = choice.get("message") if isinstance(choice, dict) else {}
-        parsed = _json_object((message or {}).get("content") if isinstance(message, dict) else "")
-        translated_fields: list[str] = []
-
-        translated_title = _english_value(parsed.get("title"))
-        if translated_title and _needs_translation(draft.listing.english_title.value):
-            incoming = SourceField(
-                value=translated_title, source=FieldSource.LLM,
-                source_file=source_file, confidence=1.0, confirmed=True,
+    audit["called"] = True
+    for route in routes:
+        style = route.get("api_style", "chat_completions")
+        endpoint_path = "/responses" if style == "responses" else "/chat/completions"
+        endpoint = route["base_url"] + endpoint_path
+        attempt: dict[str, Any] = {
+            "channel": route["channel"], "model": route["model"],
+            "api_host": urlsplit(endpoint).hostname, "endpoint": urlsplit(endpoint).path,
+        }
+        audit.update(attempt)
+        try:
+            if style not in {"responses", "chat_completions"}:
+                raise ValueError(f"Unsupported text fallback API style: {style}")
+            prompt = instruction + f"输入：{json.dumps(pending, ensure_ascii=False)}"
+            messages = [
+                {"role": "system", "content": "Return one valid JSON object only."},
+                {"role": "user", "content": prompt},
+            ]
+            payload: dict[str, Any] = {"model": route["model"]}
+            if style == "responses":
+                payload["input"] = messages
+            else:
+                payload.update({"messages": messages, "temperature": 0, "max_tokens": 2400})
+            response = http_json(
+                endpoint, payload=payload, api_key=route["api_key"], timeout=60, retries=0,
             )
-            draft.listing.english_title = incoming
-            if draft.title.value in (None, "") or _contains_cjk(draft.title.value):
-                draft.title = incoming.model_copy(deep=True)
-            translated_fields.append("title")
-
-        translated_bullets = parsed.get("bullet_points")
-        if isinstance(translated_bullets, str):
-            translated_bullets = _source_list(translated_bullets)
-        if isinstance(translated_bullets, list):
-            for index, raw_value in enumerate(translated_bullets[:5]):
-                translated = _english_value(raw_value)
-                if translated and _needs_translation(draft.listing.bullet_points[index].value):
-                    draft.listing.bullet_points[index] = SourceField(
-                        value=translated, source=FieldSource.LLM,
-                        source_file=source_file, confidence=1.0, confirmed=True,
-                    )
-                    if "bullet_points" not in translated_fields:
-                        translated_fields.append("bullet_points")
-
-        for field_name in ("description", "search_terms"):
-            translated = _english_value(parsed.get(field_name))
-            target = getattr(draft.listing, field_name)
-            if translated and _needs_translation(target.value):
-                setattr(target, "value", translated)
-                target.source = FieldSource.LLM
-                target.source_file = source_file
-                target.confidence = 1.0
-                target.confirmed = True
-                translated_fields.append(field_name)
-
-        remaining_fields: list[str] = []
-        if "title" in requested and _needs_translation(draft.listing.english_title.value):
-            remaining_fields.append("title")
-        if "bullet_points" in requested and any(
-            _needs_translation(draft.listing.bullet_points[index].value)
-            for index in pending_bullet_indexes
-        ):
-            remaining_fields.append("bullet_points")
-        if "description" in requested and _needs_translation(draft.listing.description.value):
-            remaining_fields.append("description")
-        if "search_terms" in requested and _needs_translation(draft.listing.search_terms.value):
-            remaining_fields.append("search_terms")
-        audit["translated_fields"] = translated_fields
-        audit["remaining_fields"] = remaining_fields
-        audit["ok"] = not remaining_fields
-        audit["response_id"] = response.get("id")
-    except Exception as error:
-        audit.update({"ok": False, "error": str(error)[:300], "remaining_fields": requested})
+            parsed = _translation_response(response)
+            attempt["response_id"] = response.get("id")
+            for field_name in ("title", "bullet_points", "description", "search_terms"):
+                if field_name == "bullet_points":
+                    if field_name not in pending:
+                        continue
+                    bullets = parsed.get(field_name)
+                    if isinstance(bullets, str):
+                        bullets = _source_list(bullets)
+                    if not isinstance(bullets, list):
+                        continue
+                    for index, raw_value in enumerate(bullets[:5]):
+                        value = _english_value(raw_value)
+                        if value and pending["bullet_points"][index]:
+                            draft.listing.bullet_points[index] = SourceField(
+                                value=value, source=FieldSource.LLM,
+                                source_file=source_file, confidence=1.0, confirmed=True,
+                            )
+                            if field_name not in audit["translated_fields"]:
+                                audit["translated_fields"].append(field_name)
+                    continue
+                target = getattr(draft.listing, "english_title" if field_name == "title" else field_name)
+                if not _needs_translation(target.value):
+                    continue
+                value = _english_value(parsed.get(field_name))
+                if not value:
+                    continue
+                incoming = SourceField(
+                    value=value, source=FieldSource.LLM,
+                    source_file=source_file, confidence=1.0, confirmed=True,
+                )
+                setattr(draft.listing, "english_title" if field_name == "title" else field_name, incoming)
+                if field_name == "title" and (draft.title.value in (None, "") or _contains_cjk(draft.title.value)):
+                    draft.title = incoming.model_copy(deep=True)
+                if field_name not in audit["translated_fields"]:
+                    audit["translated_fields"].append(field_name)
+            pending = _pending_translation(draft, sources)
+            audit["remaining_fields"] = list(pending)
+            attempt.update({"ok": not pending, "remaining_fields": list(pending)})
+            if pending:
+                attempt["error"] = "Translation response did not fill all requested English fields"
+            audit["attempts"].append(attempt)
+            if not pending:
+                audit.update({"ok": True, "response_id": response.get("id")})
+                return draft, audit
+        except Exception as error:
+            attempt.update({"ok": False, "error": str(error)[:300]})
+            audit["attempts"].append(attempt)
+    audit["error"] = audit["attempts"][-1]["error"]
     return draft, audit

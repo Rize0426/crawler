@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 from app.http_client import http_json
 from app.models import Product
@@ -291,11 +292,16 @@ Mandatory generation contract:
                     attempts.append({
                         "channel": route["channel"], "model": model, "ok": True,
                         "endpoint": endpoint_path, "contract_correction": bool(contract_attempt),
+                        "api_host": urlsplit(route["base_url"]).hostname,
+                        "request_path": urlsplit(route["base_url"] + endpoint_path).path,
+                        "response_id": response.get("id"),
                     })
                     return parsed, {
                         "ok": True,
                         "endpoint": endpoint_path,
                         "channel": route["channel"],
+                        "api_host": urlsplit(route["base_url"]).hostname,
+                        "request_path": urlsplit(route["base_url"] + endpoint_path).path,
                         "model": response.get("model", model),
                         "response_id": response.get("id"),
                         "attempts": attempts,
@@ -314,6 +320,8 @@ Mandatory generation contract:
             attempts.append({
                 "channel": route["channel"], "model": model,
                 "endpoint": endpoint_path,
+                "api_host": urlsplit(route["base_url"]).hostname,
+                "request_path": urlsplit(route["base_url"] + endpoint_path).path,
                 "ok": False, "error": str(error)[:500],
             })
     return fallback, {
