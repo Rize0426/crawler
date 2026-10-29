@@ -5,9 +5,11 @@ from __future__ import annotations
 import threading
 import time
 import uuid
+import logging
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
+from app.diagnostics import diagnostic_phase
 from app.settings import get_settings
 from app.vision.contracts import VisionRateLimited
 
@@ -17,6 +19,7 @@ _local_product_gates: dict[str, threading.Lock] = {}
 _local_lock = threading.Lock()
 _local_circuit_failures = 0
 _local_circuit_open_until = 0.0
+logger = logging.getLogger(__name__)
 
 
 class ImageGenerationCancelled(RuntimeError):
@@ -145,6 +148,14 @@ def product_image_generation_lock(product_id: str, *, timeout: int = 900, cancel
 
 @contextmanager
 def image_request_slot(*, timeout: int = 300, cancel_check=None) -> Iterator[None]:
+    with ExitStack() as slots:
+        with diagnostic_phase(logger, "image_slot_wait", timeout_seconds=timeout + 60):
+            slots.enter_context(_image_request_slot(timeout=timeout, cancel_check=cancel_check))
+        yield
+
+
+@contextmanager
+def _image_request_slot(*, timeout: int = 300, cancel_check=None) -> Iterator[None]:
     if cancel_check and cancel_check():
         raise ImageGenerationCancelled("图片任务已取消")
     if image_service_circuit_open():

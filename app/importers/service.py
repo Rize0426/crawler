@@ -17,6 +17,7 @@ from PIL import Image
 from pydantic import BaseModel, Field
 import rarfile
 
+from app.config import text_api_endpoint
 from app.domain.contracts import AssetRole, FieldSource, InputAsset, ProductDraft, SourceField, SkuDraft
 from app.domain.main_image import fill_component_colors, fill_import_sku_colors, fill_main_image_fields
 from app.http_client import http_json
@@ -486,7 +487,9 @@ def complete_missing_fields(
     settings = config or {}
     base_url = (settings.get("AIHUB_BASE_URL") or settings.get("AIHUB_IMAGE_BASE_URL") or "").rstrip("/")
     api_key = settings.get("AIHUB_API_KEY") or settings.get("AIHUB_IMAGE_API_KEY") or ""
-    model = settings.get("AIHUB_LIGHT_TEXT_MODEL", "gpt-4o-mini").strip()
+    model = (
+        settings.get("AIHUB_LIGHT_TEXT_MODEL") or settings.get("AIHUB_TEXT_MODEL") or "gpt-4o-mini"
+    ).strip()
     if not base_url or not api_key or not model:
         audit["reason"] = "light_model_not_configured"
         return draft, audit
@@ -497,7 +500,7 @@ def complete_missing_fields(
     audit.update({"model": model, "called": True})
     try:
         response = http_json(
-            f"{base_url}/chat/completions",
+            text_api_endpoint(base_url),
             payload={
                 "model": model,
                 "messages": [

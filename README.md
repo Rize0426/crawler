@@ -102,6 +102,10 @@ vi .env
 
 Amazon 导入的 Listing 翻译、英文检索词转换和文案优化支持主备通道。主通道使用 `AIHUB_BASE_URL`、`AIHUB_API_KEY` 和文本模型；可通过 `AIHUB_TEXT_FALLBACK_MODELS` 配置同地址的备用模型。独立备用通道使用 `AIHUB_TEXT_FALLBACK_MODEL`，地址与密钥分别取 `AIHUB_TEXT_FALLBACK_BASE_URL`、`AIHUB_TEXT_FALLBACK_API_KEY`，未设置时取生图服务的地址与密钥；`AIHUB_TEXT_FALLBACK_API_STYLE` 支持 `responses` 和 `chat_completions`。翻译响应不完整时继续补齐缺失项，已有英文值保留。新调用审计会记录请求域名、端点、模型、响应 ID 和尝试结果；旧记录缺少的请求域名无法由当前配置追溯补齐。
 
+通用文本主通道使用 `chat_completions`，地址可填写 `/v1` 根地址或完整的 `/v1/chat/completions` 端点。要复用商品处理服务，将 `AIHUB_BASE_URL`、`AIHUB_API_KEY`、`AIHUB_TEXT_MODEL` 分别填写为商品处理服务的地址、密钥和模型（例如 `https://api.trizhi.com/v1`、已有商品处理密钥、`gpt-5.6-terra`）。密钥需填写实际值，不要写 `${AIHUB_PRODUCT_PROCESSING_API_KEY}`，本地配置读取不会展开变量引用。将 `AIHUB_LIGHT_TEXT_MODEL` 留空即可复用主模型，`AIHUB_TEXT_FALLBACK_MODELS` 留空即可取消原网关的同通道备用模型。独立备用通道和视觉、生图服务仍由各自配置控制。
+
+商品处理诊断同时输出到 worker 日志和 `/data/storage/batches/<批次ID>/imports/<导入ID>/prepared/processing-diagnostics.jsonl`。每条记录包含时间、批次与导入 ID、阶段和耗时；请求记录包含网关域名、端点、模型、尝试次数、字节数、超时设置，以及上游返回的请求 ID（若提供）。阶段区分队列等待、识别图片预处理、识别并发槽位、HTTP 请求、结果校验、主体裁剪、白底生图槽位等待、解码保存和重试间隔。`http_open` 包含 DNS、连接/TLS、上传和等待响应头，`http_read` 是读取响应体，`http_decode` 是 JSON 解码；不能仅凭 `http_open` 将耗时完全归因于模型计算，需结合上游请求 ID 排查。日志不记录密钥、提示词、图片编码或响应正文。失败与重试会保留记录，命中已有识别或白底图缓存也会明确标记。
+
 妙手模板导入只区分商品主图和详情图。若只有一张输入图片的文件名包含“主图”，直接采用该标记，其余归为详情图，跳过远程视觉请求且不核验主体一致性；多张或没有命中时，由视觉模型选择至多一张主图。视觉请求不再提取尺寸、SKU 或商品文案，商品字段继续由文本导入流程提供。此规则不改变 Amazon 模板的分类、图片资产表单或 XLSX 映射。
 
 妙手视觉请求默认使用 `AIHUB_MIAOSHOU_VISION_DETAIL=low`，仅发送长边最多 `1024` 像素的 JPEG 副本，原图不变。需要辨认细小文字或水印时可改为 `high` 或 `auto`；缩略图长边由 `AIHUB_MIAOSHOU_VISION_MAX_EDGE` 控制，允许 `512` 到 `2048`。`AIHUB_VISION_RETRIES=0` 可以减少失败后的等待，但也会减少临时故障的重试机会，并不加快正常请求。

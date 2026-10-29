@@ -6,6 +6,7 @@ import base64
 import colorsys
 import hashlib
 import json
+import logging
 import math
 import os
 import random
@@ -18,9 +19,11 @@ from http.client import IncompleteRead, RemoteDisconnected
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+from urllib.parse import urlsplit
 
 from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont, ImageOps
 
+from app.diagnostics import diagnostic_context, diagnostic_event, diagnostic_phase
 from app.domain.contracts import ImageTextLanguage
 from app.generation.rate_limit import (
     ImageGenerationCancelled,
@@ -59,6 +62,7 @@ IMAGE_UPLOAD_MAIN_MAX_EDGE = 1280
 IMAGE_UPLOAD_REFERENCE_MAX_EDGE = 1024
 IMAGE_UPLOAD_MAIN_QUALITY = 88
 IMAGE_UPLOAD_REFERENCE_QUALITY = 82
+logger = logging.getLogger(__name__)
 
 
 def image_generation_models(config: dict[str, str]) -> tuple[str, ...]:
@@ -150,6 +154,7 @@ def _prepared_multipart_uploads(
 @contextmanager
 def _image_progress_heartbeat(
     progress_callback: Any | None, attempt: int, max_attempts: int, request_started: threading.Event,
+    request_clock: list[float],
 ):
     """Keep UI progress fresh while a synchronous image request is blocked in network I/O."""
 
@@ -162,10 +167,14 @@ def _image_progress_heartbeat(
     def heartbeat() -> None:
         while not stopped.wait(IMAGE_PROGRESS_HEARTBEAT_SECONDS):
             try:
+                elapsed = time.monotonic() - started
+                requesting = request_started.is_set() and bool(request_clock)
                 progress_callback({
-                    "state": "requesting" if request_started.is_set() else "waiting_image_slot",
+                    "state": "requesting" if requesting else "waiting_image_slot",
                     "request_attempt": attempt, "max_attempts": max_attempts,
-                    "request_elapsed_seconds": int(time.monotonic() - started),
+                    "request_elapsed_seconds": int(time.monotonic() - request_clock[0]) if requesting else 0,
+                    "slot_wait_seconds": round(request_clock[0] - started, 3) if requesting else round(elapsed, 3),
+                    "attempt_elapsed_seconds": int(elapsed),
                 })
             except Exception:
                 return
@@ -854,7 +863,8 @@ def _generate_image_from_references(
     upload_audit: dict[str, Any] | None = None
     if endpoint == "/images/edits":
         upload_context = _prepared_multipart_uploads(reference_paths)
-        request_reference_paths, upload_audit = upload_context.__enter__()
+        with diagnostic_phase(logger, "image_upload_prepare", file_count=len(reference_paths)):
+            request_reference_paths, upload_audit = upload_context.__enter__()
 
     def close_uploads() -> None:
         nonlocal uploads_closed
@@ -876,20 +886,32 @@ def _generate_image_from_references(
             idempotency_key if current_model == image_model else
             hashlib.sha256(f"{idempotency_key}:{current_model}".encode()).hexdigest()
         )
+        attempt_started = time.monotonic()
+        attempt_context = diagnostic_context(
+            service="image_generation", image_attempt=attempt,
+            model=current_model, api_host=urlsplit(base_url).hostname,
+            endpoint=urlsplit(base_url + endpoint).path,
+        )
+        attempt_context.__enter__()
         try:
+            diagnostic_event(logger, "image_attempt_started", timeout_seconds=timeout_seconds)
             if cancel_check and cancel_check():
                 raise ImageGenerationCancelled("图片任务已取消")
             if progress_callback:
                 progress_callback({"state": "waiting_image_slot", "request_attempt": attempt, "max_attempts": retries + 1})
             request_started = threading.Event()
-            with _image_progress_heartbeat(progress_callback, attempt, retries + 1, request_started):
+            request_clock: list[float] = []
+            with _image_progress_heartbeat(progress_callback, attempt, retries + 1, request_started, request_clock):
                 if endpoint == "/images/edits":
                     with image_request_slot(timeout=timeout_seconds, cancel_check=cancel_check):
+                        request_clock.append(time.monotonic())
                         request_started.set()
                         if progress_callback:
                             progress_callback({
                                 "state": "requesting", "request_attempt": attempt,
                                 "max_attempts": retries + 1, "image_model": current_model,
+                                "request_elapsed_seconds": 0,
+                                "slot_wait_seconds": round(request_clock[0] - attempt_started, 3),
                             })
                         response = http_multipart_json(
                             f"{base_url}/images/edits",
@@ -908,30 +930,43 @@ def _generate_image_from_references(
                         raise RuntimeError("Images Edits response did not contain data[0].b64_json")
                 else:
                     with image_request_slot(timeout=timeout_seconds, cancel_check=cancel_check):
+                        request_clock.append(time.monotonic())
                         request_started.set()
                         if progress_callback:
                             progress_callback({
                                 "state": "requesting", "request_attempt": attempt,
                                 "max_attempts": retries + 1, "image_model": current_model,
+                                "request_elapsed_seconds": 0,
+                                "slot_wait_seconds": round(request_clock[0] - attempt_started, 3),
                             })
                         response = http_json(
                             f"{base_url}/responses",
-                        payload=build_image_payload(
-                            config, prompt, reference_paths, request_size, image_model=current_model,
-                        ),
+                            payload=build_image_payload(
+                                config, prompt, reference_paths, request_size, image_model=current_model,
+                            ),
                             api_key=api_key, timeout=timeout_seconds, retries=0,
-                        idempotency_key=model_key,
+                            idempotency_key=model_key,
                         )
                     call = next((item for item in response.get("output", []) if item.get("type") == "image_generation_call"), None)
                     encoded = call.get("result", "") if isinstance(call, dict) else ""
                     if not encoded:
                         output_types = [item.get("type") for item in response.get("output", [])]
                         raise RuntimeError(f"No image_generation_call result; output types={output_types}")
-            width, height, file_size_bytes = save_encoded(encoded)
+            with diagnostic_phase(logger, "image_decode_and_save"):
+                width, height, file_size_bytes = save_encoded(encoded)
             record_image_service_success()
-            model_attempts.append({"attempt": attempt, "model": current_model, "ok": True})
+            elapsed_seconds = round(time.monotonic() - attempt_started, 3)
+            model_attempts.append({
+                "attempt": attempt, "model": current_model, "ok": True,
+                "elapsed_seconds": elapsed_seconds,
+            })
+            diagnostic_event(logger, "image_attempt_finished", ok=True, elapsed_seconds=elapsed_seconds)
             if progress_callback:
-                progress_callback({"state": "completed", "request_attempt": attempt, "progress": 100})
+                progress_callback({
+                    "state": "completed", "request_attempt": attempt, "progress": 100, "last_error": "",
+                    "request_elapsed_seconds": round(time.monotonic() - request_clock[0], 3) if request_clock else 0,
+                    "slot_wait_seconds": round(request_clock[0] - attempt_started, 3) if request_clock else 0,
+                })
             result = {
                 "ok": True, "route": endpoint, "reference_mode": reference_mode,
                 "image_model": current_model, "primary_image_model": image_model,
@@ -943,14 +978,22 @@ def _generate_image_from_references(
             close_uploads()
             return result
         except (VisionRateLimited, ImageGenerationCancelled):
+            diagnostic_event(logger, "image_attempt_interrupted",
+                             elapsed_seconds=round(time.monotonic() - attempt_started, 3))
             close_uploads()
             raise
         except Exception as error:
             last_error_code, last_error = _image_request_error(error, endpoint, current_model)
+            elapsed_seconds = round(time.monotonic() - attempt_started, 3)
             model_attempts.append({
                 "attempt": attempt, "model": current_model, "ok": False,
                 "transient": _is_transient_image_error(error), "error": str(error)[:500],
+                "elapsed_seconds": elapsed_seconds,
             })
+            diagnostic_event(
+                logger, "image_attempt_finished", ok=False, elapsed_seconds=elapsed_seconds,
+                error_type=type(error).__name__, error_code=last_error_code,
+            )
             if _is_transient_image_error(error):
                 record_image_service_failure()
             if progress_callback:
@@ -965,6 +1008,7 @@ def _generate_image_from_references(
                 break
             # 本层统一控制有限重试；HTTP 适配器保持 retries=0，避免请求次数被放大。
             delay = _image_retry_delay(error, attempt)
+            diagnostic_event(logger, "image_retry_scheduled", delay_seconds=delay)
             print(f"[!] 图片服务暂时不可用，将等待 {delay:g} 秒后重试", flush=True)
             if cancel_check is None:
                 time.sleep(delay)
@@ -975,6 +1019,8 @@ def _generate_image_from_references(
                         close_uploads()
                         raise ImageGenerationCancelled("图片任务已取消")
                     time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+        finally:
+            attempt_context.__exit__(None, None, None)
     result = {
         "ok": False,
         "orchestrator_model": text_model,

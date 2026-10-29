@@ -13,7 +13,7 @@ from typing import Any
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 ROOT = Path(__file__).resolve().parents[2] / "resources/main-image-templates/orange-frame-v1"
-RENDERER_VERSION = "orange-frame-arc-v2"
+RENDERER_VERSION = "orange-frame-arc-v3"
 
 
 @lru_cache(maxsize=4)
@@ -64,15 +64,26 @@ def _glyph(character: str, font: ImageFont.FreeTypeFont, *, outlined: bool) -> I
 def _arc(text: str, size: int, *, outlined: bool) -> Image.Image:
     font = _font(size)
     advance = size * (.98 if outlined else 1.02)
-    width = math.ceil((len(text) + 3) * advance)
+    text_width = font.getlength(text)
+    width = math.ceil((len(text) + 3) * advance if outlined else text_width + size * 3)
     strip = Image.new("RGBA", (width, size * 4))
     for index, character in enumerate(text):
-        relative = index / max(1, len(text) - 1) * 2 - 1 if len(text) > 1 else 0
+        if outlined:
+            cx = width / 2 + (index - (len(text) - 1) / 2) * advance
+            cy = size * 1.8
+            relative = index / max(1, len(text) - 1) * 2 - 1 if len(text) > 1 else 0
+        else:
+            # Keep proportional Latin advances and a shared baseline before bending the line.
+            left, top, right, bottom = font.getbbox(character)
+            offset = font.getlength(text[:index + 1]) - font.getlength(character)
+            center = offset + (left + right) / 2
+            cx = (width - text_width) / 2 + center
+            cy = size * 1.8 - font.getmetrics()[0] + (top + bottom) / 2
+            relative = (2 * center / text_width - 1) if text_width else 0
         tile = _glyph(character, font, outlined=outlined).rotate(
             -relative * (11 if outlined else 3), Image.Resampling.BICUBIC, expand=True,
         )
-        cx = width / 2 + (index - (len(text) - 1) / 2) * advance
-        cy = size * 1.8 + relative * relative * size * (.18 if outlined else .07)
+        cy += relative * relative * size * (.18 if outlined else .07)
         strip.alpha_composite(tile, (round(cx - tile.width / 2), round(cy - tile.height / 2)))
     return strip.crop(strip.getbbox())
 

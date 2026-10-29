@@ -38,6 +38,7 @@ from app.product_sources.contracts import ProductSourceKind
 from app.domain.state_machine import aggregate_batch_status
 from app.export.batch_excel import VerifiedAssetUrls, export_batch
 from app.config import load_dotenv
+from app.diagnostics import diagnostic_context, diagnostic_event, diagnostic_phase
 from app.importers import (
     apply_vision_form_data, complete_missing_fields, import_archive, import_json, import_loose_files,
     import_txt, merge_txt_context,
@@ -269,6 +270,24 @@ def _apply_visual_asset_classification(
 
 
 def _prepare_uploaded_product(db, record: ImportRecord, source: Path, content_sha256: str) -> None:
+    with diagnostic_context(
+        trace_path=source / "prepared" / "processing-diagnostics.jsonl",
+        batch_id=str(record.batch_id), import_id=str(record.id), processing_run_id=uuid4().hex,
+    ), diagnostic_phase(logger, "product_processing_import"):
+        created_at = getattr(record, "created_at", None)
+        dispatch_delay = (
+            round((_utc_now() - created_at).total_seconds(), 3)
+            if isinstance(created_at, datetime) and created_at.tzinfo is not None else None
+        )
+        diagnostic_event(
+            logger, "processing_dispatched", submission_age_seconds=dispatch_delay,
+            queue_wait_seconds=(getattr(record, "summary", None) or {}).get("queue_wait_seconds"),
+            retry_count=getattr(record, "retry_count", 0),
+        )
+        _prepare_uploaded_product_impl(db, record, source, content_sha256)
+
+
+def _prepare_uploaded_product_impl(db, record: ImportRecord, source: Path, content_sha256: str) -> None:
     from app.product_processing import PROCESSING_PROFILES, prepare_product
 
     batch = db.get(BatchRecord, record.batch_id)
@@ -331,6 +350,8 @@ def parse_import(import_id: str) -> None:
         record = db.get(ImportRecord, UUID(import_id))
         if not record or record.status != "pending":
             return
+        received_at = _utc_now()
+        queued_at = getattr(record, "updated_at", None) or getattr(record, "created_at", None)
         source = Path(record.storage_path)
         content_sha256 = import_content_sha256(source)
         lock_key: int | None = None
@@ -372,6 +393,10 @@ def parse_import(import_id: str) -> None:
             ), None)
             summary = dict(record.summary or {})
             summary["content_sha256"] = content_sha256
+            if isinstance(queued_at, datetime) and queued_at.tzinfo is not None:
+                summary["queue_wait_seconds"] = round(max(
+                    0.0, (received_at - queued_at).total_seconds(),
+                ), 3)
             record.summary = summary
             if duplicate:
                 timings["total_seconds"] = round(time.monotonic() - started_at, 3)

@@ -7,6 +7,7 @@ import re
 from typing import Any
 from urllib.parse import urlsplit
 
+from app.config import text_api_endpoint
 from app.http_client import http_json
 from app.models import Product
 from app.domain.contracts import ImageTextLanguage
@@ -243,10 +244,10 @@ Mandatory generation contract:
     for route in routes:
         model = route["model"]
         endpoint_path = "/chat/completions"
+        endpoint = route["base_url"]
         try:
             api_style = route.get("api_style", "chat_completions")
-            if api_style not in {"chat_completions", "responses"}:
-                raise ValueError(f"Unsupported text fallback API style: {api_style}")
+            endpoint = text_api_endpoint(route["base_url"], api_style)
             endpoint_path = "/responses" if api_style == "responses" else "/chat/completions"
             correction = ""
             for contract_attempt in range(2):
@@ -277,7 +278,7 @@ Mandatory generation contract:
                         "temperature": 0.25,
                     }
                 response = http_json(
-                    f"{route['base_url']}{endpoint_path}", payload=payload,
+                    endpoint, payload=payload,
                     api_key=route["api_key"],
                     timeout=240,
                 )
@@ -293,7 +294,7 @@ Mandatory generation contract:
                         "channel": route["channel"], "model": model, "ok": True,
                         "endpoint": endpoint_path, "contract_correction": bool(contract_attempt),
                         "api_host": urlsplit(route["base_url"]).hostname,
-                        "request_path": urlsplit(route["base_url"] + endpoint_path).path,
+                        "request_path": urlsplit(endpoint).path,
                         "response_id": response.get("id"),
                     })
                     return parsed, {
@@ -301,7 +302,7 @@ Mandatory generation contract:
                         "endpoint": endpoint_path,
                         "channel": route["channel"],
                         "api_host": urlsplit(route["base_url"]).hostname,
-                        "request_path": urlsplit(route["base_url"] + endpoint_path).path,
+                        "request_path": urlsplit(endpoint).path,
                         "model": response.get("model", model),
                         "response_id": response.get("id"),
                         "attempts": attempts,
@@ -321,7 +322,7 @@ Mandatory generation contract:
                 "channel": route["channel"], "model": model,
                 "endpoint": endpoint_path,
                 "api_host": urlsplit(route["base_url"]).hostname,
-                "request_path": urlsplit(route["base_url"] + endpoint_path).path,
+                "request_path": urlsplit(endpoint).path,
                 "ok": False, "error": str(error)[:500],
             })
     return fallback, {

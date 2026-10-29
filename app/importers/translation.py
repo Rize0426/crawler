@@ -11,6 +11,7 @@ import re
 from typing import Any
 from urllib.parse import urlsplit
 
+from app.config import text_api_endpoint
 from app.domain.contracts import FieldSource, ProductDraft, SourceField
 from app.http_client import http_json
 
@@ -203,16 +204,15 @@ def translate_missing_listing_fields(
     audit["called"] = True
     for route in routes:
         style = route.get("api_style", "chat_completions")
-        endpoint_path = "/responses" if style == "responses" else "/chat/completions"
-        endpoint = route["base_url"] + endpoint_path
         attempt: dict[str, Any] = {
             "channel": route["channel"], "model": route["model"],
-            "api_host": urlsplit(endpoint).hostname, "endpoint": urlsplit(endpoint).path,
+            "api_host": urlsplit(route["base_url"]).hostname,
         }
         audit.update(attempt)
         try:
-            if style not in {"responses", "chat_completions"}:
-                raise ValueError(f"Unsupported text fallback API style: {style}")
+            endpoint = text_api_endpoint(route["base_url"], style)
+            attempt["endpoint"] = urlsplit(endpoint).path
+            audit.update(attempt)
             prompt = instruction + f"输入：{json.dumps(pending, ensure_ascii=False)}"
             messages = [
                 {"role": "system", "content": "Return one valid JSON object only."},

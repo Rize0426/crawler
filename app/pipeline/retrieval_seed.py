@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from app.config import text_api_endpoint
 from app.domain.contracts import ImageTextLanguage, ProductDraft
 from app.http_client import http_json
 from app.io_utils import save_json
@@ -199,18 +200,14 @@ def _translate_english_retrieval(
     audit["called"] = True
     for route in routes:
         api_style = route.get("api_style", "chat_completions")
-        endpoint = route["base_url"] + (
-            "/responses" if api_style == "responses" else "/chat/completions"
-        )
         route_audit = {
             "channel": route["channel"], "model": route["model"],
-            "api_host": urlsplit(endpoint).hostname, "endpoint": urlsplit(endpoint).path,
+            "api_host": urlsplit(route["base_url"]).hostname,
         }
         try:
-            if api_style not in {"chat_completions", "responses"}:
-                raise ValueError(f"Unsupported text fallback API style: {api_style}")
+            endpoint = text_api_endpoint(route["base_url"], api_style)
+            route_audit["endpoint"] = urlsplit(endpoint).path
             if api_style == "responses":
-                endpoint = f"{route['base_url']}/responses"
                 payload = {
                     "model": route["model"],
                     "input": [
@@ -223,7 +220,6 @@ def _translate_english_retrieval(
                     ],
                 }
             else:
-                endpoint = f"{route['base_url']}/chat/completions"
                 payload = {
                     "model": route["model"],
                     "messages": [

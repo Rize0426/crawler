@@ -116,6 +116,28 @@ class WhiteBackgroundTests(TestCase):
             self.assertNotIn("background_repair", result)
             request.assert_called_once()
 
+    def test_success_after_retry_clears_old_error_and_records_attempt_duration(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.jpg"
+            Image.new("RGB", (80, 80), "white").save(source)
+            snapshots = []
+            with patch.object(images, "http_multipart_json", side_effect=[
+                HttpRequestError("temporary failure", status_code=503),
+                {"data": [{"b64_json": encoded_image()}]},
+            ]), patch.object(images.time, "sleep"):
+                result = images.generate_product_main_image(
+                    self.config, "prompt", root / "out.jpg", source,
+                    progress_callback=snapshots.append,
+                )
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["attempts"], 2)
+            self.assertEqual(snapshots[-1]["state"], "completed")
+            self.assertEqual(snapshots[-1]["last_error"], "")
+            self.assertGreaterEqual(snapshots[-1]["slot_wait_seconds"], 0)
+            self.assertGreaterEqual(snapshots[-1]["request_elapsed_seconds"], 0)
+            self.assertTrue(all(item["elapsed_seconds"] >= 0 for item in result["model_attempts"]))
+
     def test_repair_transport_failure_does_not_multiply_requests(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

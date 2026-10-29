@@ -5,16 +5,20 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import math
 import re
+from contextlib import ExitStack
 from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
+from urllib.parse import urlsplit
 
 from PIL import Image, ImageOps
 from pydantic import BaseModel, Field, model_validator
 
 from app.config import image_api_connection
+from app.diagnostics import diagnostic_context, diagnostic_event, diagnostic_phase
 from app.domain.contracts import AssetRole, FieldSource, InputAsset, ProductDraft, SourceField
 from app.generation.images import generate_product_main_image
 from app.generation.rate_limit import ImageGenerationCancelled
@@ -26,6 +30,7 @@ from app.vision.rate_limit import vision_request_slot
 
 PROCESSING_KIND = "product_processing"
 PROCESSING_PROFILES = {"douyin-miaoshou-v1": "miaoshou-v1"}
+logger = logging.getLogger(__name__)
 
 
 class Subject(BaseModel):
@@ -260,15 +265,19 @@ def extract_product(paths: list[Path], config: dict[str, str]) -> dict:
         endpoint = base
     else:
         endpoint = base + suffix
-    content = [{"type": "input_text", "text": EXTRACTION_PROMPT + json.dumps(ProductExtraction.model_json_schema())}]
-    for path in paths:
-        with Image.open(path) as source:
-            image = ImageOps.exif_transpose(source).convert("RGB")
-            image.thumbnail((2048, 2048))
-            buffer = BytesIO()
-            image.save(buffer, format="JPEG", quality=92)
-        content.append({"type": "input_image", "detail": "high", "image_url":
-                        "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")})
+    with diagnostic_phase(logger, "recognition_preprocess", image_count=len(paths)) as preprocess:
+        content = [{"type": "input_text", "text": EXTRACTION_PROMPT + json.dumps(ProductExtraction.model_json_schema())}]
+        encoded_bytes = 0
+        for path in paths:
+            with Image.open(path) as source:
+                image = ImageOps.exif_transpose(source).convert("RGB")
+                image.thumbnail((2048, 2048))
+                buffer = BytesIO()
+                image.save(buffer, format="JPEG", quality=92)
+            encoded_bytes += buffer.tell()
+            content.append({"type": "input_image", "detail": "high", "image_url":
+                            "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")})
+        preprocess["encoded_image_bytes"] = encoded_bytes
     if style == "chat_completions":
         content = [
             {"type": "text", "text": item["text"]} if item["type"] == "input_text" else
@@ -279,34 +288,46 @@ def extract_product(paths: list[Path], config: dict[str, str]) -> dict:
     failures = []
     for model in models:
         try:
-            with vision_request_slot("product_processing"):
-                response = http_json(
-                    endpoint, api_key=key,
-                    payload={"model": model, "messages" if style == "chat_completions" else "input":
-                             [{"role": "user", "content": content}]},
-                    timeout=240, retries=0,
-                )
-            text = _response_text(response)
-            text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
-            facts = ProductExtraction.model_validate_json(text)
-            if facts.subject.image_index >= len(paths):
-                raise ValueError("Selected image is outside upload range")
-            if not facts.same_product:
-                raise ValueError("MULTIPLE_PRODUCTS: 参考图包含不同商品，请改用每张图一个商品")
-            if facts.title_block is None:
-                raise ValueError("Missing largest-font title block")
-            if not facts.title_block.spans:
-                raise ValueError("Missing title font-size spans")
-            for block in (facts.title_block, facts.action_story):
-                if block is not None and block.image_index >= len(paths):
-                    raise ValueError("Text block is outside upload range")
-            # New requests require template evidence; old cached extractions remain readable.
-            if facts.action_story is None:
-                facts.function = ""
-                facts.function_evidence = ""
+            with diagnostic_context(
+                service="product_recognition", model=model,
+                api_host=urlsplit(endpoint).hostname, endpoint=urlsplit(endpoint).path,
+            ), diagnostic_phase(logger, "recognition_request") as request_audit:
+                with ExitStack() as slots:
+                    with diagnostic_phase(logger, "recognition_slot_wait"):
+                        slots.enter_context(vision_request_slot("product_processing"))
+                    response = http_json(
+                        endpoint, api_key=key,
+                        payload={"model": model, "messages" if style == "chat_completions" else "input":
+                                 [{"role": "user", "content": content}]},
+                        timeout=240, retries=0,
+                    )
+                request_audit["response_id"] = response.get("id")
+            with diagnostic_phase(logger, "recognition_validate"):
+                text = _response_text(response)
+                text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
+                facts = ProductExtraction.model_validate_json(text)
+                if facts.subject.image_index >= len(paths):
+                    raise ValueError("Selected image is outside upload range")
+                if not facts.same_product:
+                    raise ValueError("MULTIPLE_PRODUCTS: 参考图包含不同商品，请改用每张图一个商品")
+                if facts.title_block is None:
+                    raise ValueError("Missing largest-font title block")
+                if not facts.title_block.spans:
+                    raise ValueError("Missing title font-size spans")
+                for block in (facts.title_block, facts.action_story):
+                    if block is not None and block.image_index >= len(paths):
+                        raise ValueError("Text block is outside upload range")
+                # New requests require template evidence; old cached extractions remain readable.
+                if facts.action_story is None:
+                    facts.function = ""
+                    facts.function_evidence = ""
             return {
                 "facts": facts.model_dump(mode="json"), "model": model, "fallback_from": failures,
                 "extraction_version": "template-font-spans-v2",
+                "diagnostics": {
+                    "preprocess": preprocess, "request": request_audit,
+                    "api_host": urlsplit(endpoint).hostname, "endpoint": urlsplit(endpoint).path,
+                },
             }
         except HttpRequestError as error:
             if error.status_code == 429:
@@ -374,6 +395,13 @@ def image_asset(path: Path, role: AssetRole, position: int = 0) -> InputAsset:
 
 
 def prepare_product(paths: list[Path], folder: Path, config: dict[str, str], progress=None, cancel_check=None) -> ProductDraft:
+    with diagnostic_context(
+        trace_path=folder / "processing-diagnostics.jsonl", processing_id=folder.parent.name,
+    ), diagnostic_phase(logger, "product_processing"):
+        return _prepare_product(paths, folder, config, progress, cancel_check)
+
+
+def _prepare_product(paths: list[Path], folder: Path, config: dict[str, str], progress=None, cancel_check=None) -> ProductDraft:
     """Persist each successful stage so retries do not repeat visual extraction or regenerate IDs."""
     def check_cancelled():
         if cancel_check and cancel_check():
@@ -385,12 +413,16 @@ def prepare_product(paths: list[Path], folder: Path, config: dict[str, str], pro
     if not extraction_path.is_file():
         if progress:
             progress("识别商品信息")
-        save_json(extraction_path, extract_product(paths, config))
+        with diagnostic_phase(logger, "recognition"):
+            save_json(extraction_path, extract_product(paths, config))
+    else:
+        diagnostic_event(logger, "recognition_cache_hit")
     check_cancelled()
     extraction = json.loads(extraction_path.read_text(encoding="utf-8"))
     facts = ProductExtraction.model_validate(extraction["facts"])
-    draft = ProductDraft.model_validate_json(draft_path.read_text(encoding="utf-8")) if draft_path.is_file() else build_draft(facts)
-    save_json(draft_path, draft.model_dump(mode="json"))
+    with diagnostic_phase(logger, "draft_build"):
+        draft = ProductDraft.model_validate_json(draft_path.read_text(encoding="utf-8")) if draft_path.is_file() else build_draft(facts)
+        save_json(draft_path, draft.model_dump(mode="json"))
     white = folder / "white-main.jpg"
     image_result_path = folder / "image-result.json"
     image_ready = white.is_file() and image_result_path.is_file() and json.loads(
@@ -401,15 +433,16 @@ def prepare_product(paths: list[Path], folder: Path, config: dict[str, str], pro
             progress("提取完整主体并生成白底主图")
         selected = paths[facts.subject.image_index]
         crop_path = folder / "subject-reference.jpg"
-        with Image.open(selected) as source:
-            source = ImageOps.exif_transpose(source).convert("RGB")
-            w, h = source.size
-            left, top, right, bottom = facts.subject.bbox
-            margin = .025
-            source.crop((
-                max(0, int((left - margin) * w)), max(0, int((top - margin) * h)),
-                min(w, math.ceil((right + margin) * w)), min(h, math.ceil((bottom + margin) * h)),
-            )).save(crop_path, quality=97)
+        with diagnostic_phase(logger, "subject_crop"):
+            with Image.open(selected) as source:
+                source = ImageOps.exif_transpose(source).convert("RGB")
+                w, h = source.size
+                left, top, right, bottom = facts.subject.bbox
+                margin = .025
+                source.crop((
+                    max(0, int((left - margin) * w)), max(0, int((top - margin) * h)),
+                    min(w, math.ceil((right + margin) * w)), min(h, math.ceil((bottom + margin) * h)),
+                )).save(crop_path, quality=97)
         prompt = (
             "Edit the reference to make one clean pure-white-background product photograph. "
             "Preserve this exact COMPLETE assembled product including its entire base, feet, "
@@ -421,16 +454,20 @@ def prepare_product(paths: list[Path], folder: Path, config: dict[str, str], pro
             "white margin. No typography, watermark, collage or extra objects. Subject evidence: "
             + facts.subject.description
         )
-        result = generate_product_main_image(
-            config, prompt, white, crop_path,
-            request_idempotency_key=hashlib.sha256(f"product-processing:{draft.id}".encode()).hexdigest(),
-            progress_callback=(lambda snapshot: progress("生成白底主图", snapshot)) if progress else None,
-            cancel_check=cancel_check,
-        )
+        with diagnostic_phase(logger, "white_main_generation") as image_audit:
+            result = generate_product_main_image(
+                config, prompt, white, crop_path,
+                request_idempotency_key=hashlib.sha256(f"product-processing:{draft.id}".encode()).hexdigest(),
+                progress_callback=(lambda snapshot: progress("生成白底主图", snapshot)) if progress else None,
+                cancel_check=cancel_check,
+            )
+            image_audit.update({"ok": result.get("ok"), "attempts": result.get("attempts")})
         save_json(folder / "image-result.json", result)
         check_cancelled()
         if not result.get("ok"):
             raise ValueError("PRODUCT_MAIN_FAILED: 白底主图生成失败，可重试并复用已提取字段")
+    else:
+        diagnostic_event(logger, "white_main_cache_hit")
     check_cancelled()
     if not draft.assets:
         draft.assets = [image_asset(white, AssetRole.MAIN)] + [

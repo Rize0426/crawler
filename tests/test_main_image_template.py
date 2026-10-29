@@ -11,7 +11,7 @@ from PIL import Image, ImageChops, ImageDraw
 
 from app.domain.contracts import AssetRole, FieldSource, ProductDraft, SourceField, StepName, StepStatus
 from app.generation.images import generate_local_product_main_image
-from app.generation.main_template import ROOT, render_template
+from app.generation.main_template import ROOT, _arc, _font, render_template
 from app.importers.service import apply_vision_form_data, import_json, import_txt
 from app.pipeline.context import clean_main_source, context_from_product
 from app.pipeline.stages import generate_images, idempotency_key
@@ -106,6 +106,15 @@ class MainImageFieldsTests(TestCase):
 
 
 class TemplateRendererTests(TestCase):
+    def test_latin_subtitle_uses_proportional_spacing_and_a_shared_baseline(self):
+        font = _font(60)
+        for text in ("3D", "PLA", "3D打印", "PLA材质", "3Dgy"):
+            with self.subTest(text=text):
+                strip = _arc(text, 60, outlined=False)
+                self.assertLessEqual(strip.width, font.getlength(text) + 12)
+                box = font.getbbox(text)
+                self.assertLessEqual(strip.height, box[3] - box[1] + 12)
+
     def test_production_curved_titles_fit_and_footer_uses_current_values_offline(self):
         boxes = json.loads((ROOT / "layout.json").read_text(encoding="utf-8"))["boxes"]
         with TemporaryDirectory() as directory, patch(

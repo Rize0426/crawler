@@ -48,6 +48,23 @@ def image_api_connection(config: dict[str, str]) -> tuple[str, str]:
     return base_url, api_key
 
 
+def text_api_endpoint(base_url: str, api_style: str = "chat_completions") -> str:
+    """Accept a gateway root or a complete text endpoint without duplicating its path."""
+
+    suffixes = {"chat_completions": "/chat/completions", "responses": "/responses"}
+    if api_style not in suffixes:
+        raise ValueError(f"Unsupported text API style: {api_style}")
+    base_url = base_url.strip().rstrip("/")
+    if not base_url:
+        raise ValueError("Text API URL is required")
+    suffix = suffixes[api_style]
+    if base_url.endswith(tuple(suffixes.values())):
+        if not base_url.endswith(suffix):
+            raise ValueError("Text API endpoint does not match the configured API style")
+        return base_url
+    return base_url + suffix
+
+
 def vision_description_models(config: dict[str, str]) -> tuple[str, ...]:
     """按主模型、备用模型顺序返回单图视觉描述模型，并去除重复项。"""
 
