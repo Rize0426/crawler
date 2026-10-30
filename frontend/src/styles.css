@@ -187,6 +187,10 @@ button, input, textarea { font: inherit; }
 .job-strip strong { margin-top: 4px; overflow: hidden; font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
 .job-strip > .el-button { align-self: center; margin: 0 12px; }
 .single-image-page > .el-progress { margin-bottom: 14px; }
+.pricing-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 16px; margin: 16px 0 0; }
+.pricing-summary > div { min-width: 0; }
+.pricing-summary dt { color: #65747b; font-size: 12px; }
+.pricing-summary dd { margin: 6px 0 0; font-size: 18px; font-weight: 600; overflow-wrap: anywhere; }
 .single-image-page > .el-alert { margin-bottom: 14px; }
 .source-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px; }
 .source-strip article { position: relative; min-width: 0; aspect-ratio: 16 / 9; overflow: hidden; border: 1px solid #dce3e6; background: #edf1f2; }

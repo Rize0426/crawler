@@ -18,7 +18,7 @@ vi.mock('element-plus', async (importOriginal) => {
   }
 })
 vi.mock('../api/client', () => ({ api: {
-  getBatch: vi.fn(), listPlatformTemplates: vi.fn(), listImports: vi.fn(), saveProduct: vi.fn(),
+  getBatch: vi.fn(), listPlatformTemplates: vi.fn(), listImports: vi.fn(), saveProduct: vi.fn(), previewProductPricing: vi.fn(),
   uploadProductAssets: vi.fn(), deleteProductAsset: vi.fn(),
   listArtifacts: vi.fn(), listBlockers: vi.fn(), listGeneratedImages: vi.fn(),
   retryGeneratedImage: vi.fn(), refreshBatchExport: vi.fn(),
@@ -387,6 +387,63 @@ describe('image retry progress', () => {
 })
 
 describe('single-product image actions', () => {
+  it('shows server pricing, updates all SKUs after dimension changes and clears incomplete prices', async () => {
+    server.template_key = 'douyin-miaoshou-v1'
+    const draft = server.products[0]
+    draft.form_data.product_processing_profile = 'miaoshou-v1'
+    draft.product_length.value = 74
+    draft.product_width.value = 65
+    draft.product_height.value = 75
+    vi.mocked(api.previewProductPricing).mockResolvedValue({
+      currency: 'CNY', volume_cm3: '360.75', production_cost: '2.0613255',
+      production_cost_display: '2.06', raw_price: '12.883284375', rounded_price: '12.88',
+      final_price: '12.99', actual_margin: '84.13',
+    })
+    await mountPage()
+    expect(api.previewProductPricing).toHaveBeenCalledWith([74, 65, 75])
+    const summary = wrapper.find('[aria-label="商品定价"]')
+    expect(summary.text()).toContain('360.75')
+    expect(summary.text()).toContain('2.06')
+    expect(summary.text()).toContain('12.88')
+    expect(summary.text()).toContain('12.99')
+    expect(summary.text()).toContain('84.13%')
+    const priceInput = () => wrapper.findAll('[data-label="SKU价格"]').map(
+      (row) => row.findComponent({ name: 'ElInputNumber' }),
+    )
+    expect(priceInput()[0].attributes('disabled')).toBe('true')
+    await wrapper.findAll('button').find((button) => button.text() === '新增变体')!.trigger('click')
+    await flushPromises()
+    expect(priceInput()).toHaveLength(2)
+    expect(priceInput().every((input) => input.attributes('modelvalue') === '12.99')).toBe(true)
+
+    vi.mocked(api.previewProductPricing).mockResolvedValue({
+      currency: 'CNY', volume_cm3: '384.8', production_cost: '2.1987472',
+      production_cost_display: '2.20', raw_price: '13.74217', rounded_price: '13.74',
+      final_price: '13.99', actual_margin: '84.28',
+    })
+    await wrapper.find('[data-label="商品高度（mm）"]').findComponent({ name: 'ElInputNumber' }).vm.$emit('update:modelValue', 80)
+    await flushPromises()
+    expect(api.previewProductPricing).toHaveBeenLastCalledWith([74, 65, 80])
+    expect(summary.text()).toContain('13.99')
+    expect(priceInput().every((input) => input.attributes('modelvalue') === '13.99')).toBe(true)
+    await wrapper.findAll('button').find((button) => button.text() === '保存草稿')!.trigger('click')
+    await flushPromises()
+    expect(server.products[0].skus.map((sku) => sku.price.value)).toEqual([13.99, 13.99])
+
+    await wrapper.find('[data-label="商品高度（mm）"]').findComponent({ name: 'ElInputNumber' }).vm.$emit('update:modelValue', null)
+    await flushPromises()
+    expect(summary.findComponent({ name: 'ElAlert' }).attributes('title')).toContain('请补充完整')
+    expect(summary.findAll('dd').every((value) => value.text() === '-')).toBe(true)
+    expect(priceInput().every((input) => !input.attributes('modelvalue'))).toBe(true)
+  })
+
+  it('leaves ordinary imported SKU prices editable without a pricing request', async () => {
+    await mountPage()
+    expect(api.previewProductPricing).not.toHaveBeenCalled()
+    expect(wrapper.find('[aria-label="商品定价"]').exists()).toBe(false)
+    expect(wrapper.find('[data-label="售价"]').findComponent({ name: 'ElInputNumber' }).attributes('disabled')).toBe('false')
+  })
+
   it('renders the Miaoshou 17-column input form instead of Amazon-only fields', async () => {
     server.template_key = 'douyin-miaoshou-v1'
     server.platform = 'douyin'

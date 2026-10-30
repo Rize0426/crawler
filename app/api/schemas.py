@@ -1,7 +1,7 @@
 """仅属于 HTTP 边界的请求/响应结构；商品主体复用领域契约。"""
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -56,6 +56,14 @@ class PlatformTemplateResponse(BaseModel):
 class ProductPatch(BaseModel):
     version: int = Field(ge=1)
     draft: ProductDraft
+
+
+class ProductPricingRequest(BaseModel):
+    dimensions_mm: tuple[
+        Annotated[float, Field(gt=0, allow_inf_nan=False, strict=True)],
+        Annotated[float, Field(gt=0, allow_inf_nan=False, strict=True)],
+        Annotated[float, Field(gt=0, allow_inf_nan=False, strict=True)],
+    ]
 
 
 class BulkUpdateRequest(BaseModel):

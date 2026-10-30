@@ -342,10 +342,10 @@ def extract_product(paths: list[Path], config: dict[str, str]) -> dict:
 
 
 def size_price(dimensions_mm: tuple[float | None, ...]) -> float | None:
-    if len(dimensions_mm) != 3 or any(v is None for v in dimensions_mm):
-        return None
-    longest = max(dimensions_mm)
-    return 12.99 if longest < 100 else 15.99 if longest <= 150 else None
+    from app.domain.pricing import calculate_product_pricing
+
+    pricing = calculate_product_pricing(dimensions_mm)
+    return float(pricing.final_price) if pricing else None
 
 
 def build_draft(facts: ProductExtraction, draft: ProductDraft | None = None) -> ProductDraft:
@@ -378,9 +378,8 @@ def build_draft(facts: ProductExtraction, draft: ProductDraft | None = None) -> 
     sku.sku = fill(sku.sku, "SKU-" + uuid4().hex[:20].upper())
     sku.sku_spec_name = fill(sku.sku_spec_name, "颜色")
     sku.spec_1 = fill(sku.spec_1, facts.dominant_color.strip())
-    sku.price = fill(sku.price, size_price(facts.dimensions_mm))
     sku.stock = fill(sku.stock, 100)
-    return draft
+    return draft.refresh_processing_price()
 
 
 def image_asset(path: Path, role: AssetRole, position: int = 0) -> InputAsset:

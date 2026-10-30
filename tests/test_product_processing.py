@@ -431,8 +431,8 @@ class ProductProcessingTests(TestCase):
 
     def test_price_boundaries_and_missing_axes(self):
         for sides, expected in (
-            ((75, 62, 65), 12.99), ((100, 50, 50), 15.99),
-            ((150, 50, 50), 15.99), ((150.1, 50, 50), None),
+            ((74, 65, 75), 12.99), ((75, 62, 65), 10.99), ((100, 50, 50), 8.99),
+            ((150, 50, 50), 13.99), ((150.1, 50, 50), 13.99), ((1, 1, 1), .99),
             ((75, None, 65), None),
         ):
             with self.subTest(sides=sides):

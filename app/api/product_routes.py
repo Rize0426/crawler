@@ -5,8 +5,18 @@ from __future__ import annotations
 from fastapi import APIRouter
 from app.api.route_support import *  # noqa: F401,F403
 from app.api.route_support import _owned_batch, _remove_storage_path, _require_editable_products
+from app.api.schemas import ProductPricingRequest
+from app.domain.pricing import ProductPricing, calculate_product_pricing
 
 router = APIRouter(prefix="/api/v1")
+
+
+@router.post("/product-pricing", response_model=ProductPricing)
+def preview_product_pricing(payload: ProductPricingRequest, user_id: User) -> ProductPricing:
+    try:
+        return calculate_product_pricing(payload.dimensions_mm)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 def _editable_product(db: Session, product_id: UUID, user_id: str, version: int) -> ProductRecord:
@@ -133,6 +143,13 @@ def patch_product(product_id: UUID, payload: ProductPatch, db: Db, user_id: User
 
     record = _editable_product(db, product_id, user_id, payload.version)
     draft = payload.draft.model_copy(deep=True)
+    # A client cannot disable automatic pricing by removing the processing marker.
+    if record.draft.get("form_data", {}).get("product_processing_profile") == "miaoshou-v1":
+        draft.form_data["product_processing_profile"] = "miaoshou-v1"
+    try:
+        draft.refresh_processing_price()
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
     draft.id = record.id
     draft.batch_id = record.batch_id
     draft.version = record.version + 1

@@ -41,6 +41,7 @@ export type ProductDraft = Omit<GeneratedProductDraft, 'assets' | 'stage_snapsho
 }
 export type BatchDetail = Omit<components['schemas']['BatchDetail'], 'products'> & BatchSummary & { products: ProductDraft[] }
 export type ValidationResponse = components['schemas']['ValidationResponse']
+export type ProductPricing = components['schemas']['ProductPricing']
 export interface ImportRecord {
   id: string
   status: string
@@ -209,6 +210,9 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  previewProductPricing: (dimensions: [number, number, number]) => request<ProductPricing>('/api/v1/product-pricing', {
+    method: 'POST', headers, body: JSON.stringify({ dimensions_mm: dimensions }),
+  }),
   processProducts: (id: string, files: File[], mode: 'single_product' | 'per_image') => {
     const body = new FormData()
     files.forEach((file) => body.append('files', file))

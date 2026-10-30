@@ -42,6 +42,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/product-pricing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Preview Product Pricing */
+        post: operations["preview_product_pricing_api_v1_product_pricing_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/batches/{batch_id}/products": {
         parameters: {
             query?: never;
@@ -1369,6 +1386,37 @@ export interface components {
             version: number;
             draft: components["schemas"]["ProductDraft-Input"];
         };
+        /** ProductPricing */
+        ProductPricing: {
+            /**
+             * Currency
+             * @default CNY
+             */
+            currency: string;
+            /** Volume Cm3 */
+            volume_cm3: string;
+            /** Production Cost */
+            production_cost: string;
+            /** Production Cost Display */
+            production_cost_display: string;
+            /** Raw Price */
+            raw_price: string;
+            /** Rounded Price */
+            rounded_price: string;
+            /** Final Price */
+            final_price: string;
+            /** Actual Margin */
+            actual_margin: string;
+        };
+        /** ProductPricingRequest */
+        ProductPricingRequest: {
+            /** Dimensions Mm */
+            dimensions_mm: [
+                number,
+                number,
+                number
+            ];
+        };
         /**
          * ProductSourceKind
          * @description 受支持的公开商品数据源。
@@ -1676,6 +1724,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PlatformTemplateResponse"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_product_pricing_api_v1_product_pricing_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-user-id"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProductPricingRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProductPricing"];
                 };
             };
             /** @description Validation Error */

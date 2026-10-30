@@ -160,6 +160,62 @@
         }
       }
     },
+    "/api/v1/product-pricing": {
+      "post": {
+        "summary": "Preview Product Pricing",
+        "operationId": "preview_product_pricing_api_v1_product_pricing_post",
+        "parameters": [
+          {
+            "name": "x-user-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProductPricingRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductPricing"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/batches/{batch_id}/products": {
       "post": {
         "summary": "Create Product",
@@ -4032,6 +4088,83 @@
           "draft"
         ],
         "title": "ProductPatch"
+      },
+      "ProductPricing": {
+        "properties": {
+          "currency": {
+            "type": "string",
+            "title": "Currency",
+            "default": "CNY"
+          },
+          "volume_cm3": {
+            "type": "string",
+            "title": "Volume Cm3"
+          },
+          "production_cost": {
+            "type": "string",
+            "title": "Production Cost"
+          },
+          "production_cost_display": {
+            "type": "string",
+            "title": "Production Cost Display"
+          },
+          "raw_price": {
+            "type": "string",
+            "title": "Raw Price"
+          },
+          "rounded_price": {
+            "type": "string",
+            "title": "Rounded Price"
+          },
+          "final_price": {
+            "type": "string",
+            "title": "Final Price"
+          },
+          "actual_margin": {
+            "type": "string",
+            "title": "Actual Margin"
+          }
+        },
+        "type": "object",
+        "required": [
+          "volume_cm3",
+          "production_cost",
+          "production_cost_display",
+          "raw_price",
+          "rounded_price",
+          "final_price",
+          "actual_margin"
+        ],
+        "title": "ProductPricing"
+      },
+      "ProductPricingRequest": {
+        "properties": {
+          "dimensions_mm": {
+            "prefixItems": [
+              {
+                "type": "number",
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "number",
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "number",
+                "exclusiveMinimum": 0.0
+              }
+            ],
+            "type": "array",
+            "maxItems": 3,
+            "minItems": 3,
+            "title": "Dimensions Mm"
+          }
+        },
+        "type": "object",
+        "required": [
+          "dimensions_mm"
+        ],
+        "title": "ProductPricingRequest"
       },
       "ProductSourceKind": {
         "type": "string",

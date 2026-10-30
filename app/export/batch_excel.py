@@ -257,6 +257,7 @@ def miaoshou_product_rows(
 ) -> tuple[list[dict[str, Any]], list[ValidationIssue]]:
     """构造抖音妙手 17 列行；所有图片只来自当前生成槽位。"""
 
+    product.refresh_processing_price()
     form_data = product.form_data if isinstance(product.form_data, dict) else {}
     title = miaoshou_title(product)
     attributes = (

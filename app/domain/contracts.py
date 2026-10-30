@@ -254,6 +254,27 @@ class ProductDraft(BaseModel):
         return value
 
     @model_validator(mode="after")
+    def refresh_processing_price(self) -> "ProductDraft":
+        """Processing prices are derived facts, including when reading old snapshots."""
+        if self.form_data.get("product_processing_profile") != "miaoshou-v1":
+            return self
+        from app.domain.pricing import calculate_product_pricing
+
+        pricing = calculate_product_pricing((
+            self.product_length.value, self.product_width.value, self.product_height.value,
+        ))
+        if pricing is None:
+            self.form_data.pop("pricing", None)
+        else:
+            self.form_data["pricing"] = pricing.model_dump()
+        for sku in self.skus:
+            sku.price = SourceField[float](
+                value=float(pricing.final_price) if pricing else None,
+                source=FieldSource.DEFAULT, source_file="product_processing",
+            )
+        return self
+
+    @model_validator(mode="after")
     def require_one_image_per_sku_slot(self) -> "ProductDraft":
         """已关联 SKU 的图片槽位必须唯一，未关联图片保留给人工复核。"""
 

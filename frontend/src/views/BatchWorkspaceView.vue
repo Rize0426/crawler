@@ -143,6 +143,29 @@ const templateRules = computed(() => selectedTemplate.value?.rules_summary ?? '�
 const templateKey = computed(() => batch.data.value?.template_key ?? '')
 const isMiaoshouForm = computed(() => templateKey.value === 'douyin-miaoshou-v1')
 const isAmazonForm = computed(() => templateKey.value === 'amazon-us-v1')
+const automaticPricing = computed(() => localDraft.value?.form_data.product_processing_profile === 'miaoshou-v1')
+const pricingDimensions = computed(() => [
+  localDraft.value?.product_length.value,
+  localDraft.value?.product_width.value,
+  localDraft.value?.product_height.value,
+])
+const validPricingDimensions = computed(() => pricingDimensions.value.every(
+  (value) => typeof value === 'number' && Number.isFinite(value) && value > 0,
+))
+const pricingPreview = useQuery({
+  queryKey: computed(() => ['product-pricing', localDraft.value?.id, ...pricingDimensions.value]),
+  queryFn: () => api.previewProductPricing(pricingDimensions.value as [number, number, number]),
+  enabled: computed(() => automaticPricing.value && validPricingDimensions.value),
+  retry: false,
+})
+const pricingError = computed(() => {
+  if (!validPricingDimensions.value) return '请补充完整且大于零的商品长、宽、高（mm）'
+  return pricingPreview.error.value?.message ?? ''
+})
+watch([() => pricingPreview.data.value, automaticPricing, validPricingDimensions, () => localDraft.value?.skus.length], ([pricing, automatic, valid]) => {
+  if (!automatic || !localDraft.value) return
+  for (const sku of localDraft.value.skus) sku.price.value = valid && pricing ? Number(pricing.final_price) : null
+}, { immediate: true })
 const resultFileLabel = computed(() => isMiaoshouForm.value ? '妙手批量导入 XLSX' : 'Amazon 批量导入 XLSX')
 const imageStrategyLabels: Record<string, string> = {
   'zh-cn-six-v1': '中文六图',
@@ -1021,6 +1044,18 @@ onBeforeUnmount(() => {
               </el-form>
             </section>
 
+            <section v-if="automaticPricing" class="form-section" aria-label="商品定价">
+              <div class="section-heading"><h2>商品定价（CNY）</h2><span v-if="pricingPreview.isFetching.value">计算中...</span></div>
+              <el-alert v-if="pricingError" :title="pricingError" type="warning" show-icon :closable="false" />
+              <dl class="pricing-summary">
+                <div><dt>产品体积（cm³）</dt><dd>{{ pricingPreview.data.value?.volume_cm3 ?? '-' }}</dd></div>
+                <div><dt>生产成本（元）</dt><dd>{{ pricingPreview.data.value?.production_cost_display ?? '-' }}</dd></div>
+                <div><dt>理论售价（元）</dt><dd>{{ pricingPreview.data.value?.rounded_price ?? '-' }}</dd></div>
+                <div><dt>最终售价（元）</dt><dd>{{ pricingPreview.data.value?.final_price ?? '-' }}</dd></div>
+                <div><dt>实际毛利率</dt><dd>{{ pricingPreview.data.value ? `${pricingPreview.data.value.actual_margin}%` : '-' }}</dd></div>
+              </dl>
+            </section>
+
             <section v-if="!isMiaoshouForm" class="form-section">
               <h2>Listing</h2>
               <el-form label-position="top" :disabled="editingLocked">
@@ -1050,7 +1085,7 @@ onBeforeUnmount(() => {
                     <el-form-item label="规格 1" :required="!isMiaoshouForm"><el-input v-model="sku.spec_1.value" :placeholder="isMiaoshouForm ? '例如：白色' : 'color:Black'" @update:model-value="markManual(sku.spec_1)" /></el-form-item>
                     <el-form-item label="规格 2"><el-input v-model="sku.spec_2.value" :placeholder="isMiaoshouForm ? '例如：L（可选）' : 'size:L（可选）'" @update:model-value="markManual(sku.spec_2)" /></el-form-item>
                     <el-form-item label="规格 3"><el-input v-model="sku.spec_3.value" placeholder="可选" @update:model-value="markManual(sku.spec_3)" /></el-form-item>
-                    <el-form-item :label="isMiaoshouForm ? 'SKU价格' : '售价'" required><el-input-number v-model="sku.price.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(sku.price)" /></el-form-item>
+                    <el-form-item :label="isMiaoshouForm ? 'SKU价格' : '售价'" required><el-input-number v-model="sku.price.value" :min="automaticPricing ? 0.99 : 0" :precision="2" :disabled="automaticPricing" controls-position="right" @update:model-value="markManual(sku.price)" /></el-form-item>
                     <el-form-item :label="isMiaoshouForm ? 'SKU库存' : '库存'" required><el-input-number v-model="sku.stock.value" :min="0" :max="99999" :precision="0" controls-position="right" @update:model-value="markManual(sku.stock)" /></el-form-item>
                   </el-form>
                 </article>
