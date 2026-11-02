@@ -415,9 +415,23 @@ def collect_amazon(
                         # response objects (including unconfigured test doubles).
                         status = response_status if isinstance(response_status, int) else None
                         page_audit["http_status"] = status
+                        page_audit["response_url"] = str(page.url)[:500]
+                        if status in (429, 503):
+                            headers = getattr(response, "headers", None)
+                            if isinstance(headers, dict):
+                                page_audit["response_headers"] = {
+                                    key: str(headers[key])[:160]
+                                    for key in ("retry-after", "server", "via", "x-amz-cf-id")
+                                    if key in headers
+                                }
                         if status is not None and status >= 400:
+                            try:
+                                page_audit["page_title"] = str(page.title())[:200]
+                            except Exception:
+                                pass
                             raise RuntimeError(f"Amazon 搜索返回 HTTP {status}，未获得有效搜索页面")
                         page_title = page.title().lower()
+                        page_audit["page_title"] = page_title[:200]
                         if "captcha" in page.url.lower() or "robot" in page_title:
                             page_audit["status"] = "blocked"
                             issues.append({"stage": "search", "query": query, "page": page_number, "issue": "captcha_or_robot_page"})

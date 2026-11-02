@@ -123,19 +123,17 @@ def build_es_query(core_phrase: str, size: int = 250) -> dict[str, Any]:
     }
 
 def fetch_es_candidates(es_url: str, core_phrase: str) -> list[dict[str, Any]]:
-    """从内网 Elasticsearch 获取候选，连接失败时返回空列表触发回退。"""
+    """从内网 Elasticsearch 获取候选；调用方记录连接失败与真正的零命中。"""
 
-    try:
-        response = http_json(
-            f"{es_url.rstrip('/')}/_search",
-            payload=build_es_query(core_phrase),
-            timeout=3,
-            retries=0,
-        )
-        return [hit.get("_source", {}) for hit in response.get("hits", {}).get("hits", [])]
-    except Exception as error:
-        print(f"[*] 内网 ES ({es_url}) 无法连通或超时: {error}，自动切换至本机爬虫数据源")
-        return []
+    if not es_url.strip():
+        raise ValueError("AMAZON_ES_URL 未配置")
+    response = http_json(
+        f"{es_url.rstrip('/')}/_search",
+        payload=build_es_query(core_phrase),
+        timeout=3,
+        retries=0,
+    )
+    return [hit.get("_source", {}) for hit in response.get("hits", {}).get("hits", [])]
 
 def canonical_key(raw: dict[str, Any]) -> str:
     """优先使用 parent ASIN 构建商品去重键。"""

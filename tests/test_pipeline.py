@@ -306,6 +306,11 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertTrue(pipeline_search.needs_browser_fallback(9))
         self.assertFalse(pipeline_search.needs_browser_fallback(10))
 
+    def test_es_connection_failure_is_not_reported_as_empty_success(self) -> None:
+        with patch.object(pipeline_search, "http_json", side_effect=TimeoutError("ES unavailable")):
+            with self.assertRaisesRegex(TimeoutError, "ES unavailable"):
+                pipeline_search.fetch_es_candidates("http://example.test/ecom_amazon", "donut figure")
+
     def test_shared_top_limit_keeps_top10_audit_but_only_exposes_top1_reference(self) -> None:
         """批次保留 Top10 排名审计，但参考下载只能接收最终 Top1。"""
 

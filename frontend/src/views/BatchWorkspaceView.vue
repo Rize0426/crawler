@@ -31,7 +31,7 @@ import {
   type UploadFile,
   type UploadInstance,
 } from 'element-plus'
-import { AlertCircle, ArrowLeft, Check, CheckCircle2, ChevronLeft, ChevronRight, Clipboard, Download, Eye, FileCheck2, LoaderCircle, Play, Plus, RotateCcw, Save, Trash2, Upload, X } from 'lucide-vue-next'
+import { AlertCircle, ArrowLeft, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Clipboard, Download, Eye, FileCheck2, LoaderCircle, Play, Plus, RotateCcw, Save, Trash2, Upload, X } from 'lucide-vue-next'
 import { api, type ArtifactPreview, type GeneratedImage, type GeneratedImageProduct, type ImportRecord, type ProductDraft } from '../api/client'
 import { useWorkspaceStore } from '../stores/workspace'
 import { confirmMissingMainImageFields } from '../utils/mainImageFields'
@@ -44,6 +44,8 @@ const batchId = computed(() => String(route.params.batchId ?? ''))
 const localDraft = ref<ProductDraft | null>(null)
 const uploadFiles = ref<File[]>([])
 const uploadDialog = ref(false)
+const showFinishedImports = ref(false)
+const editorRef = ref<HTMLElement | null>(null)
 const processingDialog = ref(false)
 const processingMode = ref<'single_product' | 'per_image'>('single_product')
 const processingFiles = ref<File[]>([])
@@ -355,6 +357,32 @@ const executionActive = computed(() => (
 ))
 const editingLocked = computed(() => runPending.value || executionActive.value || assetPending.value)
 const incompleteImports = computed(() => (importJobs.data.value ?? []).filter((item) => !['completed', 'cancelled'].includes(item.status)))
+const finishedImports = computed(() => (importJobs.data.value ?? []).filter((item) => (
+  ['completed', 'cancelled'].includes(item.status)
+  && !item.summary.missing_fields?.length
+  && item.summary.vision?.same_subject !== false
+  && !item.summary.vision?.warnings?.length
+  && !(item.status === 'completed' && (item.error_code || item.error_message))
+)))
+const visibleImports = computed(() => {
+  const hiddenIds = new Set(showFinishedImports.value ? [] : finishedImports.value.map((item) => item.id))
+  return (importJobs.data.value ?? []).filter((item) => !hiddenIds.has(item.id))
+})
+const importSummary = computed(() => {
+  const jobs = importJobs.data.value ?? []
+  const active = jobs.filter((item) => !['completed', 'cancelled', 'failed'].includes(item.status)).length
+  const failed = jobs.filter((item) => item.status === 'failed').length
+  const warnings = jobs.length - active - failed - finishedImports.value.length
+  return [
+    active ? `${active} 项解析中` : '',
+    failed ? `${failed} 项失败` : '',
+    warnings ? `${warnings} 项待核对` : '',
+    finishedImports.value.length ? `${finishedImports.value.length} 项已结束` : '',
+  ].filter(Boolean).join(' · ')
+})
+watch(() => (importJobs.data.value ?? []).some((item) => !['completed', 'cancelled', 'failed'].includes(item.status)), () => {
+  showFinishedImports.value = false
+})
 const importsBlockRun = computed(() => importJobs.isPending.value || incompleteImports.value.length > 0)
 const runDisabledReason = computed(() => {
   if (importJobs.isPending.value) return '正在读取导入状态'
@@ -381,6 +409,7 @@ const imageSections = computed(() => {
 watch(batchId, () => {
   store.selectedProductId = ''
   store.activeTab = 'review'
+  showFinishedImports.value = false
   expandedResultProducts.value = []
   initializedResultBatchId.value = ''
 }, { immediate: true })
@@ -413,6 +442,10 @@ watch(selected, (product) => {
   localDraft.value = product ? cloneDraft(product) : null
   conflictMessage.value = ''
 }, { immediate: true })
+
+watch(() => selected.value?.id, () => {
+  if (editorRef.value) editorRef.value.scrollTop = 0
+}, { flush: 'post' })
 
 const save = useMutation({
   mutationFn: () => {
@@ -973,42 +1006,53 @@ onBeforeUnmount(() => {
     </header>
 
     <el-tabs v-model="store.activeTab" class="workspace-tabs">
-      <el-tab-pane label="批次审核" name="review">
-        <el-alert :title="`${templateLabel}：${templateRules}。视觉服务仅提取原文；与模板目标语言不一致的商品信息由模板适配器转换后填表，并保留原文供审核。`" type="info" show-icon :closable="false" />
-        <el-alert v-if="validationIssues.length" :title="`还有 ${validationIssues.length} 个运行阻塞项`" type="warning" show-icon @close="validationIssues = []">
-          <template #default><div class="validation-list"><span v-for="issue in validationIssues" :key="`${issue.field}-${issue.message}`">{{ issue.message }}</span></div></template>
-        </el-alert>
-        <section v-if="importJobs.data.value?.length" class="import-monitor">
-          <div class="section-heading"><div><h2>文件解析</h2><p>解析、识图和缺失字段会持续更新</p></div><el-tag effect="plain">{{ importJobs.data.value.length }} 项</el-tag></div>
-          <div class="import-job-list">
-            <article v-for="job in importJobs.data.value" :key="job.id" class="import-job" :class="`is-${job.status}`">
-              <component :is="job.status === 'failed' ? AlertCircle : job.status === 'completed' ? FileCheck2 : LoaderCircle" :size="20" :class="{ spinning: ['pending', 'parsing'].includes(job.status) }" />
-              <div class="import-job-main">
-                <div class="import-job-title"><strong>{{ job.filename }}</strong><div class="import-job-actions"><el-tag size="small" :type="job.status === 'failed' ? 'danger' : job.status === 'completed' ? 'success' : 'info'">{{ job.summary.processing_stage && job.status === 'parsing' ? job.summary.processing_stage : importStatusLabel[job.status] ?? job.status }}</el-tag><el-button v-if="job.kind === 'product_processing' && ['pending', 'parsing', 'waiting_rate_limit'].includes(job.status)" :icon="X" circle size="small" title="取消商品处理" aria-label="取消商品处理" :loading="cancellingProcessingIds.has(job.id)" @click="cancelProcessing(job)" /><el-button v-if="job.kind === 'product_processing' && job.status === 'failed'" :icon="RotateCcw" circle size="small" title="重试商品处理" :disabled="editingLocked" @click="retryProcessing(job)" /><el-button :icon="Trash2" circle size="small" title="删除导入文件" :disabled="job.status === 'parsing'" @click="removeImport(job)" /></div></div>
-                <p v-if="job.status === 'failed'">{{ job.error_message || '文件解析失败，请检查内容后重新上传' }}</p>
-                <p v-else-if="job.status === 'cancelled'">{{ job.error_message || '商品处理已取消' }}</p>
-                <template v-else-if="job.status === 'completed'">
-                  <p>识别 {{ job.summary.image_count ?? 0 }} 张图片；已填入 {{ job.summary.detected_fields?.length ?? 0 }} 个字段</p>
-                  <div v-if="job.summary.missing_fields?.length" class="missing-fields"><span>仍需填写</span><el-tag v-for="field in job.summary.missing_fields" :key="field" size="small" type="warning" effect="plain">{{ field }}</el-tag></div>
-                  <el-alert v-if="job.summary.vision?.same_subject === false" title="图片中识别到不同商品主体，请核对图片归属" type="warning" show-icon :closable="false" />
-                </template>
-                <p v-else-if="job.kind === 'product_processing'">{{ processingProgressLabel(job) }}</p>
-                <p v-else-if="importIsStalled(job)" class="error-text">等待超过 1 分钟，后台解析服务可能未运行或队列繁忙。可删除后重试，或检查 worker 服务。</p>
-                <p v-else>文件已安全保存，后台正在提取文字、图片角色和商品主体。</p>
+      <el-tab-pane label="批次审核" name="review" class="review-pane">
+        <div class="review-overview">
+          <el-alert :title="`${templateLabel}：${templateRules}。视觉服务仅提取原文；与模板目标语言不一致的商品信息由模板适配器转换后填表，并保留原文供审核。`" type="info" show-icon :closable="false" />
+          <el-alert v-if="validationIssues.length" :title="`还有 ${validationIssues.length} 个运行阻塞项`" type="warning" show-icon @close="validationIssues = []">
+            <template #default><div class="validation-list"><span v-for="issue in validationIssues" :key="`${issue.field}-${issue.message}`">{{ issue.message }}</span></div></template>
+          </el-alert>
+          <section v-if="importJobs.data.value?.length" class="import-monitor">
+            <div class="section-heading import-monitor-heading">
+              <div class="import-monitor-summary"><h2>文件解析</h2><p role="status">{{ importSummary }}</p></div>
+              <div class="import-monitor-actions">
+                <el-tag effect="plain">{{ importJobs.data.value.length }} 项</el-tag>
+                <el-button v-if="finishedImports.length" text size="small" :icon="showFinishedImports ? ChevronUp : ChevronDown" :aria-expanded="showFinishedImports" aria-controls="finished-import-jobs" @click="showFinishedImports = !showFinishedImports">{{ showFinishedImports ? '收起已结束' : `展开已结束 ${finishedImports.length} 项` }}</el-button>
               </div>
-            </article>
-          </div>
-        </section>
+            </div>
+            <div v-show="visibleImports.length" id="finished-import-jobs" class="import-job-list">
+              <article v-for="job in visibleImports" :key="job.id" class="import-job" :class="`is-${job.status}`">
+                <component :is="job.status === 'failed' ? AlertCircle : job.status === 'completed' ? FileCheck2 : LoaderCircle" :size="20" :class="{ spinning: ['pending', 'parsing'].includes(job.status) }" />
+                <div class="import-job-main">
+                  <div class="import-job-title"><strong>{{ job.filename }}</strong><div class="import-job-actions"><el-tag size="small" :type="job.status === 'failed' ? 'danger' : job.status === 'completed' ? 'success' : 'info'">{{ job.summary.processing_stage && job.status === 'parsing' ? job.summary.processing_stage : importStatusLabel[job.status] ?? job.status }}</el-tag><el-button v-if="job.kind === 'product_processing' && ['pending', 'parsing', 'waiting_rate_limit'].includes(job.status)" :icon="X" circle size="small" title="取消商品处理" aria-label="取消商品处理" :loading="cancellingProcessingIds.has(job.id)" @click="cancelProcessing(job)" /><el-button v-if="job.kind === 'product_processing' && job.status === 'failed'" :icon="RotateCcw" circle size="small" title="重试商品处理" :disabled="editingLocked" @click="retryProcessing(job)" /><el-button :icon="Trash2" circle size="small" title="删除导入文件" :disabled="job.status === 'parsing'" @click="removeImport(job)" /></div></div>
+                  <p v-if="job.status === 'failed'">{{ job.error_message || '文件解析失败，请检查内容后重新上传' }}</p>
+                  <p v-else-if="job.status === 'cancelled'">{{ job.error_message || '商品处理已取消' }}</p>
+                  <template v-else-if="job.status === 'completed'">
+                    <p>识别 {{ job.summary.image_count ?? 0 }} 张图片；已填入 {{ job.summary.detected_fields?.length ?? 0 }} 个字段</p>
+                    <div v-if="job.summary.missing_fields?.length" class="missing-fields"><span>仍需填写</span><el-tag v-for="field in job.summary.missing_fields" :key="field" size="small" type="warning" effect="plain">{{ field }}</el-tag></div>
+                    <el-alert v-if="job.summary.vision?.same_subject === false" title="图片中识别到不同商品主体，请核对图片归属" type="warning" show-icon :closable="false" />
+                    <el-alert v-else-if="job.error_code || job.error_message || job.summary.vision?.warnings?.length" :title="job.error_message || job.summary.vision?.warnings?.join('；') || '解析已完成，部分识别结果仍需人工核对'" type="warning" show-icon :closable="false" />
+                  </template>
+                  <p v-else-if="job.kind === 'product_processing'">{{ processingProgressLabel(job) }}</p>
+                  <p v-else-if="importIsStalled(job)" class="error-text">等待超过 1 分钟，后台解析服务可能未运行或队列繁忙。可删除后重试，或检查 worker 服务。</p>
+                  <p v-else>文件已安全保存，后台正在提取文字、图片角色和商品主体。</p>
+                </div>
+              </article>
+            </div>
+          </section>
+        </div>
         <div v-if="products.length" class="review-layout">
-          <aside class="product-list">
+          <aside class="product-list" aria-label="商品列表">
             <div class="list-title"><span>商品</span><el-tag size="small" effect="plain">{{ products.length }}</el-tag></div>
-            <button v-for="(product, index) in products" :key="product.id" class="product-item" :class="{ active: product.id === store.selectedProductId }" :disabled="assetPending" @click="store.selectedProductId = product.id">
-              <span class="product-index">{{ index + 1 }}</span>
-              <span><strong>{{ product.spu.value || product.title.value || `未命名商品 ${index + 1}` }}</strong><small>{{ product.skus.length }} 个 SKU · {{ statusLabel[product.status] ?? product.status }}</small></span>
-            </button>
+            <div class="product-list-scroll" tabindex="0" aria-label="滚动商品列表">
+              <button v-for="(product, index) in products" :key="product.id" class="product-item" :class="{ active: product.id === store.selectedProductId }" :aria-current="product.id === store.selectedProductId ? 'true' : undefined" :title="String(product.spu.value || product.title.value || `未命名商品 ${index + 1}`)" :disabled="assetPending" @click="store.selectedProductId = product.id">
+                <span class="product-index">{{ index + 1 }}</span>
+                <span><strong>{{ product.spu.value || product.title.value || `未命名商品 ${index + 1}` }}</strong><small>{{ product.skus.length }} 个 SKU · {{ statusLabel[product.status] ?? product.status }}</small></span>
+              </button>
+            </div>
           </aside>
 
-          <main v-if="localDraft" class="editor">
+          <main v-if="localDraft" ref="editorRef" class="editor" tabindex="0" aria-label="商品表单">
             <el-alert v-if="conflictMessage" :title="conflictMessage" type="warning" show-icon :closable="false" />
             <section v-if="isMiaoshouForm" class="form-section">
               <div class="section-heading"><div><h2>妙手商品信息</h2><p>对应模板的商品ID、商品标题和商品属性；主图与详情图由六图流程自动填入。</p></div><el-tag effect="plain">17 列模板</el-tag></div>

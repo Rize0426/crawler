@@ -243,10 +243,19 @@ def collect_candidates(context: PipelineContext) -> StageResult:
                 elif search_audit.get("stop_reason") in {
                     "upstream_http_error", "upstream_error_page", "access_gate",
                     "consecutive_navigation_failures", "navigation_failed", "subprocess_time_budget_reached",
+                    "risk_cooldown_active", "browser_search_busy", "risk_guard_unavailable",
                 } or search_audit.get("returncode", 0) not in (0, 1):
                     pages = search_audit.get("page_audits") or []
                     status = next((page.get("http_status") for page in reversed(pages) if page.get("http_status")), None)
-                    detail = f"HTTP {status}" if status and status >= 400 else str(search_audit.get("stop_reason") or "子进程异常")
+                    reason = str(search_audit.get("stop_reason") or "子进程异常")
+                    if reason == "risk_cooldown_active":
+                        detail = f"访问验证冷却中，约 {search_audit.get('cooldown_seconds', 0)} 秒后重试"
+                    elif reason == "browser_search_busy":
+                        detail = "同一出口的 Amazon 搜索仍在进行，请稍后重试"
+                    elif reason == "risk_guard_unavailable":
+                        detail = "共享风控保护不可用，请检查 Redis"
+                    else:
+                        detail = f"HTTP {status}" if status and status >= 400 else reason
                     browser_failure = f"Amazon 浏览器候选采集不可用：{detail}，详见 browser_audits.json"
                 elif search_audit.get("returncode") == 1 and not search_audit.get("stop_reason"):
                     browser_failure = "Amazon 浏览器采集异常退出，详见 browser_audits.json"

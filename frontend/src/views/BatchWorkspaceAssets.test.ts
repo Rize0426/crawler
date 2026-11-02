@@ -4,7 +4,7 @@ import { flushPromises, shallowMount, type VueWrapper } from '@vue/test-utils'
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query'
 import { createPinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
-import { api, type BatchDetail, type GeneratedImageProduct, type ProductDraft } from '../api/client'
+import { api, type BatchDetail, type GeneratedImageProduct, type ImportRecord, type ProductDraft } from '../api/client'
 import { useWorkspaceStore } from '../stores/workspace'
 import BatchWorkspaceView from './BatchWorkspaceView.vue'
 
@@ -136,6 +136,100 @@ afterEach(() => {
   queryClient?.clear()
   vi.useRealTimers()
   vi.unstubAllGlobals()
+})
+
+const importRecord = (id: string, status = 'completed', summary: ImportRecord['summary'] = {}): ImportRecord => ({
+  id, status, summary, kind: 'product_processing', filename: `${id}.png`, created_at: '', updated_at: '',
+})
+
+describe('workspace navigation and import monitor', () => {
+  it('collapses completed imports by default and keeps their details and actions accessible', async () => {
+    vi.mocked(api.listImports).mockResolvedValue([importRecord('finished'), importRecord('cancelled', 'cancelled')])
+    await mountPage()
+    expect(wrapper.findAll('.import-job')).toHaveLength(0)
+    expect(wrapper.find('.import-monitor-summary').text()).toContain('2 项已结束')
+    const toggle = wrapper.find('.import-monitor-actions button')
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    await toggle.trigger('click')
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+    expect(wrapper.findAll('.import-job')).toHaveLength(2)
+    expect(wrapper.findAll('.import-job button[title="删除导入文件"]')).toHaveLength(2)
+    await toggle.trigger('click')
+    expect(wrapper.findAll('.import-job')).toHaveLength(0)
+  })
+
+  it('keeps active imports, failures, missing fields and subject warnings visible', async () => {
+    vi.mocked(api.listImports).mockResolvedValue([
+      importRecord('finished'),
+      importRecord('working', 'waiting_rate_limit'),
+      importRecord('failed', 'failed'),
+      importRecord('missing', 'completed', { missing_fields: ['商品长度'] }),
+      importRecord('mismatch', 'completed', { vision: { same_subject: false } }),
+    ])
+    await mountPage()
+    expect(wrapper.findAll('.import-job-title strong').map((node) => node.text())).toEqual([
+      'working.png', 'failed.png', 'missing.png', 'mismatch.png',
+    ])
+    expect(wrapper.find('.import-monitor-summary').text()).toContain('1 项解析中 · 1 项失败 · 2 项待核对 · 1 项已结束')
+    expect(wrapper.find('.missing-fields').text()).toContain('商品长度')
+    expect(wrapper.findAll('button').find((button) => button.text() === '确认并运行')!.attributes('disabled')).toBeDefined()
+  })
+
+  it('keeps low-confidence import warnings visible after parsing completes', async () => {
+    vi.mocked(api.listImports).mockResolvedValue([
+      importRecord('finished'),
+      { ...importRecord('review'), error_code: 'VISION_REVIEW_REQUIRED', error_message: '图片分类需要人工确认' },
+      importRecord('warning', 'completed', { vision: { warnings: ['主图分类置信度较低'] } }),
+    ])
+    await mountPage()
+    expect(wrapper.findAll('.import-job-title strong').map((node) => node.text())).toEqual(['review.png', 'warning.png'])
+    expect(wrapper.find('.import-monitor-summary').text()).toContain('2 项待核对 · 1 项已结束')
+  })
+
+  it('automatically collapses finished records when the last active import completes', async () => {
+    vi.mocked(api.listImports).mockResolvedValue([importRecord('finished'), importRecord('working', 'parsing')])
+    await mountPage()
+    await wrapper.find('.import-monitor-actions button').trigger('click')
+    expect(wrapper.findAll('.import-job')).toHaveLength(2)
+    queryClient.setQueryData(['imports', 'batch-1'], [importRecord('finished'), importRecord('working')])
+    await flushPromises()
+    expect(wrapper.findAll('.import-job')).toHaveLength(0)
+    expect(wrapper.find('.import-monitor-actions button').attributes('aria-expanded')).toBe('false')
+    expect(wrapper.findAll('button').find((button) => button.text() === '确认并运行')!.attributes('disabled')).toBeUndefined()
+  })
+
+  it('preserves manual expansion across polling and shows newly queued imports immediately', async () => {
+    vi.mocked(api.listImports).mockResolvedValue([importRecord('finished')])
+    await mountPage()
+    await wrapper.find('.import-monitor-actions button').trigger('click')
+    queryClient.setQueryData(['imports', 'batch-1'], [importRecord('finished')])
+    await flushPromises()
+    expect(wrapper.find('.import-job-title strong').text()).toBe('finished.png')
+    queryClient.setQueryData(['imports', 'batch-1'], [importRecord('finished'), importRecord('new', 'pending')])
+    await flushPromises()
+    expect(wrapper.findAll('.import-job-title strong').map((node) => node.text())).toEqual(['new.png'])
+    expect(wrapper.find('.import-monitor-actions button').attributes('aria-expanded')).toBe('false')
+  })
+
+  it('returns the form to the top only when switching products', async () => {
+    const second = product()
+    second.id = 'product-2'
+    second.spu.value = 'SPU-2'
+    server.products.push(second)
+    await mountPage()
+    const editor = wrapper.find<HTMLElement>('.editor')
+    const list = wrapper.find<HTMLElement>('.product-list-scroll')
+    editor.element.scrollTop = 420
+    list.element.scrollTop = 80
+    queryClient.setQueryData(['batch', 'batch-1'], copy(server))
+    await flushPromises()
+    expect(editor.element.scrollTop).toBe(420)
+    await wrapper.findAll('.product-item')[1].trigger('click')
+    await flushPromises()
+    expect(editor.element.scrollTop).toBe(0)
+    expect(list.element.scrollTop).toBe(80)
+    expect(wrapper.find('.product-item.active').attributes('aria-current')).toBe('true')
+  })
 })
 
 describe('live result updates', () => {

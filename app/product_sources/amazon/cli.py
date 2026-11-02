@@ -9,6 +9,7 @@ import sys
 from typing import Any
 
 from app.paths import ROOT
+from app.product_sources.amazon.risk_guard import AmazonSearchGuard
 from app.product_sources.contracts import (
     BROWSER_SEARCH_PAGES_PER_QUERY,
     BROWSER_SEARCH_QUERY_LIMIT,
@@ -57,19 +58,35 @@ def run_browser_collection(
     # Only checkpoints from this invocation may be recovered after a child timeout.
     products_path.unlink(missing_ok=True)
     issues_path.unlink(missing_ok=True)
-    try:
-        # Up to 60s for browser cold starts, then the existing search/detail work budget.
-        completed = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=180 if products_in is None else 150)
-        audit: dict[str, Any] = {
-            "returncode": completed.returncode,
-            "stdout": completed.stdout[-3000:],
-            "stderr": completed.stderr[-3000:],
-        }
-    except subprocess.TimeoutExpired:
-        audit = {"returncode": -1, "subprocess_timeout": True}
-    if issues_path.exists():
-        audit.update(json.loads(issues_path.read_text(encoding="utf-8-sig")))
-    if audit.get("subprocess_timeout"):
-        audit["stop_reason"] = "subprocess_time_budget_reached"
+    def run() -> dict[str, Any]:
+        try:
+            # Up to 60s for browser cold starts, then the existing search/detail work budget.
+            completed = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=180 if products_in is None else 150)
+            audit: dict[str, Any] = {
+                "returncode": completed.returncode,
+                "stdout": completed.stdout[-3000:],
+                "stderr": completed.stderr[-3000:],
+            }
+        except subprocess.TimeoutExpired:
+            audit = {"returncode": -1, "subprocess_timeout": True}
+        if issues_path.exists():
+            audit.update(json.loads(issues_path.read_text(encoding="utf-8-sig")))
+        if audit.get("subprocess_timeout"):
+            audit["stop_reason"] = "subprocess_time_budget_reached"
+        return audit
+
+    if products_in is None:
+        with AmazonSearchGuard() as guard:
+            if guard.stop_reason:
+                return [], {
+                    "returncode": 1, "stop_reason": guard.stop_reason,
+                    "attempted_page_count": 0, "page_audits": [],
+                    "cooldown_seconds": guard.cooldown_seconds,
+                }
+            audit = run()
+            audit["risk_guard"] = guard.status
+            guard.record(audit)
+    else:
+        audit = run()
     records = json.loads(products_path.read_text(encoding="utf-8-sig")) if products_path.exists() else []
     return records, audit

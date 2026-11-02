@@ -7,6 +7,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from app.product_sources.amazon import collector
 from app.product_sources.amazon import cli
+from app.product_sources.amazon.risk_guard import AmazonSearchGuard
 
 
 class AmazonBrowserStartupTests(TestCase):
@@ -136,7 +137,11 @@ class AmazonBrowserStartupTests(TestCase):
         from pathlib import Path
         from tempfile import TemporaryDirectory
 
-        with TemporaryDirectory() as directory, patch.object(cli.subprocess, "run") as run:
+        with TemporaryDirectory() as directory, patch.object(cli, "AmazonSearchGuard") as guard, patch.object(
+            cli.subprocess, "run",
+        ) as run:
+            guard.return_value.__enter__.return_value.stop_reason = ""
+            guard.return_value.__enter__.return_value.status = "active"
             run.return_value = Mock(returncode=0, stdout="", stderr="")
             cli.run_browser_collection(Path(directory), ["dog figurine"])
             self.assertEqual(run.call_args.kwargs["timeout"], 180)
@@ -144,3 +149,41 @@ class AmazonBrowserStartupTests(TestCase):
                 Path(directory), [], products_in=Path(directory) / "pool.json", details=1,
             )
             self.assertEqual(run.call_args.kwargs["timeout"], 150)
+
+    def test_search_cooldown_skips_browser_process(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as directory, patch.object(cli, "AmazonSearchGuard") as guard, patch.object(
+            cli.subprocess, "run",
+        ) as run:
+            guard.return_value.__enter__.return_value.stop_reason = "risk_cooldown_active"
+            guard.return_value.__enter__.return_value.cooldown_seconds = 700
+            records, audit = cli.run_browser_collection(Path(directory), ["dog"])
+        self.assertEqual(records, [])
+        self.assertEqual(audit["attempted_page_count"], 0)
+        self.assertEqual(audit["cooldown_seconds"], 700)
+        run.assert_not_called()
+
+    def test_access_gate_sets_shared_cooldown(self):
+        guard = AmazonSearchGuard()
+        guard.client = Mock()
+        guard.client.ttl.return_value = -2
+        audit = {"stop_reason": "access_gate", "page_audits": [{"http_status": 200}]}
+        guard.record(audit)
+        self.assertEqual(audit["risk_guard"], "cooldown_set")
+        guard.client.set.assert_called_once_with("crawler:amazon-search:cooldown", "1", ex=900)
+
+    def test_risk_guard_unavailable_does_not_start_search(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as directory, patch.object(cli, "AmazonSearchGuard") as guard, patch.object(
+            cli.subprocess, "run",
+        ) as run:
+            guard.return_value.__enter__.return_value.stop_reason = "risk_guard_unavailable"
+            guard.return_value.__enter__.return_value.cooldown_seconds = 0
+            records, audit = cli.run_browser_collection(Path(directory), ["dog"])
+        self.assertEqual(records, [])
+        self.assertEqual(audit["stop_reason"], "risk_guard_unavailable")
+        run.assert_not_called()
