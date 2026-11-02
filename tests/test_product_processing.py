@@ -60,6 +60,36 @@ def template_extraction():
 
 
 class ProductProcessingTests(TestCase):
+    def test_action_crop_is_source_linked_and_removed_when_original_is_removed(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = root / "original.jpg"
+            Image.new("RGB", (500, 500), "white").save(original)
+
+            def generate(_config, _prompt, output, _reference, **kwargs):
+                Image.new("RGB", (480, 480), "white").save(output)
+                return {"ok": True}
+
+            with patch("app.product_processing.extract_product", return_value={"facts": template_extraction()}), patch(
+                "app.product_processing.generate_product_main_image", side_effect=generate,
+            ):
+                draft = prepare_product([original], root / "prepared", {})
+            evidence = draft.form_data["_processing_action_reference"]
+            self.assertTrue(Path(evidence["path"]).is_file())
+            context = context_from_product(draft, root / "output", template_key="douyin-miaoshou-v1", image_text_language="zh-CN")
+            self.assertEqual(context.action_reference_images, [Path(evidence["path"])])
+            self.assertIn("前爪随之转动", context.action_reference_facts)
+            draft.assets = [asset for asset in draft.assets if str(asset.id) != evidence["original_asset_id"]]
+            context = context_from_product(draft, root / "output", template_key="douyin-miaoshou-v1", image_text_language="zh-CN")
+            self.assertEqual(context.action_reference_images, [])
+
+    def test_import_save_strips_processing_action_marker(self):
+        db = Mock()
+        draft = ProductDraft(form_data={"_processing_action_reference": {"source": "product_processing"}})
+        with patch("app.api.service.sync_product_children"):
+            actors._save_product(db, uuid4(), draft)
+        self.assertNotIn("_processing_action_reference", draft.form_data)
+
     def test_template_blocks_override_inferred_name_and_function(self):
         payload = {
             **template_extraction(), "product_name": "小狗食物容器",

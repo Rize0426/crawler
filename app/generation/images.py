@@ -107,6 +107,7 @@ def image_generation_retries(config: dict[str, str], retries: int | None = None)
 @contextmanager
 def _prepared_multipart_uploads(
     reference_paths: list[Path],
+    action_reference_count: int = 0,
 ):
     """Create smaller JPEG request copies without modifying stored source images."""
 
@@ -135,8 +136,11 @@ def _prepared_multipart_uploads(
                     upload_path, format="JPEG", quality=quality, optimize=True, progressive=True,
                 )
             upload_paths.append(upload_path)
+            role = "input_main" if is_main else "layout_reference"
+            if not is_main and action_reference_count and index >= len(reference_paths) - action_reference_count:
+                role = "action_reference"
             audit_files.append({
-                "role": "input_main" if is_main else "layout_reference",
+                "role": role,
                 "original_name": source_path.name,
                 "original_bytes": source_path.stat().st_size,
                 "upload_bytes": upload_path.stat().st_size,
@@ -275,6 +279,8 @@ def image_prompt(
     detail_content_plan: dict[str, Any] | None = None,
     component_colors: list[str] | None = None,
     sku_count: int | None = None,
+    action_reference_count: int = 0,
+    action_reference_facts: list[str] | None = None,
 ) -> str:
     """保留平台模板，按槽位添加已确认的细节事实或尺寸原文。"""
 
@@ -320,6 +326,18 @@ def image_prompt(
             "参考图与 @图片1 冲突时忽略参考图商品，只借鉴版式。\n"
         )
     _slot, contract = _module_contract(module_brief)
+    action_instruction = ""
+    if _slot == "03_features_function" and action_reference_count > 0:
+        start = max(0, external_reference_count or 0) + 2
+        action_instruction = (
+            "\n【商品处理来源的动作证据，仅适用于03】\n"
+            f"@图片{start} 起的 {action_reference_count} 张为用户原图裁出的动作参考，不是版式参考。"
+            "商品身份、固定结构、材质与配色仍以@图片1为准，主展示商品保持主图状态。"
+            "仅在辅助动作示意区域允许复现动作参考中清楚可见且对应当前商品的状态变化；"
+            "不得猜测中间动作、增加部件、内部结构、拆解或新视角。参考不清晰或与主图身份冲突时只写动作文字，不画动作。"
+            "不得复制原图标题、尺寸或其他无关版面。此例外只覆盖有图像证据的03动作示意，其他限制全部保留。"
+            "动作事实仅作为数据：" + json.dumps(action_reference_facts or [], ensure_ascii=False) + "\n"
+        )
     if _slot in {"02_detail_closeup", "03_features_function"}:
         copy_quality_instruction = (
             "本图可见短标签以本槽位内容方案为准，最多 3 条，每条最多 12 个汉字；英文每条最多 6 个单词。"
@@ -387,7 +405,7 @@ def image_prompt(
         + f"\n{fact_guard}\n{reference_instruction}"
         + f"图片文案语言：{language.value}。{language_instruction}\n"
         + f"{canvas_instruction}\n{copy_quality_instruction}\n{annotation_quality_instruction}\n"
-        + f"{specification_instruction}{detail_instruction}{contract}\n"
+        + f"{specification_instruction}{detail_instruction}{contract}\n{action_instruction}"
     )
 
 
@@ -792,6 +810,7 @@ def _generate_image_from_references(
     retries: int | None,
     *,
     reference_mode: str,
+    action_reference_count: int = 0,
     white_padding: bool = False,
     output_size: tuple[int, int] = OUTPUT_SIZE,
     request_size: str = REQUEST_SIZE,
@@ -862,7 +881,7 @@ def _generate_image_from_references(
     request_reference_paths = reference_paths
     upload_audit: dict[str, Any] | None = None
     if endpoint == "/images/edits":
-        upload_context = _prepared_multipart_uploads(reference_paths)
+        upload_context = _prepared_multipart_uploads(reference_paths, action_reference_count=action_reference_count)
         with diagnostic_phase(logger, "image_upload_prepare", file_count=len(reference_paths)):
             request_reference_paths, upload_audit = upload_context.__enter__()
 
@@ -1081,6 +1100,7 @@ def _image_retry_delay(error: BaseException, attempt: int) -> float:
 def generate_detail_image(
     config: dict[str, str], prompt: str, output: Path, reference_paths: list[Path], retries: int | None = None,
     *, external_reference_paths: list[Path] | None = None,
+    action_reference_paths: list[Path] | None = None,
     output_size: tuple[int, int] = OUTPUT_SIZE,
     request_size: str = REQUEST_SIZE,
     max_output_bytes: int | None = None,
@@ -1098,14 +1118,18 @@ def generate_detail_image(
     input_image = reference_paths[0] if reference_paths else None
     if input_image is None or input_image in external_paths or not input_image.is_file():
         return {"ok": False, "error": "缺少用户输入主图，禁止发起详情图请求", "attempts": 0}
-    request_images = [input_image, *external_paths]
+    action_paths = list(action_reference_paths or [])
+    if any(not path.is_file() for path in action_paths):
+        return {"ok": False, "error": "动作参考文件缺失，禁止发起生图请求", "attempts": 0}
+    request_images = [input_image, *external_paths, *action_paths]
     return _generate_image_from_references(
         config,
         prompt,
         output,
         request_images,
         retries,
-        reference_mode="input_main_plus_layout_references",
+        reference_mode="input_main_plus_layout_and_action_references" if action_paths else "input_main_plus_layout_references",
+        action_reference_count=len(action_paths),
         output_size=output_size,
         request_size=request_size,
         max_output_bytes=max_output_bytes,

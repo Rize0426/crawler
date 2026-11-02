@@ -22,6 +22,7 @@ vi.mock('../api/client', () => ({ api: {
   uploadProductAssets: vi.fn(), deleteProductAsset: vi.fn(),
   listArtifacts: vi.fn(), listBlockers: vi.fn(), listGeneratedImages: vi.fn(),
   retryGeneratedImage: vi.fn(), refreshBatchExport: vi.fn(),
+  getXiaohongshuExport: vi.fn(), saveXiaohongshuSettings: vi.fn(),
   approveGeneratedSubjectReview: vi.fn(),
   validateBatch: vi.fn(), confirmProduct: vi.fn(), runBatch: vi.fn(),
 } }))
@@ -111,6 +112,13 @@ beforeEach(() => {
   vi.mocked(api.listArtifacts).mockResolvedValue([])
   vi.mocked(api.listBlockers).mockResolvedValue([])
   vi.mocked(api.listGeneratedImages).mockResolvedValue({ products: [] })
+  vi.mocked(api.getXiaohongshuExport).mockResolvedValue({
+    status: 'pending', ready_count: 0, packages: [], issues: [], settings: {
+      brand: '奇思', category: '家居饰品 > 摆件类 > 桌面摆件', freight_template: '偏远不包邮不可寄',
+      logistics_plan: '自制物流模板（萝岗万达）', size: 'XL', return_policy: '支持', weight_grams: 1000,
+    },
+  })
+  vi.mocked(api.saveXiaohongshuSettings).mockImplementation(async (_id, settings) => copy(settings))
   vi.mocked(api.retryGeneratedImage).mockResolvedValue({ message: 'Queued' })
   vi.mocked(api.approveGeneratedSubjectReview).mockResolvedValue({ message: 'Approved' })
   confirm.mockResolvedValue(undefined)
@@ -143,6 +151,83 @@ const importRecord = (id: string, status = 'completed', summary: ImportRecord['s
 })
 
 describe('workspace navigation and import monitor', () => {
+  it('offers combined re-export for historical Miaoshou batches without a package', async () => {
+    server.template_key = 'douyin-miaoshou-v1'
+    server.status = 'completed'
+    server.products[0].status = 'completed'
+    vi.mocked(api.refreshBatchExport).mockResolvedValue({ message: 'Exported' })
+    await mountPage()
+    useWorkspaceStore().activeTab = 'results'
+    await flushPromises()
+    expect(wrapper.find('.result-actions').text()).toContain('下载抖音妙手 XLSX')
+    expect(wrapper.find('.result-actions').text()).not.toContain('重新生成最新 XLSX')
+    expect(wrapper.find('.result-actions').text()).not.toContain('下载小红书妙手 ZIP')
+    const refresh = wrapper.findAll('button').find((button) => button.text() === '重新导出抖音与小红书')!
+    expect(refresh.attributes('disabled')).toBeUndefined()
+    await refresh.trigger('click')
+    await flushPromises()
+    expect(api.refreshBatchExport).toHaveBeenCalledWith('batch-1')
+  })
+
+  it('offers direct downloads for current Xiaohongshu packages and hides stale packages', async () => {
+    server.template_key = 'douyin-miaoshou-v1'
+    await mountPage()
+    useWorkspaceStore().activeTab = 'results'
+    await flushPromises()
+    queryClient.setQueryData(['artifacts', 'batch-1'], [
+      { id: 'zip-1', kind: 'xiaohongshu_package_001', filename: 'package-001.zip' },
+      { id: 'zip-2', kind: 'xiaohongshu_package_002', filename: 'package-002.zip' },
+    ])
+    const current = { ...await api.getXiaohongshuExport('batch-1'), status: 'ready', packages: [
+      { filename: 'package-001.zip', product_count: 1, sku_count: 1, bytes: 100 },
+      { filename: 'package-002.zip', product_count: 1, sku_count: 1, bytes: 100 },
+    ] }
+    queryClient.setQueryData(['xiaohongshu-export', 'batch-1'], current)
+    await flushPromises()
+    const links = wrapper.findAll('.result-actions a').filter((link) => link.text().includes('下载小红书妙手 ZIP'))
+    expect(links.map((link) => link.attributes('href'))).toEqual([
+      '/api/v1/artifacts/zip-1/download', '/api/v1/artifacts/zip-2/download',
+    ])
+    queryClient.setQueryData(['xiaohongshu-export', 'batch-1'], { ...current, status: 'stale', packages: [] })
+    await flushPromises()
+    expect(wrapper.find('.result-actions').text()).not.toContain('下载小红书妙手 ZIP')
+  })
+
+  it('saves Xiaohongshu public settings after batch creation and preserves unsaved changes on refetch', async () => {
+    server.template_key = 'douyin-miaoshou-v1'
+    server.image_text_language = 'zh-CN'
+    server.status = 'completed'
+    server.products[0].status = 'completed'
+    await mountPage()
+    useWorkspaceStore().activeTab = 'results'
+    await flushPromises()
+    expect(wrapper.find('[data-label="缺省库存"]').exists()).toBe(false)
+    expect(wrapper.find<HTMLInputElement>('[data-label="尺码"] input').element.value).toBe('XL')
+    await wrapper.find('[data-label="尺码"] input').setValue('均码')
+    await queryClient.invalidateQueries({ queryKey: ['xiaohongshu-export', 'batch-1'] })
+    await flushPromises()
+    expect(wrapper.find<HTMLInputElement>('[data-label="尺码"] input').element.value).toBe('均码')
+    await wrapper.findAll('button').find((button) => button.text() === '保存公共信息')!.trigger('click')
+    await flushPromises()
+    expect(api.saveXiaohongshuSettings).toHaveBeenCalledWith('batch-1', expect.objectContaining({ size: '均码' }))
+    expect(api.refreshBatchExport).not.toHaveBeenCalled()
+  })
+
+  it('keeps Xiaohongshu category independent and clearing restores inheritance', async () => {
+    server.template_key = 'douyin-miaoshou-v1'
+    server.products[0].category_id.value = '12345'
+    await mountPage()
+    await wrapper.find('[data-label="小红书类目"] input').setValue('家居 > 摆件')
+    await wrapper.findAll('button').find((button) => button.text() === '保存草稿')!.trigger('click')
+    await flushPromises()
+    expect(server.products[0].form_data.xiaohongshu).toEqual({ category: '家居 > 摆件' })
+    expect(server.products[0].category_id.value).toBe('12345')
+    await wrapper.find('[data-label="小红书类目"] input').setValue('')
+    await wrapper.findAll('button').find((button) => button.text() === '保存草稿')!.trigger('click')
+    await flushPromises()
+    expect(server.products[0].form_data.xiaohongshu).toEqual({})
+  })
+
   it('collapses completed imports by default and keeps their details and actions accessible', async () => {
     vi.mocked(api.listImports).mockResolvedValue([importRecord('finished'), importRecord('cancelled', 'cancelled')])
     await mountPage()
@@ -293,7 +378,7 @@ async function selectImage(sectionIndex = 2) {
 describe('template result displays', () => {
   it.each([
     { template: 'amazon-us-v1', count: 4, strategy: 'amazon-detail-four-v1', label: '下载 Amazon 批量导入 XLSX' },
-    { template: 'douyin-miaoshou-v1', count: 6, strategy: 'zh-cn-six-v1', label: '下载妙手 XLSX' },
+    { template: 'douyin-miaoshou-v1', count: 6, strategy: 'zh-cn-six-v1', label: '下载抖音妙手 XLSX' },
   ])('renders $template results even when template metadata is unavailable', async ({ template, count, strategy, label }) => {
     server.template_key = template
     server.products[0].title.value = 'A long product title with dimensions and material information'

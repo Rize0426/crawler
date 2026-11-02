@@ -56,6 +56,7 @@ def create_product(batch_id: UUID, draft: ProductDraft, db: Db, user_id: User) -
     if count >= get_settings().max_batch_products:
         raise HTTPException(status_code=422, detail="单批最多 20 个商品")
     draft.batch_id = batch_id
+    draft.form_data.pop("_processing_action_reference", None)
     record = ProductRecord(
         id=draft.id, batch_id=batch_id, version=draft.version, status=draft.status.value,
         spu=draft.spu.value, draft=draft.model_dump(mode="json"),
@@ -143,6 +144,11 @@ def patch_product(product_id: UUID, payload: ProductPatch, db: Db, user_id: User
 
     record = _editable_product(db, product_id, user_id, payload.version)
     draft = payload.draft.model_copy(deep=True)
+    # Source provenance and action evidence are server-owned, never form-editable.
+    action_reference = record.draft.get("form_data", {}).get("_processing_action_reference")
+    draft.form_data.pop("_processing_action_reference", None)
+    if action_reference:
+        draft.form_data["_processing_action_reference"] = action_reference
     # A client cannot disable automatic pricing by removing the processing marker.
     if record.draft.get("form_data", {}).get("product_processing_profile") == "miaoshou-v1":
         draft.form_data["product_processing_profile"] = "miaoshou-v1"

@@ -177,6 +177,7 @@ def _preferred_listing_text_path(paths: list[Path]) -> Path | None:
 
 def _save_product(
     db, batch_id: UUID, draft: ProductDraft, *, input_hash: str | None = None,
+    processing_source: bool = False,
 ) -> ProductRecord:
     """Persist one product per batch/import content, including on message replay."""
 
@@ -190,6 +191,8 @@ def _save_product(
         if existing is not None:
             return existing
     draft.batch_id = batch_id
+    if not processing_source:
+        draft.form_data.pop("_processing_action_reference", None)
     record = ProductRecord(
         id=draft.id, batch_id=batch_id, version=draft.version, status=draft.status.value,
         spu=draft.spu.value, draft=draft.model_dump(mode="json"), input_hash=input_hash,
@@ -328,7 +331,7 @@ def _prepare_uploaded_product_impl(db, record: ImportRecord, source: Path, conte
     if record is None or record.status != "parsing":
         raise ImageGenerationCancelled("商品处理已取消")
     input_hash = hashlib.sha256(f"product_processing:{content_sha256}".encode()).hexdigest()
-    product = _save_product(db, record.batch_id, draft, input_hash=input_hash)
+    product = _save_product(db, record.batch_id, draft, input_hash=input_hash, processing_source=True)
     required = _import_summary_required_fields(draft, batch.template_key)
     record.summary = {
         **(record.summary or {}), "product_ids": [str(product.id)],
@@ -862,6 +865,45 @@ def _finish_cancelled_stage(db, step, attempt_record) -> None:
     db.commit()
 
 
+def _export_xiaohongshu_artifacts(db, batch, drafts, asset_records, extra_issues):
+    """A secondary export must not change the processing or Douyin result."""
+    from app.export.xiaohongshu import (
+        REPORT_NAME, export_xiaohongshu, local_generated_assets, settings_for_batch,
+    )
+
+    output = get_settings().storage_root / "batches" / str(batch.id) / "artifacts" / "xiaohongshu"
+    try:
+        report = export_xiaohongshu(
+            drafts, {key: local_generated_assets(records) for key, records in asset_records.items()},
+            output, settings_for_batch(batch), extra_issues=extra_issues,
+        )
+    except Exception:
+        import logging
+
+        logging.getLogger(__name__).exception("Xiaohongshu export failed for batch %s", batch.id)
+        report = {"status": "failed", "packages": [], "ready_count": 0,
+                  "issues": [{"product_id": None, "messages": ["小红书打包失败，请重新导出或查看服务日志"]}]}
+        save_json(output / REPORT_NAME, report)
+    specs = [("xiaohongshu_report", output / REPORT_NAME, "application/json")]
+    specs.extend((f"xiaohongshu_package_{index:03d}", Path(item["path"]), "application/zip")
+                 for index, item in enumerate(report["packages"], start=1))
+    kinds = {kind for kind, _, _ in specs}
+    db.execute(delete(ArtifactRecord).where(
+        ArtifactRecord.batch_id == batch.id, ArtifactRecord.kind.like("xiaohongshu_%"),
+        ArtifactRecord.kind.not_in(kinds),
+    ))
+    for kind, path, mime in specs:
+        record = db.scalar(select(ArtifactRecord).where(ArtifactRecord.batch_id == batch.id, ArtifactRecord.kind == kind))
+        if record is None:
+            record = ArtifactRecord(batch_id=batch.id, kind=kind)
+            db.add(record)
+        record.storage_path = str(path.resolve())
+        record.filename = path.name
+        record.mime_type = mime
+        record.sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+    return report
+
+
 def _export_finished_batch(db, batch: BatchRecord) -> set[str] | None:
     """所有商品进入终态后按模板幂等生成发布产物。"""
 
@@ -878,9 +920,11 @@ def _export_finished_batch(db, batch: BatchRecord) -> set[str] | None:
         return None
     drafts = [ProductDraft.model_validate(item.draft) for item in products]
     assets_by_product: dict[str, VerifiedAssetUrls] = {}
+    asset_records: dict[str, list[AssetRecord]] = {}
     for product in products:
         records = db.scalars(select(AssetRecord).where(AssetRecord.product_id == product.id).order_by(AssetRecord.position)).all()
         assets_by_product[str(product.id)] = _verified_asset_urls(records)
+        asset_records[str(product.id)] = records
     image_tasks = db.scalars(select(ImageGenerationTaskRecord).where(
         ImageGenerationTaskRecord.product_id.in_([item.id for item in products]),
     )).all()
@@ -957,6 +1001,24 @@ def _export_finished_batch(db, batch: BatchRecord) -> set[str] | None:
         ))
 
     if is_miaoshou:
+        try:
+            # A savepoint isolates secondary packaging/DB failures from the Douyin export.
+            with db.begin_nested():
+                _export_xiaohongshu_artifacts(db, batch, drafts, asset_records, subject_review_issues)
+                db.flush()
+        except Exception:
+            import logging
+
+            logging.getLogger(__name__).exception("Secondary Xiaohongshu export failed for batch %s", batch.id)
+            try:
+                from app.export.xiaohongshu import REPORT_NAME
+
+                save_json(output_dir / "xiaohongshu" / REPORT_NAME, {
+                    "status": "failed", "packages": [], "ready_count": 0,
+                    "issues": [{"product_id": None, "messages": ["小红书产物发布失败，请重新导出或查看服务日志"]}],
+                })
+            except OSError:
+                logging.getLogger(__name__).exception("Cannot publish Xiaohongshu failure report for batch %s", batch.id)
         return blocked_product_ids
 
     # Amazon 单商品文件沿用相同校验逻辑，每个文件包含该商品全部 SKU。
@@ -1056,6 +1118,11 @@ def finalize_batch_if_terminal(db, batch_id: UUID) -> bool:
             item.status = ProductStatus.COMPLETED_WITH_BLOCKERS.value
             draft = ProductDraft.model_validate(item.draft)
             draft.status = ProductStatus.COMPLETED_WITH_BLOCKERS
+            item.draft = draft.model_dump(mode="json")
+        elif item.status == ProductStatus.COMPLETED_WITH_BLOCKERS.value and item.id not in blocked_uuid_ids:
+            item.status = ProductStatus.COMPLETED.value
+            draft = ProductDraft.model_validate(item.draft)
+            draft.status = ProductStatus.COMPLETED
             item.draft = draft.model_dump(mode="json")
     batch.status = (
         BatchStatus.CANCELLED.value if _batch_cancelled(batch)
@@ -1902,6 +1969,8 @@ def review_product_generated_subjects(step_id: str, dispatch_token: str) -> None
                 generated_images=generated, reference_images=reference_images,
                 config=load_dotenv(Path(__file__).resolve().parents[2] / ".env"),
                 destination=audit_path,
+                action_reference_images=context.action_reference_images,
+                action_reference_facts=context.action_reference_facts,
             )
             audit["review_round"] = review_round
             audit["subject_retry_counts"] = {

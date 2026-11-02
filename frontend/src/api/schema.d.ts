@@ -402,6 +402,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/batches/{batch_id}/xiaohongshu-export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Xiaohongshu Export */
+        get: operations["get_xiaohongshu_export_api_v1_batches__batch_id__xiaohongshu_export_get"];
+        /** Save Xiaohongshu Export */
+        put: operations["save_xiaohongshu_export_api_v1_batches__batch_id__xiaohongshu_export_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/batches/{batch_id}/result.xlsx": {
         parameters: {
             query?: never;
@@ -1631,6 +1649,47 @@ export interface components {
             /** Issues */
             issues: components["schemas"]["ValidationIssue"][];
         };
+        /**
+         * XiaohongshuSettings
+         * @description Editable sample defaults, copied into each batch on first save.
+         */
+        XiaohongshuSettings: {
+            /**
+             * Brand
+             * @default 奇思
+             */
+            brand: string;
+            /**
+             * Category
+             * @default 家居饰品 > 摆件类 > 桌面摆件
+             */
+            category: string;
+            /**
+             * Freight Template
+             * @default 偏远不包邮不可寄
+             */
+            freight_template: string;
+            /**
+             * Logistics Plan
+             * @default 自制物流模板（萝岗万达）
+             */
+            logistics_plan: string;
+            /**
+             * Size
+             * @default XL
+             */
+            size: string;
+            /**
+             * Return Policy
+             * @default 支持
+             */
+            return_policy: string;
+            /**
+             * Weight Grams
+             * @default 1000
+             */
+            weight_grams: number | null;
+        };
     };
     responses: never;
     parameters: never;
@@ -2528,6 +2587,78 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_xiaohongshu_export_api_v1_batches__batch_id__xiaohongshu_export_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-user-id"?: string | null;
+            };
+            path: {
+                batch_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    save_xiaohongshu_export_api_v1_batches__batch_id__xiaohongshu_export_put: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-user-id"?: string | null;
+            };
+            path: {
+                batch_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["XiaohongshuSettings"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["XiaohongshuSettings"];
                 };
             };
             /** @description Validation Error */

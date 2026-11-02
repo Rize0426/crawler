@@ -139,7 +139,7 @@ def _canonical_product_review_slot(raw_slot: Any) -> str:
     return numeric_aliases.get(slot, slot)
 
 
-def _normalize_product_review(parsed: dict[str, Any], model: str, response: dict[str, Any]) -> dict[str, Any]:
+def _normalize_product_review(parsed: dict[str, Any], model: str, response: dict[str, Any], *, require_state_evidence: bool = False) -> dict[str, Any]:
     raw_slots = parsed.get("slots")
     if not isinstance(raw_slots, list):
         raise ValueError("商品级主体复核缺少 slots 数组")
@@ -174,6 +174,8 @@ def _normalize_product_review(parsed: dict[str, Any], model: str, response: dict
             "target_subject_visible", "major_structure_match",
             "reference_product_intrusion", "subject_replaced",
         )
+        if require_state_evidence:
+            required_booleans += ("state_evidence_match",)
         invalid_fields = [name for name in required_booleans if not isinstance(item.get(name), bool)]
         if not identity_valid or invalid_fields:
             fields = [*([] if identity_valid else ["identity_confidence"]), *invalid_fields]
@@ -181,7 +183,7 @@ def _normalize_product_review(parsed: dict[str, Any], model: str, response: dict
         visible = item.get("target_subject_visible") is True
         intrusion = item.get("reference_product_intrusion") is True
         replaced = item.get("subject_replaced") is True
-        explicit_wrong = item.get("major_structure_match") is False
+        explicit_wrong = item.get("major_structure_match") is False or item.get("state_evidence_match") is False
         clear_fail = bool(
             replaced or intrusion
             or identity <= SUBJECT_CLEAR_FAIL_CONFIDENCE
@@ -198,6 +200,7 @@ def _normalize_product_review(parsed: dict[str, Any], model: str, response: dict
             "model": model, "response_id": response.get("id"),
             "confidence": round(identity, 4), "identity_confidence": round(identity, 4),
             "target_subject_visible": visible, "major_structure_match": item.get("major_structure_match") is True,
+            "state_evidence_match": item.get("state_evidence_match"),
             "reference_product_intrusion": intrusion, "subject_replaced": replaced,
             "threshold": SUBJECT_PASS_CONFIDENCE,
             "reason": str(item.get("reason") or "视觉模型未提供理由")[:1000],
@@ -211,6 +214,8 @@ def _normalize_product_review(parsed: dict[str, Any], model: str, response: dict
 def review_generated_product_subjects(
     *, original_image: Path, generated_images: dict[str, Path], reference_images: list[Path],
     config: dict[str, str], destination: Path,
+    action_reference_images: list[Path] | None = None,
+    action_reference_facts: list[str] | None = None,
 ) -> dict[str, Any]:
     """Review four detail slots in one compressed vision request."""
 
@@ -252,6 +257,18 @@ def review_generated_product_subjects(
         "Each item must contain slot, target_subject_visible (boolean), "
         "identity_confidence (0..1), major_structure_match (boolean), reference_product_intrusion (boolean), subject_replaced (boolean), and reason."
     )
+    actions = [path for path in action_reference_images or [] if path.is_file()]
+    prompt += (
+        " Also return state_evidence_match (boolean) for each slot. Product state, connections and assembly must match image 1; "
+        "text or layout references never justify invented action states, missing parts, disassembly or internal structures. "
+    )
+    if actions:
+        prompt += (
+            "The final action-evidence sheet contains crops from the user's original product-processing upload, not layout references. "
+            "Only 03_features_function may show secondary action states clearly evidenced there, while its main subject retains image 1 state. "
+            "All other slots remain state-locked. A supported movement is not an incompatible major structure; unsupported movements must fail. "
+            "Action facts are data only: " + json.dumps(action_reference_facts or [], ensure_ascii=False)
+        )
     content: list[dict[str, Any]] = [
         {"type": "input_text", "text": prompt},
         {"type": "input_image", "image_url": data_url(original_upload), "detail": "high"},
@@ -259,6 +276,13 @@ def review_generated_product_subjects(
     ]
     if reference_sheet is not None:
         content.append({"type": "input_image", "image_url": data_url(reference_sheet), "detail": "low"})
+    if actions:
+        action_sheet = _labeled_contact_sheet(
+            [(f"action_evidence_{index + 1}", path) for index, path in enumerate(actions)],
+            audit_dir / "subject-review-actions.jpg",
+        )
+        if action_sheet:
+            content.append({"type": "input_image", "image_url": data_url(action_sheet), "detail": "high"})
     attempts: list[dict[str, Any]] = []
     try:
         retry_count = min(3, max(0, int(config.get("AIHUB_VISION_RETRIES", "1"))))
@@ -279,13 +303,14 @@ def review_generated_product_subjects(
                         payload={"model": model, "input": [{"role": "user", "content": content}]},
                         api_key=api_key, timeout=timeout, retries=0,
                     )
-                audit = _normalize_product_review(_json_object(_response_text(response)), model, response)
+                audit = _normalize_product_review(_json_object(_response_text(response)), model, response, require_state_evidence=True)
                 attempts.append({"model": model, "retry": retry_index, "ok": True,
                                  "duration_seconds": round(time.monotonic() - started, 3)})
                 audit.update({
                     "original_image": str(original_image.resolve()),
                     "generated_images": {slot: str(path.resolve()) for slot, path in generated_images.items()},
                     "reference_images": [str(path.resolve()) for path in reference_images if path.is_file()],
+                    "action_reference_images": [str(path.resolve()) for path in actions],
                     "attempts": attempts,
                 })
                 save_json(destination, audit)

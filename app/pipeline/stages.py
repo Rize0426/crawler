@@ -40,6 +40,7 @@ def idempotency_key(context: PipelineContext, step: StepName) -> str:
         context.import_mapping_path,
         *context.seed_images,
         *context.reference_images,
+        *context.action_reference_images,
     ]
     payload = {
         "product_id": str(context.product_id),
@@ -560,6 +561,8 @@ def generate_images(context: PipelineContext) -> StageResult:
             "request_images": [str(path.resolve()) for path in references],
             "reference_role": "layout_only" if requires_references else "input_main_only",
             "references": [str(path.resolve()) for path in reference_paths],
+            "action_references_by_slot": {"03_features_function": [str(path.resolve()) for path in current.action_reference_images]},
+            "action_policy": "processing-action-03-v1" if current.action_reference_images else "main-state-locked",
             "product_source": route.source.value,
             "image_text_language": current.image_text_language.value,
         })
@@ -624,6 +627,11 @@ def generate_images(context: PipelineContext) -> StageResult:
                     models={key: value for key, value in config.items()
                             if key in {"AIHUB_IMAGE_MODEL", "AIHUB_IMAGE_FALLBACK_MODEL", "AIHUB_TEXT_MODEL", "AIHUB_IMAGE_QUALITY"}},
                 )
+                if slot == "03_features_function" and current.action_reference_images:
+                    payload["action_evidence"] = {
+                        "images": [_file_fingerprint(path) for path in current.action_reference_images],
+                        "facts": current.action_reference_facts, "policy": "processing-action-03-v1",
+                    }
             return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
         def finish_slot(result: dict[str, Any], slot: str, input_key: str) -> None:
@@ -765,11 +773,14 @@ def generate_images(context: PipelineContext) -> StageResult:
                     offline=current.service_options.offline or current.service_options.skip_images,
                     cancel_check=current.cancel_check,
                 )
+            slot_references = external_reference_paths[:1] if current.subject_retry_strategy else external_reference_paths
             prompt = image_prompt(
                 module, product_copy, template, current.image_text_language,
-                external_reference_count=len(external_reference_paths),
+                external_reference_count=len(slot_references),
                 component_colors=facts.get("component_colors"),
                 sku_count=facts.get("sku_count"),
+                action_reference_count=len(current.action_reference_images) if slot == "03_features_function" else 0,
+                action_reference_facts=current.action_reference_facts if slot == "03_features_function" else [],
                 **specification_options,
                 **detail_options_for_slot,
             )
@@ -782,22 +793,25 @@ def generate_images(context: PipelineContext) -> StageResult:
             if current.service_options.skip_images or current.service_options.offline:
                 result = {"ok": False, "skipped": True, "error": "按运行配置跳过生图"}
             else:
-                generation_references = list(external_reference_paths)
+                generation_references = list(slot_references)
                 generation_prompt = prompt
                 if current.subject_retry_strategy:
-                    generation_references = generation_references[:1]
                     generation_prompt += (
                         "\n【主体复核失败后的统一重生成约束】\n"
                         "上一张图片因商品主体身份不可信而被拒绝。@图片1 是唯一商品主体，只能保留其品类、轮廓、结构、部件、颜色、连接及组装状态。"
                         "参考图只用于版式、留白和文字区域；不得复制、替换、融合或补画参考商品。可以改变背景与排版，不得改变商品身份。\n"
                     )
+                    if slot == "03_features_function" and current.action_reference_images:
+                        generation_prompt += "\n仅保留前述03动作证据例外：主商品锁定主图状态，辅助示意只复现用户动作参考中明确可见的状态。\n"
                     (prompt_dir / f"{module['slot']}{retry_suffix}.subject-retry.txt").write_text(
                         generation_prompt, encoding="utf-8",
                     )
-                generation_inputs = [*current.seed_images[:1], *generation_references]
+                action_paths = current.action_reference_images if slot == "03_features_function" else []
+                generation_inputs = [*current.seed_images[:1], *generation_references, *action_paths]
                 result = generate_detail_image(
                     config, generation_prompt, output_path, generation_inputs,
                     external_reference_paths=generation_references,
+                    action_reference_paths=action_paths,
                     request_idempotency_key=request_key,
                     progress_callback=lambda snapshot, slot=slot, completed=len(results): slot_progress(snapshot, slot, completed),
                     cancel_check=current.cancel_check,

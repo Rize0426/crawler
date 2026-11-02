@@ -32,7 +32,7 @@ import {
   type UploadInstance,
 } from 'element-plus'
 import { AlertCircle, ArrowLeft, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Clipboard, Download, Eye, FileCheck2, LoaderCircle, Play, Plus, RotateCcw, Save, Trash2, Upload, X } from 'lucide-vue-next'
-import { api, type ArtifactPreview, type GeneratedImage, type GeneratedImageProduct, type ImportRecord, type ProductDraft } from '../api/client'
+import { api, type ArtifactPreview, type GeneratedImage, type GeneratedImageProduct, type ImportRecord, type ProductDraft, type XiaohongshuSettings } from '../api/client'
 import { useWorkspaceStore } from '../stores/workspace'
 import { confirmMissingMainImageFields } from '../utils/mainImageFields'
 
@@ -145,6 +145,41 @@ const templateRules = computed(() => selectedTemplate.value?.rules_summary ?? '�
 const templateKey = computed(() => batch.data.value?.template_key ?? '')
 const isMiaoshouForm = computed(() => templateKey.value === 'douyin-miaoshou-v1')
 const isAmazonForm = computed(() => templateKey.value === 'amazon-us-v1')
+const xiaohongshuExport = useQuery({
+  queryKey: computed(() => ['xiaohongshu-export', batchId.value]),
+  queryFn: () => api.getXiaohongshuExport(batchId.value),
+  enabled: computed(() => hasBatchId.value && isMiaoshouForm.value && store.activeTab === 'results'),
+})
+const xiaohongshuSettings = ref<XiaohongshuSettings | null>(null)
+const xiaohongshuDirty = ref(false)
+const savingXiaohongshu = ref(false)
+watch(batchId, () => { xiaohongshuSettings.value = null; xiaohongshuDirty.value = false })
+watch(() => xiaohongshuExport.data.value, (value) => {
+  if (value && !xiaohongshuDirty.value) xiaohongshuSettings.value = { ...value.settings }
+})
+const xiaohongshuStatus = computed(() => ({ pending: '尚未导出', stale: '数据已更新，待重新导出', ready: '可下载', partial: '部分商品可下载', blocked: '存在阻塞', failed: '打包失败' })[xiaohongshuExport.data.value?.status ?? 'pending'])
+const visibleArtifacts = computed(() => (artifacts.data.value ?? []).filter((artifact) => (
+  !artifact.kind.startsWith('xiaohongshu_package_')
+  || xiaohongshuExport.data.value?.packages.some((item) => item.filename === artifact.filename)
+)))
+const xiaohongshuPackages = computed(() => visibleArtifacts.value.filter((artifact) => (
+  artifact.kind.startsWith('xiaohongshu_package_')
+)))
+function xiaohongshuOverride(key: string) {
+  return computed({
+    get: () => String((localDraft.value?.form_data.xiaohongshu as Record<string, unknown> | undefined)?.[key] ?? ''),
+    set: (value: string) => {
+      if (!localDraft.value) return
+      const overrides = { ...(localDraft.value.form_data.xiaohongshu as Record<string, unknown> ?? {}) }
+      if (value.trim()) overrides[key] = value.trim()
+      else delete overrides[key]
+      localDraft.value.form_data.xiaohongshu = overrides
+    },
+  })
+}
+const xiaohongshuCategory = xiaohongshuOverride('category')
+const xiaohongshuSize = xiaohongshuOverride('size')
+const xiaohongshuBrand = xiaohongshuOverride('brand')
 const automaticPricing = computed(() => localDraft.value?.form_data.product_processing_profile === 'miaoshou-v1')
 const pricingDimensions = computed(() => [
   localDraft.value?.product_length.value,
@@ -216,7 +251,7 @@ const productDisplayName = (productId?: string | null) => {
 const productSpu = (productId: string) => String(productById.value.get(productId)?.spu.value || '未填写 SPU')
 const productBlockerCount = (productId: string) => (
   blockers.data.value ?? []
-).filter((item) => item.product_id === productId).length
+).filter((item) => item.product_id === productId).reduce((count, item) => count + (item.issue_count ?? 1), 0)
 const productStatus = (productId: string) => productById.value.get(productId)?.status ?? 'draft'
 const stageSnapshot = (product: unknown) => (product as { stage_snapshot?: ProductDraft['stage_snapshot'] }).stage_snapshot || {}
 const stageProgressLabel = (product: unknown) => {
@@ -454,7 +489,9 @@ const save = useMutation({
   },
   onSuccess: async (product) => {
     localDraft.value = cloneDraft(product)
-    await queryClient.invalidateQueries({ queryKey: ['batch', batchId.value] })
+    await Promise.all(['batch', 'xiaohongshu-export', 'artifacts', 'blockers'].map((key) => (
+      queryClient.invalidateQueries({ queryKey: [key, batchId.value] })
+    )))
     ElMessage.success('草稿已保存')
   },
   onError: (error: Error & { status?: number }) => {
@@ -844,7 +881,7 @@ async function confirmAndRun() {
 async function refreshResults() {
   const id = batchId.value
   if (!id.trim()) return
-  await Promise.all(['generated-images', 'artifacts', 'blockers'].map((key) => (
+  await Promise.all(['generated-images', 'artifacts', 'blockers', 'xiaohongshu-export'].map((key) => (
     queryClient.invalidateQueries({ queryKey: [key, id] })
   )))
 }
@@ -956,17 +993,40 @@ async function approveGeneratedSubjectReview(productId: string) {
 async function refreshLatestExport() {
   refreshingExport.value = true
   try {
+    if (isMiaoshouForm.value && xiaohongshuDirty.value) await saveXiaohongshuSettings()
     await api.refreshBatchExport(batchId.value)
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['artifacts', batchId.value] }),
       queryClient.invalidateQueries({ queryKey: ['blockers', batchId.value] }),
       queryClient.invalidateQueries({ queryKey: ['batch', batchId.value] }),
+      queryClient.invalidateQueries({ queryKey: ['xiaohongshu-export', batchId.value] }),
     ])
-    ElMessage.success('最新 XLSX 已生成')
+    ElMessage.success(isMiaoshouForm.value ? '抖音 XLSX 和小红书压缩包已刷新' : '最新 XLSX 已生成')
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '刷新 XLSX 失败')
   } finally {
     refreshingExport.value = false
+  }
+}
+
+async function saveXiaohongshuSettings() {
+  if (!xiaohongshuSettings.value) return
+  savingXiaohongshu.value = true
+  try {
+    await api.saveXiaohongshuSettings(batchId.value, xiaohongshuSettings.value)
+    xiaohongshuDirty.value = false
+    await xiaohongshuExport.refetch()
+  } finally {
+    savingXiaohongshu.value = false
+  }
+}
+
+async function saveXiaohongshuOnly() {
+  try {
+    await saveXiaohongshuSettings()
+    ElMessage.success('小红书公共信息已保存，重新导出后生效')
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '保存失败')
   }
 }
 
@@ -1068,6 +1128,9 @@ onBeforeUnmount(() => {
                 <el-form-item label="商品高度（mm）"><el-input-number v-model="localDraft.product_height.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.product_height)" /></el-form-item>
                 <el-form-item label="尺寸明细（04 图）" class="form-field-wide"><el-input v-model="dimensionDetails" type="textarea" :rows="5" /></el-form-item>
                 <el-form-item label="商品属性" class="form-field-wide"><el-input v-model="miaoshouAttributes" type="textarea" :rows="3" maxlength="1000" show-word-limit placeholder="可填写材质、功能、适用场景等已确认事实；选填" /><small class="field-source">写入模板 Q 列；请勿填写未经确认的品牌、材质或认证</small></el-form-item>
+                <el-form-item label="小红书类目"><el-input v-model="xiaohongshuCategory" placeholder="留空继承批次小红书类目" clearable /></el-form-item>
+                <el-form-item label="小红书品牌"><el-input v-model="xiaohongshuBrand" placeholder="留空继承批次品牌" clearable /></el-form-item>
+                <el-form-item label="小红书尺码"><el-input v-model="xiaohongshuSize" placeholder="留空继承批次尺码" clearable /></el-form-item>
               </el-form>
             </section>
 
@@ -1185,12 +1248,26 @@ onBeforeUnmount(() => {
         <div class="metric-strip">
           <div><span>商品/SPU</span><strong>{{ products.length }}</strong></div>
           <div><span>SKU 行</span><strong>{{ batch.data.value?.sku_count ?? 0 }}</strong></div>
-          <div><span>阻塞项</span><strong>{{ blockers.data.value?.length ?? 0 }}</strong></div>
+          <div><span>有问题的商品/批次</span><strong>{{ blockers.data.value?.length ?? 0 }}</strong></div>
         </div>
         <section class="result-actions">
-          <a v-if="isMiaoshouForm || isAmazonForm" class="el-button el-button--primary" :href="`/api/v1/batches/${batchId}/result.xlsx`"><Download :size="16" />{{ isMiaoshouForm ? '下载妙手 XLSX' : '下载 Amazon 批量导入 XLSX' }}</a>
+          <a v-if="isMiaoshouForm || isAmazonForm" class="el-button el-button--primary" :href="`/api/v1/batches/${batchId}/result.xlsx`"><Download :size="16" />{{ isMiaoshouForm ? '下载抖音妙手 XLSX' : '下载 Amazon 批量导入 XLSX' }}</a>
           <a v-if="isMiaoshouForm || isAmazonForm" class="el-button" :href="`/api/v1/batches/${batchId}/validated-result.xlsx`"><FileCheck2 :size="16" />下载仅通过校验的数据</a>
-          <el-button v-if="isMiaoshouForm || isAmazonForm" :icon="FileCheck2" :loading="refreshingExport" :disabled="!canRefreshExport" @click="refreshLatestExport">重新生成最新 XLSX</el-button>
+          <el-button v-if="isMiaoshouForm || isAmazonForm" :icon="FileCheck2" :loading="refreshingExport" :disabled="!canRefreshExport" @click="refreshLatestExport">{{ isMiaoshouForm ? '重新导出抖音与小红书' : '重新生成最新 XLSX' }}</el-button>
+          <template v-if="isMiaoshouForm"><a v-for="(item, index) in xiaohongshuPackages" :key="item.id" class="el-button el-button--primary" :href="`/api/v1/artifacts/${item.id}/download`"><Download :size="16" />下载小红书妙手 ZIP{{ xiaohongshuPackages.length > 1 ? `（${index + 1}）` : '' }}</a></template>
+        </section>
+        <section v-if="isMiaoshouForm" class="form-section">
+          <div class="section-heading xiaohongshu-heading"><h2>小红书妙手导出</h2><el-tag effect="plain">{{ xiaohongshuStatus }} · {{ xiaohongshuExport.data.value?.ready_count ?? 0 }} 个商品</el-tag></div>
+          <el-form v-if="xiaohongshuSettings" label-position="top" class="form-grid" @input="xiaohongshuDirty = true" @change="xiaohongshuDirty = true">
+            <el-form-item label="品牌"><el-input v-model="xiaohongshuSettings.brand" maxlength="200" /></el-form-item>
+            <el-form-item label="小红书类目"><el-input v-model="xiaohongshuSettings.category" maxlength="500" /></el-form-item>
+            <el-form-item label="尺码"><el-input v-model="xiaohongshuSettings.size" maxlength="80" /></el-form-item>
+            <el-form-item label="运费模板"><el-input v-model="xiaohongshuSettings.freight_template" maxlength="200" /></el-form-item>
+            <el-form-item label="物流方案"><el-input v-model="xiaohongshuSettings.logistics_plan" maxlength="200" /></el-form-item>
+            <el-form-item label="重量（g）"><el-input-number v-model="xiaohongshuSettings.weight_grams" :min="1" controls-position="right" @change="xiaohongshuDirty = true" /></el-form-item>
+            <el-form-item label="七天无理由退货"><el-select v-model="xiaohongshuSettings.return_policy" @change="xiaohongshuDirty = true"><el-option label="支持" value="支持" /><el-option label="不支持" value="不支持" /></el-select></el-form-item>
+          </el-form>
+          <div class="table-actions"><el-button :icon="Save" :loading="savingXiaohongshu" :disabled="!xiaohongshuSettings || !xiaohongshuDirty" @click="saveXiaohongshuOnly">保存公共信息</el-button></div>
         </section>
         <section class="batch-image-results">
           <el-collapse v-model="expandedResultProducts">
@@ -1231,15 +1308,13 @@ onBeforeUnmount(() => {
         <el-table v-if="blockers.data.value?.length" :data="blockers.data.value" class="data-table blocker-table">
           <el-table-column label="商品" min-width="180"><template #default="scope">{{ productDisplayName(scope.row.product_id) }}</template></el-table-column>
           <el-table-column prop="message" label="阻塞原因" min-width="260" />
-          <el-table-column prop="sku" label="SKU" min-width="130" />
-          <el-table-column prop="field" label="字段" min-width="140" />
-          <el-table-column prop="excel_row" label="Excel 行" width="100" />
+          <el-table-column label="详细位置" min-width="170"><template #default="scope"><details v-if="scope.row.issues?.length"><summary>{{ scope.row.issue_count ?? scope.row.issues.length }} 个问题</summary><p v-for="(issue, index) in scope.row.issues" :key="index">{{ [issue.sku, issue.field, issue.excel_row ? `Excel ${issue.excel_row} 行` : '', issue.message].filter(Boolean).join(' · ') }}</p></details></template></el-table-column>
         </el-table>
-        <el-table :data="artifacts.data.value ?? []" class="data-table" empty-text="流水线完成后将在这里显示产物">
+        <el-table :data="visibleArtifacts" class="data-table" empty-text="流水线完成后将在这里显示产物">
           <el-table-column prop="filename" label="文件" min-width="260" />
           <el-table-column label="商品" min-width="180"><template #default="scope">{{ productDisplayName(scope.row.product_id) }}</template></el-table-column>
-          <el-table-column label="类型" min-width="180"><template #default="scope">{{ scope.row.kind === 'batch_full_draft' ? resultFileLabel : artifactKindLabel[scope.row.kind] ?? '流水线产物' }}</template></el-table-column>
-          <el-table-column width="110" align="right"><template #default="scope"><div class="table-actions"><el-button :icon="Eye" circle title="在线预览" @click="openArtifactPreview(asArtifact(scope.row))" /><el-button :icon="Download" circle title="下载" tag="a" :href="`/api/v1/artifacts/${scope.row.id}/download`" /></div></template></el-table-column>
+          <el-table-column label="类型" min-width="180"><template #default="scope">{{ scope.row.kind === 'batch_full_draft' ? resultFileLabel : scope.row.kind.startsWith('xiaohongshu_package_') ? '小红书妙手导入 ZIP' : scope.row.kind === 'xiaohongshu_report' ? '小红书导出报告' : artifactKindLabel[scope.row.kind] ?? '流水线产物' }}</template></el-table-column>
+          <el-table-column width="110" align="right"><template #default="scope"><div class="table-actions"><el-button v-if="!scope.row.filename.endsWith('.zip')" :icon="Eye" circle title="在线预览" @click="openArtifactPreview(asArtifact(scope.row))" /><el-button :icon="Download" circle title="下载" tag="a" :href="`/api/v1/artifacts/${scope.row.id}/download`" /></div></template></el-table-column>
         </el-table>
       </el-tab-pane>
     </el-tabs>

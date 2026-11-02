@@ -12,8 +12,57 @@ from app.api.route_support import (
     _utc_now,
 )
 from app.api.batch_workflow_routes import retry_product
+from app.export.xiaohongshu import XiaohongshuSettings
 
 router = APIRouter(prefix="/api/v1")
+
+
+def _xiaohongshu_inputs(db, batch):
+    from app.export.xiaohongshu import export_fingerprint, local_generated_assets, settings_for_batch
+
+    records = db.scalars(select(ProductRecord).where(ProductRecord.batch_id == batch.id)
+                         .order_by(ProductRecord.created_at, ProductRecord.id)).all()
+    drafts = [ProductDraft.model_validate(record.draft) for record in records]
+    assets = {str(record.id): local_generated_assets(db.scalars(
+        select(AssetRecord).where(AssetRecord.product_id == record.id).order_by(AssetRecord.position),
+    ).all()) for record in records}
+    settings = settings_for_batch(batch)
+    return settings, export_fingerprint(drafts, assets, settings)
+
+
+def _xiaohongshu_report(batch):
+    from app.export.xiaohongshu import REPORT_NAME
+
+    path = get_settings().storage_root / "batches" / str(batch.id) / "artifacts" / "xiaohongshu" / REPORT_NAME
+    try:
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    except (OSError, ValueError):
+        return {}
+
+
+@router.get("/batches/{batch_id}/xiaohongshu-export")
+def get_xiaohongshu_export(batch_id: UUID, db: Db, user_id: User) -> dict:
+    batch = _owned_batch(db, batch_id, user_id)
+    if batch.template_key != "douyin-miaoshou-v1":
+        raise HTTPException(status_code=404, detail="当前批次不提供小红书导出")
+    settings, fingerprint = _xiaohongshu_inputs(db, batch)
+    report = _xiaohongshu_report(batch)
+    stale = bool(report and report.get("status") != "failed" and report.get("fingerprint") != fingerprint)
+    return {"settings": settings.model_dump(), "status": "stale" if stale else report.get("status", "pending"),
+            "ready_count": 0 if stale else report.get("ready_count", 0), "issues": [] if stale else report.get("issues", []),
+            "packages": [{key: value for key, value in item.items() if key != "path"}
+                         for item in report.get("packages", [])] if not stale else []}
+
+
+@router.put("/batches/{batch_id}/xiaohongshu-export", response_model=XiaohongshuSettings)
+def save_xiaohongshu_export(batch_id: UUID, payload: XiaohongshuSettings, db: Db, user_id: User):
+    batch = _owned_batch(db, batch_id, user_id, for_update=True)
+    if batch.template_key != "douyin-miaoshou-v1":
+        raise HTTPException(status_code=404, detail="当前批次不提供小红书导出")
+    raw = getattr(batch, "export_settings", None)
+    batch.export_settings = {**(raw if isinstance(raw, dict) else {}), "xiaohongshu": payload.model_dump()}
+    db.commit()
+    return payload
 
 
 @router.get("/batches/{batch_id}/result.xlsx")
@@ -47,7 +96,7 @@ def refresh_batch_export(batch_id: UUID, db: Db, user_id: User) -> MessageRespon
         raise HTTPException(status_code=404, detail="当前模板不生成 Excel")
     finalize_batch_if_terminal(db, batch_id)
     db.commit()
-    return MessageResponse(message="已按当前图片与商品数据重新生成最新 XLSX")
+    return MessageResponse(message="已按当前图片与商品数据刷新导出产物")
 
 
 @router.get("/artifacts/{artifact_id}/download")
@@ -59,6 +108,12 @@ def download_artifact(artifact_id: UUID, db: Db, user_id: User) -> FileResponse:
         batch = _owned_batch(db, record.batch_id, user_id)
         if not _artifact_matches_template(record, batch.template_key):
             raise HTTPException(status_code=404, detail="当前模板不提供该产物")
+        if record.kind.startswith("xiaohongshu_package_"):
+            _, fingerprint = _xiaohongshu_inputs(db, batch)
+            report = _xiaohongshu_report(batch)
+            current_paths = {item["path"] for item in report.get("packages", [])}
+            if report.get("fingerprint") != fingerprint or record.storage_path not in current_paths:
+                raise HTTPException(status_code=409, detail="小红书数据已更新，请重新导出后下载")
     path = Path(record.storage_path).resolve()
     storage = get_settings().storage_root.resolve()
     try:
@@ -252,13 +307,14 @@ def _batch_artifact_response(db: Session, batch_id: UUID, kind: str, user_id: st
 def list_artifacts(batch_id: UUID, db: Db, user_id: User) -> list[dict[str, object]]:
     batch = _owned_batch(db, batch_id, user_id)
     kinds = (
-        {"batch_full_draft", "batch_import_ready"}
+        {"batch_full_draft", "batch_import_ready", "xiaohongshu_report"}
         if batch.template_key == "douyin-miaoshou-v1"
         else {"batch_full_draft", "optimized_copy"}
     )
     records = db.scalars(select(ArtifactRecord).where(
         ArtifactRecord.batch_id == batch_id,
-        ArtifactRecord.kind.in_(kinds),
+        (ArtifactRecord.kind.in_(kinds) | ArtifactRecord.kind.like("xiaohongshu_package_%"))
+        if batch.template_key == "douyin-miaoshou-v1" else ArtifactRecord.kind.in_(kinds),
     )).all()
     return [
         {"id": item.id, "kind": item.kind, "filename": item.filename, "product_id": item.product_id}
@@ -268,6 +324,10 @@ def list_artifacts(batch_id: UUID, db: Db, user_id: User) -> list[dict[str, obje
 
 def _artifact_matches_template(record: ArtifactRecord, template_key: str) -> bool:
     if template_key == "douyin-miaoshou-v1":
+        if record.kind.startswith("xiaohongshu_package_"):
+            return Path(record.filename).suffix.lower() == Path(record.storage_path).suffix.lower() == ".zip"
+        if record.kind == "xiaohongshu_report":
+            return Path(record.filename).suffix.lower() == Path(record.storage_path).suffix.lower() == ".json"
         return (
             record.kind in {"batch_full_draft", "batch_import_ready"}
             and Path(record.filename).suffix.lower() == ".xlsx"
@@ -348,16 +408,36 @@ def download_optimized_copy(product_id: UUID, db: Db, user_id: User) -> FileResp
 
 @router.get("/batches/{batch_id}/blockers")
 def list_batch_blockers(batch_id: UUID, db: Db, user_id: User) -> list[dict[str, object]]:
-    _owned_batch(db, batch_id, user_id)
+    batch = _owned_batch(db, batch_id, user_id)
     records = db.scalars(select(ValidationIssueRecord).where(
         ValidationIssueRecord.batch_id == batch_id,
         ValidationIssueRecord.level == "error",
     ).order_by(ValidationIssueRecord.excel_row, ValidationIssueRecord.created_at)).all()
-    return [{
-        "id": item.id, "code": item.code, "message": item.message,
-        "product_id": item.product_id, "sku": item.sku, "field": item.field,
-        "excel_row": item.excel_row,
-    } for item in records]
+    grouped = {}
+    for item in records:
+        key = str(item.product_id or "batch")
+        row = grouped.setdefault(key, {"id": key, "product_id": item.product_id, "issues": [], "messages": []})
+        message = f"抖音：{item.message}" if batch.template_key == "douyin-miaoshou-v1" else item.message
+        if message not in row["messages"]:
+            row["messages"].append(message)
+        detail = {"code": item.code, "message": item.message, "sku": item.sku,
+                  "field": item.field, "excel_row": item.excel_row}
+        if detail not in row["issues"]:
+            row["issues"].append(detail)
+    if batch.template_key == "douyin-miaoshou-v1":
+        report = _xiaohongshu_report(batch)
+        _, fingerprint = _xiaohongshu_inputs(db, batch)
+        for item in report.get("issues", []) if report.get("fingerprint") == fingerprint or report.get("status") == "failed" else []:
+            key = str(item.get("product_id") or "batch")
+            row = grouped.setdefault(key, {"id": key, "product_id": item.get("product_id"), "issues": [], "messages": []})
+            for message in item["messages"]:
+                text = f"小红书：{message}"
+                if text not in row["messages"]:
+                    row["messages"].append(text)
+                    row["issues"].append({"code": "XIAOHONGSHU_EXPORT", "message": text, "sku": None, "field": None, "excel_row": None})
+    return [{**row, "code": "PRODUCT_BLOCKERS", "message": "；".join(row["messages"]),
+             "issue_count": len(row["messages"]), "sku": None, "field": None, "excel_row": None}
+            for row in grouped.values()]
 
 
 @router.get("/batches/{batch_id}/generated-images", response_model=GeneratedImagesResponse)

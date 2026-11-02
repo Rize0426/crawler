@@ -472,5 +472,23 @@ def _prepare_product(paths: list[Path], folder: Path, config: dict[str, str], pr
         draft.assets = [image_asset(white, AssetRole.MAIN)] + [
             image_asset(path, AssetRole.DETAIL, i + 1) for i, path in enumerate(paths)
         ]
+    # Preserve visual action evidence separately from the subject and layout references.
+    if facts.action_story is not None and facts.action_story.image_index < len(paths):
+        story = facts.action_story
+        original = paths[story.image_index]
+        source_asset = next((asset for asset in draft.assets if Path(asset.path).resolve() == original.resolve()), None)
+        if source_asset is not None:
+            action_path = folder / "action-reference.jpg"
+            with Image.open(original) as source:
+                source = ImageOps.exif_transpose(source).convert("RGB")
+                w, h = source.size
+                left, top, right, bottom = story.bbox
+                source.crop((int(left * w), int(top * h), math.ceil(right * w), math.ceil(bottom * h))).save(action_path, quality=97)
+            draft.form_data["_processing_action_reference"] = {
+                "source": PROCESSING_KIND, "path": str(action_path.resolve()),
+                "sha256": hashlib.sha256(action_path.read_bytes()).hexdigest(),
+                "original_asset_id": str(source_asset.id), "original_sha256": source_asset.sha256,
+                "facts": [step.fact for step in story.steps],
+            }
     save_json(draft_path, draft.model_dump(mode="json"))
     return draft

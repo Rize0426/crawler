@@ -19,6 +19,73 @@ from app.vision.generated_subject import (
 
 
 class GeneratedSubjectReviewTests(unittest.TestCase):
+    def test_action_reference_enters_only_03_and_retains_roles_on_retry(self):
+        for slot in ("01_lifestyle_atmosphere", "02_detail_closeup", "03_features_function", "04_dimensions_specs"):
+            for retry in (False, True):
+                with self.subTest(slot=slot, retry=retry), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    context, _main, references = self._context(root, slot=slot, subject_retry_strategy=retry)
+                    action = root / "action.jpg"
+                    Image.new("RGB", (80, 80), "red").save(action)
+                    context.action_reference_images = [action]
+                    context.action_reference_facts = ["按下按键"]
+                    with patch("app.config.load_dotenv", return_value={}), patch(
+                        "app.vision.reference_service.ensure_generation_references", side_effect=self._reference_selector(references),
+                    ), patch("app.generation.images.generate_detail_image", return_value={"ok": True}) as generate:
+                        generate_images(context)
+                    actions = generate.call_args.kwargs["action_reference_paths"]
+                    self.assertEqual(actions, [action] if slot == "03_features_function" else [])
+                    if actions:
+                        count = len(generate.call_args.kwargs["external_reference_paths"])
+                        self.assertIn(f"@图片{count + 2} 起", generate.call_args.args[1])
+
+    def test_detail_transport_does_not_drop_action_image(self):
+        from app.generation.images import generate_detail_image
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = [root / name for name in ("main.jpg", "layout.jpg", "action.jpg")]
+            for path in paths:
+                Image.new("RGB", (80, 80), "white").save(path)
+            with patch("app.generation.images._generate_image_from_references", return_value={"ok": True}) as generate:
+                generate_detail_image({}, "prompt", root / "out.jpg", paths,
+                                      external_reference_paths=paths[1:2], action_reference_paths=paths[2:])
+            self.assertEqual(generate.call_args.args[3], paths)
+            self.assertEqual(generate.call_args.kwargs["action_reference_count"], 1)
+
+    def test_explicit_unsupported_state_fails_review(self):
+        payload = {"slots": [{"slot": slot, "target_subject_visible": True, "identity_confidence": .99,
+                              "major_structure_match": True, "reference_product_intrusion": False,
+                              "subject_replaced": False, "state_evidence_match": slot != "03_features_function"}
+                             for slot in DETAIL_SUBJECT_SLOTS]}
+        review = _normalize_product_review(payload, "vision", {})
+        self.assertEqual(review["slots"]["03_features_function"]["decision"], "fail")
+
+    def test_product_review_receives_separate_action_evidence_and_rejects_missing_state_check(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            main, action = root / "main.jpg", root / "action.jpg"
+            for path in (main, action):
+                Image.new("RGB", (80, 80), "white").save(path)
+            payload = {"slots": [{"slot": slot, "target_subject_visible": True, "identity_confidence": .99,
+                                  "major_structure_match": True, "reference_product_intrusion": False,
+                                  "subject_replaced": False, "state_evidence_match": True}
+                                 for slot in DETAIL_SUBJECT_SLOTS]}
+            with patch("app.vision.generated_subject.image_api_connection", return_value=("https://vision.test/v1", "key")), patch(
+                "app.vision.generated_subject.vision_description_models", return_value=("vision",)), patch(
+                "app.vision.generated_subject.http_json", return_value={"output_text": json.dumps(payload)}) as request:
+                audit = review_generated_product_subjects(
+                    original_image=main, generated_images={slot: main for slot in DETAIL_SUBJECT_SLOTS}, reference_images=[],
+                    config={}, destination=root / "audit.json", action_reference_images=[action], action_reference_facts=["按下按钮"],
+                )
+            content = request.call_args.kwargs["payload"]["input"][0]["content"]
+            self.assertEqual(len(content), 4)
+            self.assertIn("Only 03_features_function", content[0]["text"])
+            self.assertEqual(audit["action_reference_images"], [str(action.resolve())])
+            del payload["slots"][0]["state_evidence_match"]
+            with self.assertRaisesRegex(ValueError, "state_evidence_match"):
+                _normalize_product_review(payload, "vision", {}, require_state_evidence=True)
+
     def _context(
         self, root: Path, *, slot: str = "03_features_function", force: bool = False,
         subject_retry_strategy: bool = False,
@@ -184,7 +251,7 @@ class GeneratedSubjectReviewTests(unittest.TestCase):
             valid = {"slots": [{
                 "slot": slot, "target_subject_visible": True, "identity_confidence": 0.9,
                 "major_structure_match": True, "reference_product_intrusion": False,
-                "subject_replaced": False, "reason": "same product",
+                "subject_replaced": False, "state_evidence_match": True, "reason": "same product",
             } for slot in DETAIL_SUBJECT_SLOTS]}
             responses = [
                 {"id": "broken", "output_text": "{}"},
@@ -217,7 +284,7 @@ class GeneratedSubjectReviewTests(unittest.TestCase):
             model_payload = {"slots": [
                 {"slot": slot, "target_subject_visible": True, "identity_confidence": 0.9,
                  "major_structure_match": True, "reference_product_intrusion": False,
-                 "subject_replaced": False, "reason": "same product"}
+                 "subject_replaced": False, "state_evidence_match": True, "reason": "same product"}
                 for slot in DETAIL_SUBJECT_SLOTS
             ]}
             with patch("app.vision.generated_subject.image_api_connection", return_value=("https://vision.test/v1", "key")), patch(

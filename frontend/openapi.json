@@ -1584,6 +1584,128 @@
         }
       }
     },
+    "/api/v1/batches/{batch_id}/xiaohongshu-export": {
+      "get": {
+        "summary": "Get Xiaohongshu Export",
+        "operationId": "get_xiaohongshu_export_api_v1_batches__batch_id__xiaohongshu_export_get",
+        "parameters": [
+          {
+            "name": "batch_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Batch Id"
+            }
+          },
+          {
+            "name": "x-user-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Xiaohongshu Export Api V1 Batches  Batch Id  Xiaohongshu Export Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Save Xiaohongshu Export",
+        "operationId": "save_xiaohongshu_export_api_v1_batches__batch_id__xiaohongshu_export_put",
+        "parameters": [
+          {
+            "name": "batch_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Batch Id"
+            }
+          },
+          {
+            "name": "x-user-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/XiaohongshuSettings"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/XiaohongshuSettings"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/batches/{batch_id}/result.xlsx": {
       "get": {
         "summary": "Download Batch Result",
@@ -4743,6 +4865,63 @@
           "issues"
         ],
         "title": "ValidationResponse"
+      },
+      "XiaohongshuSettings": {
+        "properties": {
+          "brand": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Brand",
+            "default": "奇思"
+          },
+          "category": {
+            "type": "string",
+            "maxLength": 500,
+            "title": "Category",
+            "default": "家居饰品 > 摆件类 > 桌面摆件"
+          },
+          "freight_template": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Freight Template",
+            "default": "偏远不包邮不可寄"
+          },
+          "logistics_plan": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Logistics Plan",
+            "default": "自制物流模板（萝岗万达）"
+          },
+          "size": {
+            "type": "string",
+            "maxLength": 80,
+            "title": "Size",
+            "default": "XL"
+          },
+          "return_policy": {
+            "type": "string",
+            "pattern": "^(支持|不支持)?$",
+            "title": "Return Policy",
+            "default": "支持"
+          },
+          "weight_grams": {
+            "anyOf": [
+              {
+                "type": "number",
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Weight Grams",
+            "default": 1000
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "XiaohongshuSettings",
+        "description": "Editable sample defaults, copied into each batch on first save."
       }
     }
   }

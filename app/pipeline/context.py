@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Callable
@@ -88,6 +89,8 @@ class PipelineContext(BaseModel):
     seed_images: list[Path]
     input_assets: list[PipelineAssetRef] = Field(default_factory=list)
     reference_images: list[Path] = Field(default_factory=list)
+    action_reference_images: list[Path] = Field(default_factory=list)
+    action_reference_facts: list[str] = Field(default_factory=list)
     product_facts_path: Path
     product_draft_path: Path | None = None
     import_template_path: Path
@@ -150,6 +153,20 @@ def context_from_product(
     input_dir = output_dir / "inputs"
     input_dir.mkdir(parents=True, exist_ok=True)
     form_data = draft.form_data if isinstance(draft.form_data, dict) else {}
+    action_images: list[Path] = []
+    action_facts: list[str] = []
+    evidence = form_data.get("_processing_action_reference")
+    if template_key == "douyin-miaoshou-v1" and isinstance(evidence, dict) and evidence.get("source") == "product_processing":
+        original = next((asset for asset in draft.assets if asset.valid
+                         and str(asset.id) == evidence.get("original_asset_id")
+                         and asset.origin == "product_processing"
+                         and asset.sha256 == evidence.get("original_sha256")), None)
+        path = Path(str(evidence.get("path") or ""))
+        if (original and Path(original.path).is_file() and path.is_file()
+                and hashlib.sha256(Path(original.path).read_bytes()).hexdigest() == evidence.get("original_sha256")
+                and hashlib.sha256(path.read_bytes()).hexdigest() == evidence.get("sha256")):
+            action_images = [path]
+            action_facts = [str(value) for value in evidence.get("facts", []) if str(value).strip()]
 
     def source_text(*keys: str) -> str:
         return next((str(form_data.get(key)).strip() for key in keys if form_data.get(key) not in (None, "", [])), "")
@@ -267,6 +284,7 @@ def context_from_product(
         "specification_copy": specification_copy,
         "dimension_details": dimension_details,
         "detail_facts": detail_facts,
+        "action_reference": {"policy": "processing-action-03-v1", "sha256": evidence.get("sha256"), "facts": action_facts} if action_images else None,
         "component_colors": draft.component_colors,
         **({
             "main_image_template": {
@@ -347,6 +365,7 @@ def context_from_product(
     return PipelineContext(
         product_id=draft.id, seed_listing_path=seed_path, asset_guide_path=ASSET_GUIDE,
         seed_images=seed_images, input_assets=input_assets, reference_images=reference_images,
+        action_reference_images=action_images, action_reference_facts=action_facts,
         product_facts_path=facts_path, product_draft_path=draft_path,
         import_template_path=platform_template.template_path,
         import_mapping_path=platform_template.mapping_path, image_prompt_path=image_prompt_path(language, source),

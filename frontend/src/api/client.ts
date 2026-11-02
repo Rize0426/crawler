@@ -83,6 +83,25 @@ export interface BatchBlocker {
   sku?: string | null
   field?: string | null
   excel_row?: number | null
+  messages?: string[]
+  issue_count?: number
+  issues?: Array<{ code: string; message: string; sku?: string | null; field?: string | null; excel_row?: number | null }>
+}
+export interface XiaohongshuSettings {
+  brand: string
+  category: string
+  freight_template: string
+  logistics_plan: string
+  size: string
+  return_policy: string
+  weight_grams: number | null
+}
+export interface XiaohongshuExport {
+  settings: XiaohongshuSettings
+  status: 'pending' | 'stale' | 'ready' | 'partial' | 'blocked' | 'failed'
+  ready_count: number
+  issues: Array<{ product_id?: string | null; messages: string[] }>
+  packages: Array<{ filename: string; product_count: number; sku_count: number; bytes: number }>
 }
 export interface GeneratedImage {
   id: string
@@ -260,6 +279,10 @@ export const api = {
   deleteImport: (batchId: string, importId: string) => request<{ message: string }>(`/api/v1/batches/${batchId}/imports/${importId}`, { method: 'DELETE' }),
   previewArtifact: (id: string) => request<ArtifactPreview>(`/api/v1/artifacts/${id}/preview`),
   listBlockers: (id: string) => request<BatchBlocker[]>(`/api/v1/batches/${id}/blockers`),
+  getXiaohongshuExport: (id: string) => request<XiaohongshuExport>(`/api/v1/batches/${id}/xiaohongshu-export`),
+  saveXiaohongshuSettings: (id: string, settings: XiaohongshuSettings) => request<XiaohongshuSettings>(
+    `/api/v1/batches/${id}/xiaohongshu-export`, { method: 'PUT', body: JSON.stringify(settings) },
+  ),
   listGeneratedImages: (id: string) => request<GeneratedImagesResponse>(`/api/v1/batches/${id}/generated-images`),
   retryGeneratedImage: (productId: string, slot: string) => request<{ message: string }>(
     `/api/v1/products/${productId}/generated-images/${encodeURIComponent(slot)}/retry`, { method: 'POST' },

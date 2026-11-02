@@ -166,6 +166,8 @@ button, input, textarea { font: inherit; }
 .generated-image-preview > img { display: block; width: 100%; height: min(70vh, 760px); object-fit: contain; background: #eef1f2; }
 .generated-preview-controls { display: grid; grid-template-columns: 40px minmax(0, 1fr) 40px; align-items: center; gap: 12px; width: min(520px, 100%); text-align: center; }
 .blocker-table { margin-bottom: 16px; }
+.xiaohongshu-heading { flex-wrap: wrap; }
+.xiaohongshu-heading h2 { flex-shrink: 0; }
 .error-text { color: #c53f3f; overflow-wrap: anywhere; }
 .artifact-preview { min-height: 180px; max-width: 100%; }
 .artifact-preview pre { max-height: 65vh; margin: 0; padding: 14px; overflow: auto; color: #233038; background: #f5f7f8; white-space: pre-wrap; overflow-wrap: anywhere; }
