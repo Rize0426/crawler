@@ -10,6 +10,20 @@ from app.domain.contracts import ImageTextLanguage
 from app.product_sources import source_route_for_language
 
 
+def reference_search_queries(
+    queries: list[str], subtitle: str = "", *, core_phrase: str = "",
+    alternate_queries: list[str] | None = None, limit: int = 2,
+) -> list[str]:
+    """Reserve one bounded query for an alternate product phrase, keeping the core first."""
+    ordered = [core_phrase or next(iter(queries), ""), subtitle, *(alternate_queries or []), *queries]
+    unique: dict[str, str] = {}
+    for query in ordered:
+        query = " ".join(str(query or "").split())
+        if query:
+            unique.setdefault(query.casefold(), query)
+    return list(unique.values())[:max(0, limit)]
+
+
 @dataclass(frozen=True)
 class RetrievalIntent:
     """按字段分类保存检索意图，避免把必须词、同义词和排除词混为一组。"""

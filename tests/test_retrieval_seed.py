@@ -19,6 +19,93 @@ from app.product_sources import ProductSourceKind, source_route_for_source
 
 
 class RetrievalSeedTests(unittest.TestCase):
+    def test_short_core_and_subject_synonym_are_searched_before_long_copy(self) -> None:
+        response = {"choices": [{"message": {"content": json.dumps({
+            "title": "3D Printed Courier Signing Figure with Pressable Package",
+            "core_phrase": "courier figurine",
+            "search_terms": "courier figurine retractable pen",
+            "alternate_queries": ["delivery man figurine", "mailman figurine"],
+        })}}]}
+        with tempfile.TemporaryDirectory() as directory:
+            context = self._context(Path(directory), title="快递员签收笔退休")
+            events = []
+            context.progress_callback = events.append
+            with patch.object(
+                pipeline_stages, "_run_stage",
+                side_effect=lambda current, _step, handler: handler(current)[0],
+            ), patch("app.config.load_dotenv", return_value={
+                "AIHUB_BASE_URL": "https://text.example/v1",
+                "AIHUB_API_KEY": "secret", "AIHUB_TEXT_MODEL": "text-model",
+            }), patch(
+                "app.pipeline.retrieval_seed.http_json", return_value=response,
+            ), patch(
+                "app.pipeline.search.fetch_es_candidates", return_value=[],
+            ) as indexed, patch(
+                "app.product_sources.amazon.cli.run_browser_collection",
+                return_value=([
+                    {"id": "MATCH", "title": "Delivery Man Figurine Desk Ornament"},
+                    {"id": "WRONG", "title": "Spiral Fidget Toy Desk Ornament"},
+                ], {"returncode": 0}),
+            ) as browser:
+                result = pipeline_stages.collect_candidates(context)
+            self.assertEqual(indexed.call_args_list[0].args[1], "courier figurine")
+            self.assertEqual(browser.call_args.args[1], ["courier figurine", "delivery man figurine"])
+            self.assertEqual(result["combined_count"], 1)
+            self.assertIn("searching_amazon", [event["state"] for event in events])
+            self.assertEqual(events[-1]["candidate_count"], 1)
+            saved = json.loads((Path(directory) / "relevant_candidates.json").read_text())
+            self.assertEqual([item["id"] for item in saved], ["MATCH"])
+
+    def test_custom_subtitle_has_its_own_query_and_invalidates_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            context = self._context(Path(directory))
+            draft = ProductDraft.model_validate_json(context.product_draft_path.read_text(encoding="utf-8"))
+            draft.form_data.update(title_en="Windmill House Model", search_keyword_en="windmill house model")
+            draft.main_image_subtitle.value = "hand crank windmill desk ornament"
+            context.product_draft_path.write_text(draft.model_dump_json(), encoding="utf-8")
+            route = source_route_for_source(ProductSourceKind.AMAZON)
+            first = resolve_retrieval_seed(context, route, {})
+            self.assertEqual(first["search_terms"], "windmill house model")
+            self.assertEqual(first["subtitle_query"], "hand crank windmill desk ornament")
+            draft.main_image_subtitle.value = "rotating windmill house ornament"
+            context.product_draft_path.write_text(draft.model_dump_json(), encoding="utf-8")
+            second = resolve_retrieval_seed(context, route, {})
+            self.assertNotEqual(first["input_fingerprint"], second["input_fingerprint"])
+            self.assertEqual(second["subtitle_query"], draft.main_image_subtitle.value)
+
+    def test_chinese_subtitle_is_translated_and_default_is_not_searched(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            context = self._context(Path(directory))
+            draft = ProductDraft.model_validate_json(context.product_draft_path.read_text(encoding="utf-8"))
+            draft.form_data.update(title_en="Windmill House Model", search_keyword_en="windmill house model")
+            context.product_draft_path.write_text(draft.model_dump_json(), encoding="utf-8")
+            route = source_route_for_source(ProductSourceKind.AMAZON)
+            with patch("app.pipeline.retrieval_seed._translate_english_retrieval") as translate:
+                first = resolve_retrieval_seed(context, route, {})
+                self.assertEqual(first["subtitle_query"], "")
+                translate.assert_not_called()
+            draft.main_image_subtitle.value = "手摇风车小屋摆件"
+            context.product_draft_path.write_text(draft.model_dump_json(), encoding="utf-8")
+            with patch(
+                "app.pipeline.retrieval_seed._translate_english_retrieval",
+                return_value=({"search_terms": "hand crank windmill house ornament"}, {"ok": True}),
+            ) as translate:
+                second = resolve_retrieval_seed(context, route, {})
+            self.assertEqual(second["subtitle_query"], "hand crank windmill house ornament")
+            self.assertEqual(translate.call_args.args[0]["title"], "手摇风车小屋摆件")
+
+    def test_subtitle_search_is_bounded_and_keeps_original_identity_filter(self) -> None:
+        from app.vision.candidate_retrieval import RetrievalIntent, candidate_is_eligible, reference_search_queries
+
+        queries = reference_search_queries(["windmill house model", "windmill assembly"], "desk ornament")
+        self.assertEqual(queries, ["windmill house model", "desk ornament"])
+        intent = RetrievalIntent.from_listing("windmill house model", "Windmill House Model")
+        self.assertFalse(candidate_is_eligible({"title": "Desk ornament serving tray"}, intent))
+        self.assertEqual(
+            reference_search_queries(["windmill house model", "windmill assembly"], "Windmill House Model"),
+            ["windmill house model", "windmill assembly"],
+        )
+
     def test_stage_transitions_reuse_translation_but_changed_facts_invalidate_it(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             context = self._context(Path(directory))
@@ -333,7 +420,7 @@ class RetrievalSeedTests(unittest.TestCase):
         request.assert_not_called()
         self.assertEqual(result["resolution_source"], "confirmed_source_fields")
         self.assertEqual(result["title"], "Star Wish Stardust Magic Wand")
-        self.assertEqual(result["core_phrase"], "magic wand")
+        self.assertEqual(result["core_phrase"], "stardust magic wand")
 
 
 if __name__ == "__main__":

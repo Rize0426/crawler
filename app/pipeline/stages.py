@@ -22,6 +22,13 @@ from app.pipeline.context import PipelineContext
 from app.generation.profiles import image_profile
 
 
+def _report_progress(context: PipelineContext, snapshot: dict[str, object]) -> None:
+    if getattr(context, "cancel_check", None) and context.cancel_check():
+        raise RuntimeError("任务已取消")
+    if getattr(context, "progress_callback", None):
+        context.progress_callback(snapshot)
+
+
 def _file_fingerprint(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {"path": str(path), "missing": True}
@@ -157,7 +164,7 @@ def collect_candidates(context: PipelineContext) -> StageResult:
             MIN_BROWSER_CANDIDATES,
         )
         from app.product_sources.amazon.cli import run_browser_collection
-        from app.vision.candidate_retrieval import RetrievalIntent, candidate_is_eligible
+        from app.vision.candidate_retrieval import RetrievalIntent, candidate_is_eligible, reference_search_queries
 
         issues: list[ValidationIssue] = []
         product_source = getattr(current, "product_source", None)
@@ -167,14 +174,30 @@ def collect_candidates(context: PipelineContext) -> StageResult:
             else source_route_for_language(current.image_text_language)
         )
         config = load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+        _report_progress(current, {
+            "state": "resolving_queries", "reference_source": route.source.value,
+            "reference_mode": None, "reference_count": 0, "reference_message": "",
+            "reference_fallback_reason": None,
+        })
         try:
             retrieval_seed = resolve_retrieval_seed(current, route, config)
         except RetrievalSeedError as error:
             issues.append(ValidationIssue(
-                level=IssueLevel.ERROR, code="RETRIEVAL_QUERY_UNAVAILABLE",
+                level=IssueLevel.WARNING, code="RETRIEVAL_QUERY_UNAVAILABLE",
                 message=str(error), product_id=current.product_id, field="listing",
             ))
-            return {"source": route.source.value, "queries": []}, issues
+            for filename in (
+                "es_candidates.json", "es_relevant.json", "browser_audits.json",
+                "ecom_query_audit.json", "relevant_candidates.json",
+                "all_candidates.json", "rejected_candidates.json",
+            ):
+                save_json(current.output_dir / filename, [])
+            _report_progress(current, {
+                "state": "candidates_collected", "candidate_count": 0,
+                "reference_message": "无法生成商品检索词，后续使用无外部参考图生图",
+                "reference_fallback_reason": str(error)[:500],
+            })
+            return {"source": route.source.value, "queries": [], "combined_count": 0}, issues
         core_phrase = str(retrieval_seed["core_phrase"])
         retrieval_title = str(retrieval_seed["title"])
         retrieval_search_terms = str(retrieval_seed.get("search_terms") or "")
@@ -182,8 +205,21 @@ def collect_candidates(context: PipelineContext) -> StageResult:
         intent = RetrievalIntent.from_listing(
             core_phrase, retrieval_title, retrieval_search_terms, route.language,
         )
-        queries = list(dict.fromkeys([*queries, *intent.queries()]))[:12]
-        browser_queries = queries[:BROWSER_SEARCH_QUERY_LIMIT]
+        from dataclasses import replace
+
+        alternate_queries = retrieval_seed.get("alternate_queries") or []
+        intent = replace(intent, synonym_queries=tuple(dict.fromkeys([
+            *alternate_queries, *intent.synonym_queries,
+        ])))
+        queries = list(dict.fromkeys(query for query in [
+            core_phrase, *alternate_queries, *queries, *intent.queries(),
+            retrieval_search_terms, retrieval_title,
+        ] if query))[:12]
+        browser_queries = reference_search_queries(
+            queries, str(retrieval_seed.get("subtitle_query") or ""), limit=BROWSER_SEARCH_QUERY_LIMIT,
+            core_phrase=core_phrase, alternate_queries=alternate_queries,
+        )
+        queries = list(dict.fromkeys([*browser_queries, *queries]))[:12]
         seed_is_digital = is_digital_product(" ".join((
             current.seed_listing_path.read_text(encoding="utf-8-sig"),
             retrieval_title, retrieval_search_terms,
@@ -192,6 +228,7 @@ def collect_candidates(context: PipelineContext) -> StageResult:
         query_audit: list[dict[str, Any]] = []
         if route.source == ProductSourceKind.AMAZON and not current.service_options.offline:
             for query in queries:
+                _report_progress(current, {"state": "searching_index", "search_query": query})
                 started_at = datetime.now().astimezone().isoformat()
                 try:
                     found = fetch_es_candidates(configured_es_url(config), query)
@@ -232,6 +269,7 @@ def collect_candidates(context: PipelineContext) -> StageResult:
             )
             and not current.service_options.offline
         ):
+            _report_progress(current, {"state": "searching_amazon", "search_query": browser_queries[0]})
             try:
                 browser_raw, search_audit = run_browser_collection(
                     current.output_dir, browser_queries, details=0,
@@ -266,6 +304,7 @@ def collect_candidates(context: PipelineContext) -> StageResult:
                 browser_failure = f"浏览器候选采集失败：{str(error)[:500]}"
         # 淘宝来源不访问 Amazon ES，直接使用淘宝 Playwright 搜索/详情适配器。
         if route.source == ProductSourceKind.TAOBAO and not current.service_options.offline:
+            _report_progress(current, {"state": "searching_taobao"})
             adapter = default_adapters()[route.source]
             search_result = adapter.collect_candidates(ProductSearchRequest(
                 queries=tuple(browser_queries), output_dir=current.output_dir,
@@ -278,7 +317,7 @@ def collect_candidates(context: PipelineContext) -> StageResult:
             except TaobaoCollectionError as error:
                 taobao_collection_failed = True
                 issues.append(ValidationIssue(
-                    level=IssueLevel.ERROR, code=error.code,
+                    level=IssueLevel.WARNING, code=error.code,
                     message=str(error)[:500], product_id=current.product_id,
                 ))
             if not taobao_collection_failed:
@@ -293,7 +332,7 @@ def collect_candidates(context: PipelineContext) -> StageResult:
         ), reverse=True)
         if browser_failure:
             issues.append(ValidationIssue(
-                level=IssueLevel.WARNING if combined else IssueLevel.ERROR,
+                level=IssueLevel.WARNING,
                 code="BROWSER_COLLECTION_FAILED", message=browser_failure,
                 product_id=current.product_id,
             ))
@@ -316,6 +355,14 @@ def collect_candidates(context: PipelineContext) -> StageResult:
         ])
         save_json(current.output_dir / "retrieval_intent.json", {
             **intent.__dict__, "language": intent.language.value, "queries": intent.queries(),
+        })
+        source_label = "Amazon" if route.source == ProductSourceKind.AMAZON else "淘宝"
+        _report_progress(current, {
+            "state": "candidates_collected", "candidate_count": len(combined),
+            "reference_message": (
+                f"{source_label} 已找到 {len(combined)} 个候选，等待参考图筛选"
+                if combined else f"{source_label} 未抓到匹配商品，后续使用无外部参考图生图"
+            ),
         })
         return {
             "source": route.source.value, "core_phrase": core_phrase, "queries": queries,
@@ -348,18 +395,20 @@ def rank_candidates(context: PipelineContext) -> StageResult:
         )
         source = current.output_dir / "relevant_candidates.json"
         raw = json.loads(source.read_text(encoding="utf-8"))
-        try:
-            retrieval_seed = resolve_retrieval_seed(
-                current, route, load_dotenv(Path(__file__).resolve().parents[2] / ".env"),
-            )
-        except RetrievalSeedError as error:
-            issues.append(ValidationIssue(
-                level=IssueLevel.ERROR, code="RETRIEVAL_QUERY_UNAVAILABLE",
-                message=str(error), product_id=current.product_id, field="listing",
-            ))
-            return {"top_count": 0}, issues
-        core_phrase = str(retrieval_seed["core_phrase"])
-        retrieval_title = str(retrieval_seed["title"])
+        core_phrase = retrieval_title = ""
+        if raw:
+            try:
+                retrieval_seed = resolve_retrieval_seed(
+                    current, route, load_dotenv(Path(__file__).resolve().parents[2] / ".env"),
+                )
+                core_phrase = str(retrieval_seed["core_phrase"])
+                retrieval_title = str(retrieval_seed["title"])
+            except RetrievalSeedError as error:
+                issues.append(ValidationIssue(
+                    level=IssueLevel.WARNING, code="RETRIEVAL_QUERY_UNAVAILABLE",
+                    message=str(error), product_id=current.product_id, field="listing",
+                ))
+                raw = []
         raw_by_key = {
             str(item.get("id") or item.get("asin") or ""): item for item in raw
         }
@@ -485,13 +534,15 @@ def generate_images(context: PipelineContext) -> StageResult:
         )
         from app.generation.profiles import image_profile
         from app.product_sources import source_route_for_language, source_route_for_source
-        from app.vision.reference_service import ensure_generation_references
+        from app.vision.reference_service import ensure_generation_references, optional_generation_references
+
+        reference_progress: dict[str, object] = {}
 
         def report_progress(snapshot: dict[str, object]) -> None:
             if current.cancel_check and current.cancel_check():
                 raise RuntimeError("任务已取消")
             if current.progress_callback:
-                current.progress_callback(snapshot)
+                current.progress_callback({**reference_progress, **snapshot})
 
         product_copy = current.seed_listing_path.read_text(encoding="utf-8-sig").strip()
         facts = json.loads(current.product_facts_path.read_text(encoding="utf-8-sig"))
@@ -521,6 +572,7 @@ def generate_images(context: PipelineContext) -> StageResult:
         config = load_dotenv(Path(__file__).resolve().parents[2] / ".env")
         detail_options = detail_image_generation_options(route.source, current.image_text_language)
         external_reference_paths: list[Path] = []
+        reference_fallback_reason = None
         main_slots = {"00_product_main_plain", "00_product_main_text"}
         requires_references = any(slot_spec.slot not in main_slots for slot_spec in requested_slots)
         report_progress({
@@ -532,35 +584,55 @@ def generate_images(context: PipelineContext) -> StageResult:
         elif current.service_options.skip_images or current.service_options.offline:
             reference_paths = current.reference_images[:3]
         else:
-            reference_paths = ensure_generation_references(
-                explicit_paths=current.reference_images,
-                candidate_file=current.output_dir / "reference_candidate_pool.json",
-                destination=current.output_dir,
-                config=config,
-                source=route.source,
-                input_images=current.seed_images,
-                cancel_check=current.cancel_check,
-            )
-            selection = json.loads((current.output_dir / "reference_selection.json").read_text(encoding="utf-8"))
-            external_reference_paths = [
-                Path(item["file"])
-                for item in selection.get("selected_sources", [])
-                if isinstance(item, dict) and item.get("candidate_id") and item.get("url")
-            ]
-            if not external_reference_paths:
-                from app.vision.contracts import ExternalReferenceUnavailable
+            from app.vision.contracts import ExternalReferenceUnavailable
 
-                raise ExternalReferenceUnavailable("参考图选择结果中没有有效外部商品图片")
+            reference_paths = []
+            with optional_generation_references(current.output_dir, current.seed_images, cancel_check=current.cancel_check):
+                prepared = ensure_generation_references(
+                    explicit_paths=current.reference_images,
+                    candidate_file=current.output_dir / "reference_candidate_pool.json",
+                    destination=current.output_dir,
+                    config=config,
+                    source=route.source,
+                    input_images=current.seed_images,
+                    cancel_check=current.cancel_check,
+                )
+                selection = json.loads((current.output_dir / "reference_selection.json").read_text(encoding="utf-8"))
+                external = [
+                    Path(item["file"])
+                    for item in selection.get("selected_sources", [])
+                    if isinstance(item, dict) and item.get("candidate_id") and item.get("url")
+                ]
+                if not external or not prepared or any(not path.is_file() for path in external):
+                    raise ExternalReferenceUnavailable("参考图选择结果中没有有效外部商品图片")
+                reference_paths = prepared
+                external_reference_paths = external
             if not reference_paths:
-                from app.vision.contracts import ExternalReferenceUnavailable
-
-                raise ExternalReferenceUnavailable("批次生图前没有有效外部商品参考图")
+                selection = json.loads((current.output_dir / "reference_selection.json").read_text(encoding="utf-8"))
+                reference_fallback_reason = selection.get("fallback_reason")
+        if requires_references:
+            source_label = "Amazon" if route.source.value == "amazon" else "淘宝"
+            reference_progress.update({
+                "reference_source": route.source.value,
+                "reference_mode": "input_main_plus_references" if reference_paths else "input_main_only",
+                "reference_count": len(external_reference_paths),
+                "reference_fallback_reason": reference_fallback_reason,
+                "reference_message": (
+                    f"{source_label} 已选用 {len(external_reference_paths)} 张外部参考图"
+                    if external_reference_paths else
+                    f"{source_label} 未获得可用参考图，进入无外部参考图生图"
+                ),
+            })
+            report_progress({
+                "state": "references_ready" if reference_paths else "generating_without_references",
+            })
         references = [*current.seed_images[:1], *reference_paths]
         save_json(current.output_dir / "image_input_audit.json", {
             "main": str(current.seed_images[0].resolve()) if current.seed_images else None,
             "request_images": [str(path.resolve()) for path in references],
-            "reference_role": "layout_only" if requires_references else "input_main_only",
+            "reference_role": "layout_only" if reference_paths else "input_main_only",
             "references": [str(path.resolve()) for path in reference_paths],
+            "reference_fallback_reason": reference_fallback_reason,
             "action_references_by_slot": {"03_features_function": [str(path.resolve()) for path in current.action_reference_images]},
             "action_policy": "processing-action-03-v1" if current.action_reference_images else "main-state-locked",
             "product_source": route.source.value,
@@ -621,6 +693,7 @@ def generate_images(context: PipelineContext) -> StageResult:
                     component_colors=facts.get("component_colors"), sku_count=facts.get("sku_count"),
                     references=[_file_fingerprint(path) for path in references[1:]],
                     generation_references=[_file_fingerprint(path) for path in external_reference_paths],
+                    reference_mode="input_main_only" if reference_fallback_reason else "input_main_plus_references",
                     specification_copy=specification_copy if slot == "04_dimensions_specs" else None,
                     detail_facts=detail_facts if slot in {"02_detail_closeup", "03_features_function"} else None,
                     detail_options=detail_options,

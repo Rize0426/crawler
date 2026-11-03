@@ -7,11 +7,18 @@ from dataclasses import asdict
 
 from app.models import Product
 from app.domain.contracts import ImageTextLanguage
-from app.vision.candidate_retrieval import RetrievalIntent, candidate_is_eligible
+from app.vision.candidate_retrieval import RetrievalIntent, candidate_is_eligible, reference_search_queries
 
 
 class CandidateRetrievalTests(unittest.TestCase):
     """确保相关性和硬排除都能读取两种商品字段结构中的 bullet 文本。"""
+
+    def test_browser_budget_reserves_short_core_and_distinct_synonym(self):
+        self.assertEqual(reference_search_queries(
+            ["3D printed waiter tray service bell moving tray concept", "Waiter Tray Bell Concept"],
+            core_phrase="waiter figurine",
+            alternate_queries=["Waiter Figurine", "  server figurine  "],
+        ), ["waiter figurine", "server figurine"])
 
     def test_serialized_product_bullet_text_affects_relevance_and_exclusion(self) -> None:
         """规范化 Product 的 bullet_text 必须参与相关性与硬排除判断。"""

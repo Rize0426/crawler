@@ -21,6 +21,28 @@ from app.worker import actors
 
 
 class ImageSlotProgressTests(TestCase):
+    def test_reference_fallback_survives_request_heartbeats(self):
+        task = ImageGenerationTaskRecord(
+            id=uuid4(), step_id=uuid4(), slot="03_features_function",
+            status="running", progress={}, updated_at=datetime.now(timezone.utc),
+        )
+        product = SimpleNamespace(status="generating_images", stage_snapshot={})
+        db = MagicMock()
+        db.__enter__.return_value = db
+        db.scalars.return_value.all.return_value = [task]
+        with patch.object(actors, "SessionLocal", return_value=db), patch.object(
+            actors, "_lock_image_task_records", return_value=(None, product, None, task),
+        ):
+            actors._image_task_progress(task.id, {
+                "state": "generating_without_references",
+                "reference_mode": "input_main_only", "reference_source": "amazon",
+                "reference_count": 0, "reference_message": "Amazon 未抓到参考图，进入无外部参考图生图",
+            })
+            actors._image_task_progress(task.id, {"state": "requesting", "request_elapsed_seconds": 15})
+        self.assertEqual(task.progress["state"], "requesting")
+        self.assertEqual(task.progress["reference_mode"], "input_main_only")
+        self.assertIn("无外部参考图生图", product.stage_snapshot["reference_message"])
+
     def test_queued_template_retry_reads_source_after_lock_and_holds_lock_through_upload(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

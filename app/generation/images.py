@@ -309,7 +309,10 @@ def image_prompt(
         "画布必须按 3:4 竖版构图；商品主体、标题、标签和标注端点均放在中央安全区域，四周保留一致边距。"
         if language == ImageTextLanguage.ZH_CN else ""
     )
-    reference_instruction = ""
+    reference_instruction = (
+        "【输入图片角色】\n"
+        "@图片1 是唯一商品身份来源，商品外形、结构、部件、颜色和组装状态必须与其一致。\n"
+    )
     if external_reference_count is not None:
         count = max(0, int(external_reference_count))
         template_reference_labels = " 、 ".join(
@@ -322,10 +325,27 @@ def image_prompt(
         reference_instruction = (
             "【输入图片角色】\n"
             "@图片1 是唯一商品身份来源，商品外形、结构、部件、颜色和组装状态必须与其一致。\n"
-            f"@图片2 至 @图片{count + 1} 仅提供布局、留白、文字区域和视觉节奏，不得复制、替换或融合其中的商品。\n"
-            "参考图与 @图片1 冲突时忽略参考图商品，只借鉴版式。\n"
+            + (
+                f"@图片2 至 @图片{count + 1} 仅提供布局、留白、文字区域和视觉节奏，不得复制、替换或融合其中的商品。\n"
+                "参考图与 @图片1 冲突时忽略参考图商品，只借鉴版式。\n"
+                if count else
+                "本次没有外部商品版式参考图，仅依据用户商品图和已确认事实独立设计版式；"
+                "忽略模板中借鉴外部参考图的要求，不得虚构参考图片或其他商品。\n"
+            )
         )
     _slot, contract = _module_contract(module_brief)
+    contract = contract.replace(
+        "{{specification_heading}}",
+        "尺寸与规格" if language == ImageTextLanguage.ZH_CN else "Dimensions & Specifications",
+    )
+    if _slot == "01_lifestyle_atmosphere":
+        copy_quality_instruction = ""
+    elif _slot == "04_dimensions_specs":
+        copy_quality_instruction = (
+            "尺寸与规格记录不受短标签字数和数量上限，完整保留数值、单位和限定条件。"
+            if language == ImageTextLanguage.ZH_CN else
+            "Dimension/specification records are exempt from label length and count limits; retain all values, units and qualifiers."
+        )
     action_instruction = ""
     if _slot == "03_features_function" and action_reference_count > 0:
         start = max(0, external_reference_count or 0) + 2
@@ -1111,8 +1131,6 @@ def generate_detail_image(
     """上传用户主图和版式参考图；通过图像角色锁定避免参考商品污染主体。"""
 
     external_paths = list(external_reference_paths or [])
-    if not external_paths:
-        return {"ok": False, "error": "缺少有效参考图，禁止发起生图请求", "attempts": 0}
     if not all(path.is_file() for path in external_paths):
         return {"ok": False, "error": "外部商品参考图文件缺失，禁止发起生图请求", "attempts": 0}
     input_image = reference_paths[0] if reference_paths else None
@@ -1122,13 +1140,18 @@ def generate_detail_image(
     if any(not path.is_file() for path in action_paths):
         return {"ok": False, "error": "动作参考文件缺失，禁止发起生图请求", "attempts": 0}
     request_images = [input_image, *external_paths, *action_paths]
+    reference_mode = (
+        "input_main_plus_layout_and_action_references" if external_paths and action_paths else
+        "input_main_plus_layout_references" if external_paths else
+        "input_main_plus_action_references" if action_paths else "input_main_only"
+    )
     return _generate_image_from_references(
         config,
         prompt,
         output,
         request_images,
         retries,
-        reference_mode="input_main_plus_layout_and_action_references" if action_paths else "input_main_plus_layout_references",
+        reference_mode=reference_mode,
         action_reference_count=len(action_paths),
         output_size=output_size,
         request_size=request_size,

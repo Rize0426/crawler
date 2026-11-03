@@ -128,6 +128,37 @@ class ImageModuleContractTests(unittest.TestCase):
             prompt = image_prompt(module, "测试商品", "{{product_copy}}", specification_copy=specification_copy)
             self.assertNotIn(specification_copy, prompt)
 
+    def test_lifestyle_prompt_has_no_advertising_text_policy(self) -> None:
+        module = load_image_modules(IMAGE_MODULES_CONFIG)[0]
+        prompt = image_prompt(
+            module, "商品标题：桌面风车模型\n商品特点：手摇旋转",
+            "商品事实：{{product_copy}}",
+            "zh-CN", external_reference_count=0,
+        )
+        self.assertIn("画面不添加文案", prompt)
+        self.assertIn("忽略模板中借鉴外部参考图的要求", prompt)
+        self.assertNotIn("@图片2 至 @图片1", prompt)
+        self.assertNotIn("标题最多 1 条", prompt)
+
+    def test_dimensions_prompt_uses_fixed_heading_without_product_title(self) -> None:
+        module = load_image_modules(IMAGE_MODULES_CONFIG)[3]
+        prompt = image_prompt(
+            module, "商品标题：桌面风车模型", "{{product_copy}}", "zh-CN",
+            specification_copy="高度：145 mm",
+        )
+        self.assertIn("最上方唯一栏目标题为“尺寸与规格”", prompt)
+        self.assertNotIn("标题最多 1 条", prompt)
+        self.assertIn("不展示商品标题", prompt)
+        self.assertIn("高度：145 mm", prompt)
+
+    def test_english_dimensions_prompt_has_fixed_top_heading(self) -> None:
+        module = load_image_modules(IMAGE_MODULES_CONFIG)[3]
+        prompt = image_prompt(module, "Product title: Desk fan", "{{product_copy}}", "en")
+        self.assertIn('最上方唯一栏目标题为“Dimensions & Specifications”', prompt)
+        self.assertEqual(prompt.count("Dimensions & Specifications"), 1)
+        self.assertNotIn("{{specification_heading}}", prompt)
+        self.assertNotIn("Use at most one headline", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -37,6 +37,13 @@ export type ProductDraft = Omit<GeneratedProductDraft, 'assets' | 'stage_snapsho
     request_elapsed_seconds?: number
     last_error?: string
     updated_at?: string
+    reference_source?: string
+    reference_mode?: string | null
+    reference_count?: number
+    reference_message?: string
+    reference_fallback_reason?: string | null
+    search_query?: string
+    candidate_count?: number
   }
 }
 export type BatchDetail = Omit<components['schemas']['BatchDetail'], 'products'> & BatchSummary & { products: ProductDraft[] }

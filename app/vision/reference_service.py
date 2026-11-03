@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -13,9 +14,10 @@ from PIL import Image
 from app.config import image_api_connection
 from app.importers.vision import select_generation_references
 from app.io_utils import save_json
-from app.product_sources import ProductSourceKind, TOP_PRODUCT_COUNT
+from app.product_sources import ProductSourceKind, TOP_PRODUCT_COUNT, TaobaoCollectionError
 from app.product_utils import normalize_product
-from app.vision.contracts import ExternalReferenceUnavailable
+from app.vision.contracts import ExternalReferenceUnavailable, VisionRateLimited, VisionTransientFailure
+from app.http_client import HttpRequestError
 from app.pipeline.detail_enrichment import enrich_top1_details
 from app.product_sources.amazon.cli import run_browser_collection
 from app.vision.candidate_semantics import review_candidate_thumbnails
@@ -28,6 +30,37 @@ from app.vision.reference_download import (
 
 
 REFERENCE_CACHE_VERSION = "top1-gallery-reviewed-v4"
+
+
+@contextmanager
+def optional_generation_references(destination: Path, input_images: list[Path], *, cancel_check=None):
+    """Keep acquisition failures auditable without requiring an unrelated reference product."""
+    try:
+        yield
+        (destination / "reference_generation_fallback.json").unlink(missing_ok=True)
+    except (
+        ExternalReferenceUnavailable, TaobaoCollectionError, VisionRateLimited,
+        VisionTransientFailure, HttpRequestError,
+    ) as error:
+        if cancel_check and cancel_check():
+            from app.generation.rate_limit import ImageGenerationCancelled
+
+            raise ImageGenerationCancelled("任务已取消")
+        if not input_images or not input_images[0].is_file():
+            raise
+        selection = {
+            "selection_mode": "input_main_only", "selected_indices": [],
+            "selected_files": [], "selected_sources": [], "external_product_reference_count": 0,
+            "fallback_reason": str(error)[:500],
+            "fallback_code": getattr(error, "code", type(error).__name__),
+        }
+        save_json(destination / "reference_generation_fallback.json", selection)
+        save_json(destination / "reference_selection.json", selection)
+        save_json(destination / "top1.json", {
+            "source": "input_main_only", "reference_selected_images": [],
+            "valid_reference_image_count": 0, "reference_fallback_reason": str(error)[:500],
+        })
+        (destination / "reference_preparation_cache.json").unlink(missing_ok=True)
 
 
 def reference_supplement_reviewer(

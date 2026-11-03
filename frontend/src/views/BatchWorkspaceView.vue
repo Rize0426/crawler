@@ -35,6 +35,7 @@ import { AlertCircle, ArrowLeft, Check, CheckCircle2, ChevronDown, ChevronLeft, 
 import { api, type ArtifactPreview, type GeneratedImage, type GeneratedImageProduct, type ImportRecord, type ProductDraft, type XiaohongshuSettings } from '../api/client'
 import { useWorkspaceStore } from '../stores/workspace'
 import { confirmMissingMainImageFields } from '../utils/mainImageFields'
+import { productExecutionInfo, productStageLabel } from '../utils/pipelineProgress'
 
 const route = useRoute()
 const router = useRouter()
@@ -141,7 +142,6 @@ const selectedTemplate = computed(() => (templates.data.value ?? []).find(
   (item) => item.key === batch.data.value?.template_key,
 ))
 const templateLabel = computed(() => selectedTemplate.value?.label ?? batch.data.value?.template_key ?? '平台模板')
-const templateRules = computed(() => selectedTemplate.value?.rules_summary ?? '按所选平台模板执行字段与发布限制')
 const templateKey = computed(() => batch.data.value?.template_key ?? '')
 const isMiaoshouForm = computed(() => templateKey.value === 'douyin-miaoshou-v1')
 const isAmazonForm = computed(() => templateKey.value === 'amazon-us-v1')
@@ -254,23 +254,8 @@ const productBlockerCount = (productId: string) => (
 ).filter((item) => item.product_id === productId).reduce((count, item) => count + (item.issue_count ?? 1), 0)
 const productStatus = (productId: string) => productById.value.get(productId)?.status ?? 'draft'
 const stageSnapshot = (product: unknown) => (product as { stage_snapshot?: ProductDraft['stage_snapshot'] }).stage_snapshot || {}
-const stageProgressLabel = (product: unknown) => {
-  const row = product as { status?: string; stage_snapshot?: ProductDraft['stage_snapshot'] }
-  const snapshot = stageSnapshot(row)
-  if (row.status !== 'generating_images') return statusLabel[row.status ?? ''] ?? row.status ?? '-'
-  if (snapshot.state === 'awaiting_subject_review') return '四张详情图已生成，等待主体复核'
-  if (snapshot.state === 'subject_reviewing') return '四张详情图主体复核中'
-  if (snapshot.state === 'subject_review_retry_wait') return '主体复核服务异常，等待重试'
-  if (snapshot.state === 'subject_retry_queued') return `主体错误，等待换策略重生${snapshot.current_image_slot ? ` · ${snapshot.current_image_slot}` : ''}`
-  if (!snapshot.current_image_slot) return statusLabel[row.status ?? ''] ?? row.status ?? '-'
-  if (snapshot.state === 'waiting_image_slot') return `等待图片并发位 · ${snapshot.current_image_slot}`
-  if (snapshot.state === 'retrying') return `重试 ${snapshot.current_image_slot} · ${snapshot.request_attempt ?? 1}/${snapshot.max_attempts ?? 1}`
-  const attempt = snapshot.request_attempt && snapshot.max_attempts
-    ? ` · 请求 ${snapshot.request_attempt}/${snapshot.max_attempts}` : ''
-  const elapsed = snapshot.request_elapsed_seconds ? ` · ${snapshot.request_elapsed_seconds}s` : ''
-  const progress = typeof snapshot.progress === 'number' ? ` · ${snapshot.progress}%` : ''
-  return `生成 ${snapshot.current_image_slot}${progress}${attempt}${elapsed}`
-}
+const stageProgressLabel = (product: unknown) => productStageLabel(product as ProductDraft, statusLabel)
+const executionInfo = (product: unknown) => productExecutionInfo(product as ProductDraft)
 function imageForSlot(productImages: GeneratedImageProduct, slot: string) {
   return productImages.images.find((image) => image.slot === slot)
 }
@@ -316,6 +301,7 @@ function imageSlotProgressLabel(productId: string, slot: GeneratedImageProduct['
   const stateLabels: Record<string, string> = {
     queued: '已排队', waiting_product_slot: '等待同商品其他图片完成',
     preparing_inputs: '准备商品主图', local_compositing: '本地合成妙手主图', preparing_references: '准备参考图', waiting_image_slot: '等待图片服务并发位',
+    references_ready: '参考图已就绪', generating_without_references: '无外部参考图生图',
     requesting: progress?.subject_retry_strategy ? '主体错误，换策略重新生成' : '模型生成中',
     retrying: '请求异常，自动重试中', image_generated: '图片已生成，正在处理',
     awaiting_subject_review: '图片已生成，等待四图主体复核',
@@ -1068,7 +1054,6 @@ onBeforeUnmount(() => {
     <el-tabs v-model="store.activeTab" class="workspace-tabs">
       <el-tab-pane label="批次审核" name="review" class="review-pane">
         <div class="review-overview">
-          <el-alert :title="`${templateLabel}：${templateRules}。视觉服务仅提取原文；与模板目标语言不一致的商品信息由模板适配器转换后填表，并保留原文供审核。`" type="info" show-icon :closable="false" />
           <el-alert v-if="validationIssues.length" :title="`还有 ${validationIssues.length} 个运行阻塞项`" type="warning" show-icon @close="validationIssues = []">
             <template #default><div class="validation-list"><span v-for="issue in validationIssues" :key="`${issue.field}-${issue.message}`">{{ issue.message }}</span></div></template>
           </el-alert>
@@ -1238,7 +1223,7 @@ onBeforeUnmount(() => {
         <el-table :data="products" class="data-table">
           <el-table-column label="商品"><template #default="scope">{{ scope.row.spu.value || scope.row.title.value || `未命名商品 ${scope.$index + 1}` }}</template></el-table-column>
           <el-table-column label="当前阶段" min-width="250"><template #default="scope"><el-tag effect="plain">{{ stageProgressLabel(scope.row) }}</el-tag></template></el-table-column>
-          <el-table-column label="执行信息" min-width="260"><template #default="scope"><span :class="{ 'error-text': scope.row.last_error }">{{ scope.row.last_error || '暂无异常' }}</span></template></el-table-column>
+          <el-table-column label="执行信息" min-width="300"><template #default="scope"><span :class="{ 'error-text': scope.row.last_error }">{{ executionInfo(scope.row) }}</span></template></el-table-column>
           <el-table-column label="SKU" width="100"><template #default="scope">{{ scope.row.skus.length }}</template></el-table-column>
           <el-table-column width="90" align="right"><template #default="scope"><el-button :icon="RotateCcw" circle title="重试商品" :loading="retryingProductId === scope.row.id" :disabled="batch.data.value?.status === 'cancelled' || !['failed','completed_with_blockers'].includes(scope.row.status)" @click="retryProduct(scope.row.id)" /></template></el-table-column>
         </el-table>

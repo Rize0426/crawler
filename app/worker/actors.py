@@ -1318,6 +1318,7 @@ def run_product(product_id: str, dispatch_token: str | None = None) -> None:
                 product.stage_snapshot = {
                     **(getattr(product, "stage_snapshot", None) or {}),
                     "stage": stage_name,
+                    "state": "starting",
                     "progress": 0,
                     "updated_at": _utc_now().isoformat(),
                 }
@@ -1360,8 +1361,8 @@ def run_product(product_id: str, dispatch_token: str | None = None) -> None:
                     product_source=product_source,
                     image_text_language=image_text_language,
                     template_key=template_key,
-                    progress_callback=report_progress if stage_name == "generate_images" else None,
-                    cancel_check=cancellation_requested if stage_name == "generate_images" else None,
+                    progress_callback=report_progress if stage_name in {"collect_candidates", "generate_images"} else None,
+                    cancel_check=cancellation_requested if stage_name in {"collect_candidates", "generate_images"} else None,
                 )
                 if stage_name == "generate_images" and db.bind and db.bind.dialect.name == "postgresql":
                     _dispatch_image_generation_tasks(db, product, step, attempt_record, context)
@@ -1643,6 +1644,8 @@ def _preserved_image_progress(progress: dict | None) -> dict[str, object]:
         "vision_transient_retries", "subject_retry_strategy",
         "subject_retry_count", "review_reason", "review_round",
         "resume_pipeline_after_retry",
+        "reference_source", "reference_mode", "reference_count",
+        "reference_message", "reference_fallback_reason",
     )
     return {key: source[key] for key in keys if key in source}
 

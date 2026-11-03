@@ -47,6 +47,7 @@ from app.vision.candidate_retrieval import (
     RetrievalIntent,
     candidate_eligibility_decision,
     candidate_relevance_score,
+    reference_search_queries,
 )
 from app.vision.candidate_semantics import review_candidate_thumbnails
 from app.vision.contracts import ExternalReferenceUnavailable
@@ -318,7 +319,11 @@ def collect_top_product(
     retrieval_language = route.language
     core_phrase = str(description[route.search_keyword_field]).strip()
     llm_queries = _description_queries(description, retrieval_language)
-    queries = llm_queries[:BROWSER_SEARCH_QUERY_LIMIT]
+    intent = RetrievalIntent.from_description(description, retrieval_language)
+    queries = reference_search_queries(
+        llm_queries, next(iter(intent.scenario_queries), ""), limit=BROWSER_SEARCH_QUERY_LIMIT,
+        core_phrase=core_phrase, alternate_queries=list(intent.synonym_queries),
+    )
     audits: list[dict[str, Any]] = []
 
     indexed: list[dict[str, Any]] = []

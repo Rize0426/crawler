@@ -53,7 +53,7 @@ class AmazonBrowserStartupTests(TestCase):
                 self.assertNotIn("no_products", [item["issue"] for item in audit["issues"]])
                 parse.assert_not_called()
 
-    def test_upstream_failure_blocks_collection_when_no_candidates_remain(self):
+    def test_upstream_failure_is_audited_without_blocking_original_only_generation(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory
         from types import SimpleNamespace
@@ -85,7 +85,7 @@ class AmazonBrowserStartupTests(TestCase):
                 data, issues = stages.collect_candidates(context)
             self.assertEqual(data["combined_count"], 0)
             failure = next(item for item in issues if item.code == "BROWSER_COLLECTION_FAILED")
-            self.assertEqual(failure.level, IssueLevel.ERROR)
+            self.assertEqual(failure.level, IssueLevel.WARNING)
             self.assertIn("503", failure.message)
 
     def test_timeout_retries_and_preserves_executable(self):

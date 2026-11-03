@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import mimetypes
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -45,6 +46,7 @@ from app.single_image_generation.workflow import (
     download_reference_candidates,
 )
 from app.vision.contracts import ExternalReferenceUnavailable, VisionRateLimited
+from app.vision.reference_service import optional_generation_references
 
 
 def _utc_now() -> datetime:
@@ -247,57 +249,57 @@ def execute_single_image_job(job_id: UUID) -> None:
                 )
                 _check_cancelled(db, job, for_update=True)
 
-            if not selected_paths:
+            if not selected_paths and snapshot.get("reference_mode") != "input_main_only":
                 saved_pool = snapshot.get("reference_candidate_pool")
                 saved_top = snapshot.get("reference_candidate_top")
-                if isinstance(saved_pool, list) and isinstance(saved_top, dict):
-                    raw_top = dict(saved_top)
-                    raw_top["_reference_candidate_pool"] = saved_pool
-                    source = str(snapshot.get("source") or "")
-                else:
-                    _set_stage(db, job, "collecting", progress=30, description=description)
-                    raw_top, source, _ = collect_top_product(
-                        description, input_path, output_dir,
-                        es_url=configured_es_url(config), config=config, headed=False,
-                        image_text_language=route.language,
-                        product_source=product_source,
+                raw_top = {}
+                selected_paths = []
+                selection = {}
+                with optional_generation_references(
+                    output_dir, [input_path], cancel_check=lambda: _check_cancelled(db, job),
+                ):
+                    if isinstance(saved_pool, list) and isinstance(saved_top, dict) and saved_top:
+                        raw_top = dict(saved_top)
+                        raw_top["_reference_candidate_pool"] = saved_pool
+                    else:
+                        _set_stage(db, job, "collecting", progress=30, description=description)
+                        raw_top, source, _ = collect_top_product(
+                            description, input_path, output_dir,
+                            es_url=configured_es_url(config), config=config, headed=False,
+                            image_text_language=route.language,
+                            product_source=product_source,
+                        )
+                        job.stage_snapshot = {
+                            **(job.stage_snapshot or {}), "description": description, "source": source,
+                            "reference_candidate_pool": raw_top.get("_reference_candidate_pool", []),
+                            "reference_candidate_top": {
+                                key: value for key, value in raw_top.items() if key != "_reference_candidate_pool"
+                            },
+                        }
+                        db.commit()
+                    _check_cancelled(db, job)
+                    _set_stage(db, job, "selecting_references", progress=50, description=description, source=source)
+                    candidates = download_reference_candidates(
+                        raw_top, output_dir / "reference_candidates", source=route.source, input_images=[input_path],
                     )
-                    saved_pool = raw_top.get("_reference_candidate_pool", [])
-                    saved_top = {key: value for key, value in raw_top.items() if key != "_reference_candidate_pool"}
-                    job.stage_snapshot = {
-                        **(job.stage_snapshot or {}), "description": description, "source": source,
-                        "reference_candidate_pool": saved_pool, "reference_candidate_top": saved_top,
-                    }
-                    db.commit()
-                _check_cancelled(db, job)
-
-                _set_stage(db, job, "selecting_references", progress=50, description=description, source=source)
-                candidates = download_reference_candidates(
-                    raw_top, output_dir / "reference_candidates", source=route.source, input_images=[input_path],
-                )
-                _check_cancelled(db, job, for_update=True)
-                # 下载验证可能切换候选，保证运行目录中的 Top1 与任务快照一致。
-                save_json(output_dir / "top1.json", {
-                    **asdict(normalize_product(raw_top)), "source": source,
-                    "reference_fallback_reason": raw_top.get("_reference_fallback_reason"),
-                    "reference_selected_images": raw_top.get("_reference_selected_images", []),
-                    "reference_composite_score": raw_top.get("_reference_composite_score"),
-                    "reference_visual_score": raw_top.get("_reference_visual_score"),
-                    "valid_reference_image_count": len(raw_top.get("_reference_selected_images", [])),
-                })
-                try:
-                    selection = select_generation_references(candidates, config, count=REFERENCE_COUNT)
-                    selection["selection_mode"] = "llm_role_coverage"
-                except Exception as error:
-                    selection = {
-                        "selected_indices": _select_diverse_reference_indices(candidates, REFERENCE_COUNT),
-                        "selection_mode": "local_visual_diversity_fallback",
-                        "warnings": [f"视觉筛选不可用，已本地降级：{str(error)[:300]}"],
-                    }
-                _check_cancelled(db, job, for_update=True)
-                selected_paths = [candidates[index - 1] for index in selection["selected_indices"]]
+                    _check_cancelled(db, job, for_update=True)
+                    try:
+                        selection = select_generation_references(candidates, config, count=REFERENCE_COUNT)
+                        selection["selection_mode"] = "llm_role_coverage"
+                    except Exception as error:
+                        selection = {
+                            "selected_indices": _select_diverse_reference_indices(candidates, REFERENCE_COUNT),
+                            "selection_mode": "local_visual_diversity_fallback",
+                            "warnings": [f"视觉筛选不可用，已本地降级：{str(error)[:300]}"],
+                        }
+                    _check_cancelled(db, job, for_update=True)
+                    selected_paths = [candidates[index - 1] for index in selection["selected_indices"]]
+                    if not selected_paths:
+                        raise ExternalReferenceUnavailable("没有选择到有效外部商品参考图")
                 if not selected_paths:
-                    raise ExternalReferenceUnavailable("没有选择到有效外部商品参考图")
+                    selection = json.loads((output_dir / "reference_selection.json").read_text(encoding="utf-8"))
+                    source = "input_main_only"
+                fallback_reason = selection.get("fallback_reason") or raw_top.get("_reference_fallback_reason")
                 source_by_file = {
                     item.get("file"): item for item in raw_top.get("_reference_selected_images", [])
                     if isinstance(item, dict) and item.get("file")
@@ -311,7 +313,7 @@ def execute_single_image_job(job_id: UUID) -> None:
                 save_json(output_dir / "reference_selection.json", selection)
                 save_json(output_dir / "top1.json", {
                     **asdict(normalize_product(raw_top)), "source": source,
-                    "reference_fallback_reason": raw_top.get("_reference_fallback_reason"),
+                    "reference_fallback_reason": fallback_reason,
                     "reference_selected_images": selected_sources,
                     "reference_composite_score": raw_top.get("_reference_composite_score"),
                     "reference_visual_score": raw_top.get("_reference_visual_score"),
@@ -324,7 +326,8 @@ def execute_single_image_job(job_id: UUID) -> None:
                     "asin": str(raw_top.get("id") or raw_top.get("asin") or ""),
                     "title": str(raw_top.get("title") or raw_top.get("name") or ""),
                     "source": source,
-                    "reference_fallback_reason": raw_top.get("_reference_fallback_reason"),
+                    "reference_mode": "input_main_only" if not selected_paths else "input_main_plus_references",
+                    "reference_fallback_reason": fallback_reason,
                     "reference_selected_images": selected_sources,
                     "reference_composite_score": raw_top.get("_reference_composite_score"),
                     "reference_visual_score": raw_top.get("_reference_visual_score"),
@@ -334,6 +337,8 @@ def execute_single_image_job(job_id: UUID) -> None:
                     **(job.stage_snapshot or {}), "description": description, "source": source,
                     "top1": top1, "selection": selection, "reference_file_ids": reference_ids,
                     "selected_reference_paths": [str(path.resolve()) for path in selected_paths],
+                    "reference_mode": "input_main_only" if not selected_paths else "input_main_plus_references",
+                    "reference_fallback_reason": selection.get("fallback_reason"),
                 }
                 db.commit()
 

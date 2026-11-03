@@ -22,7 +22,7 @@ class RetrievalSeedError(RuntimeError):
     """The selected source cannot be queried from the available product facts."""
 
 
-RETRIEVAL_SEED_VERSION = "model-translation-v2"
+RETRIEVAL_SEED_VERSION = "category-queries-v4"
 
 
 def _contains_cjk(value: object) -> bool:
@@ -85,8 +85,8 @@ def _response_object(response: dict[str, Any]) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _validated_english_retrieval(parsed: dict[str, Any]) -> dict[str, str]:
-    resolved: dict[str, str] = {}
+def _validated_english_retrieval(parsed: dict[str, Any]) -> dict[str, Any]:
+    resolved: dict[str, Any] = {}
     limits = {"title": 200, "core_phrase": 100, "search_terms": 250}
     for key, limit in limits.items():
         raw = parsed.get(key)
@@ -105,6 +105,22 @@ def _validated_english_retrieval(parsed: dict[str, Any]) -> dict[str, str]:
         raise ValueError("转换结果 core_phrase 必须是 1-8 个英文单词的具体商品品类")
     if resolved["core_phrase"].lower() in {"product", "item", "object", "goods"}:
         raise ValueError("转换结果 core_phrase 过于泛化")
+    alternatives = parsed.get("alternate_queries", [])
+    if not isinstance(alternatives, list) or len(alternatives) > 3:
+        raise ValueError("alternate_queries 必须是至多 3 个英文检索词")
+    resolved["alternate_queries"] = []
+    for query in alternatives:
+        if (
+            not isinstance(query, str) or not re.fullmatch(r"[\x20-\x7e]+", query)
+            or not re.search(r"[A-Za-z]", query) or not 2 <= len(query.split()) <= 6
+        ):
+            raise ValueError("备选检索词必须是 2-6 个英文单词")
+        normalized = " ".join(query.split())
+        if normalized.casefold() not in {
+            resolved["core_phrase"].casefold(),
+            *(value.casefold() for value in resolved["alternate_queries"]),
+        }:
+            resolved["alternate_queries"].append(normalized)
     return resolved
 
 
@@ -121,10 +137,12 @@ def _fingerprint(context: PipelineContext, route: ProductSourceRoute) -> str:
         # Only fields consumed by this resolver determine the retrieval identity.
         form_keys = {
             route.search_keyword_field, route.exact_queries_field, route.title_field,
+            "main_image_subtitle",
             "title_en", "title_zh", "attributes", "description_zh", "vision_source_description",
         }
         evidence = {
             "title": draft.title.value,
+            "subtitle": draft.main_image_subtitle.value,
             "core_keyword": draft.core_keyword.value,
             "english_title": draft.listing.english_title.value,
             "search_terms": draft.listing.search_terms.value,
@@ -142,7 +160,7 @@ def _load_draft(path: Path | None) -> ProductDraft | None:
 
 def _translate_english_retrieval(
     facts: dict[str, Any], config: dict[str, str],
-) -> tuple[dict[str, str], dict[str, Any]]:
+) -> tuple[dict[str, Any], dict[str, Any]]:
     """Create a narrow Amazon retrieval phrase without rewriting publication copy."""
 
     base_url = (config.get("AIHUB_BASE_URL") or config.get("AIHUB_IMAGE_BASE_URL") or "").rstrip("/")
@@ -192,9 +210,15 @@ def _translate_english_retrieval(
     prompt = (
         "Convert the following Chinese ecommerce facts into literal English retrieval text for Amazon product "
         "search. Do not invent a brand, material, dimensions, functions, or bundle contents. Return one JSON "
-        "object with exactly these string keys: title, core_phrase, search_terms. title is a natural literal "
-        "product title; core_phrase is a concise 2-6 word physical product category; search_terms is a concise "
-        "English query. Use only ASCII English letters, digits, spaces, and ordinary punctuation.\nFacts: "
+        "object with title, core_phrase, search_terms (strings), and alternate_queries (an array of 1-3 strings). "
+        "title is a natural literal product title. core_phrase is a commercially searched 2-5 word noun phrase "
+        "combining the distinguishing SUBJECT and the whole-product CATEGORY, not an accessory or component. "
+        "Do not translate a playful product name or story literally into a search query. Omit 'concept', "
+        "'design', slogans, manufacturing process, and long action sequences from queries. "
+        "search_terms is a concise query, at most 6 words. alternate_queries use common marketplace synonyms "
+        "for the SAME subject and whole-product category, each 2-6 words. Retain the distinguishing subject; "
+        "do not broaden to unrelated generic toys, decor, or accessories. The queries are recall aids, "
+        "not claims of finding an identical product. Use only ASCII English text.\nFacts: "
         + json.dumps(facts, ensure_ascii=False)
     )
     audit["called"] = True
@@ -298,7 +322,18 @@ def resolve_retrieval_seed(
     ]
     keyword = _first_usable(keyword_candidates, route.language)
     title = _first_usable(title_candidates, route.language)
+    subtitle_value = str(draft.main_image_subtitle.value if draft else "").strip()
+    default_subtitle = ProductDraft().main_image_subtitle.value
+    if not subtitle_value or subtitle_value == default_subtitle:
+        subtitle_value = str(form_data.get("main_image_subtitle") or "").strip()
+    if subtitle_value == default_subtitle:
+        subtitle_value = ""
+    subtitle = _first_usable([subtitle_value], route.language)
     translation_audit: dict[str, Any] = {"called": False, "ok": True}
+    alternate_queries = [
+        value for raw in _values(form_data.get(route.exact_queries_field))
+        if (value := _usable(raw, route.language))
+    ][:3]
     source = "confirmed_source_fields"
 
     if route.language == ImageTextLanguage.EN and not (keyword or title):
@@ -319,15 +354,29 @@ def resolve_retrieval_seed(
             title = translated["title"]
             keyword = translated["search_terms"]
             core_phrase = translated["core_phrase"]
+            alternate_queries = translated.get("alternate_queries", [])
         else:
             core_phrase = ""
     else:
         core_phrase = ""
 
+    if route.language == ImageTextLanguage.EN and _contains_cjk(subtitle_value):
+        translated_subtitle, subtitle_audit = _translate_english_retrieval(
+            {"title": subtitle_value[:500], "attributes": "", "description": ""},
+            config or {},
+        )
+        translation_audit["subtitle"] = subtitle_audit
+        subtitle = translated_subtitle.get("search_terms", "")
+
     title = title or keyword
     keyword = keyword or title
     if not core_phrase and keyword:
-        core_phrase = extract_core_phrase(keyword, route.language)
+        # Short, explicit search phrases already contain the product identity.
+        # The title heuristic keeps only the last two words and can erase that subject.
+        if route.language == ImageTextLanguage.EN and 2 <= len(keyword.split()) <= 6:
+            core_phrase = keyword
+        else:
+            core_phrase = extract_core_phrase(keyword, route.language)
 
     if not title or not core_phrase:
         failed = {
@@ -346,7 +395,9 @@ def resolve_retrieval_seed(
         "status": "resolved", "input_fingerprint": fingerprint,
         "resolver_version": RETRIEVAL_SEED_VERSION,
         "source": route.source.value, "language": route.language.value,
-        "title": title, "search_terms": keyword, "core_phrase": core_phrase,
+        "title": title, "search_terms": keyword,
+        "subtitle_query": subtitle, "core_phrase": core_phrase,
+        "alternate_queries": alternate_queries,
         "resolution_source": source, "translation": translation_audit,
     }
     save_json(cache_path, resolved)

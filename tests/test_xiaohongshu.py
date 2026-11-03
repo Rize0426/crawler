@@ -69,6 +69,9 @@ class XiaohongshuExportTests(unittest.TestCase):
                 self.assertEqual(sheet.cell(5, 4).value, "独立小红书类目")
                 self.assertEqual(sheet.cell(5, 14).value, "均码")
                 self.assertEqual(sheet.cell(5, 9).value, "SPU-001")
+                merchant_column = next(cell.column for cell in sheet[2] if cell.value == "商家编码")
+                for row in range(3, sheet.max_row + 1):
+                    self.assertIsNone(sheet.cell(row, merchant_column).value)
                 self.assertTrue(all(sheet.cell(row, 2).value is None for row in range(6, sheet.max_row + 1)))
                 book.close()
 

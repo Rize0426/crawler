@@ -31,7 +31,7 @@ SLOTS = (
 )
 MAX_PRODUCTS = 100
 MAX_BYTES = 300_000_000
-CONTRACT_VERSION = "xiaohongshu-zip-v2"
+CONTRACT_VERSION = "xiaohongshu-zip-v3"
 DEFAULT_STOCK = 100
 
 
@@ -175,7 +175,7 @@ def _rows(product: ProductDraft, settings: XiaohongshuSettings) -> tuple[list[di
             2: title, 3: effective.get("brand"), 4: effective.get("category"), 5: _text(attributes),
             6: effective.get("freight_template"), 7: effective.get("weight_grams"), 9: spu,
             10: effective.get("return_policy"), 11: price, 12: price, 13: color, 14: size,
-            15: stock, 16: effective.get("logistics_plan"), 17: _value(sku.sku),
+            15: stock, 16: effective.get("logistics_plan"), 17: None,
         })
     if len(colors) > 1:
         errors.append("多颜色 SKU 需要逐颜色图片映射，不能将同一组商品图复制成不同颜色")

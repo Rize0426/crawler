@@ -76,8 +76,9 @@ class PipelineLogicTests(unittest.TestCase):
         seed = extract_seed_content(SEED_TXT.read_text(encoding="utf-8-sig"))
         template = IMAGE_PROMPT.read_text(encoding="utf-8-sig")
         self.assertNotIn(seed["title"], template)
-        self.assertIn("@图片1", template)
-        self.assertIn("@图片2", template)
+        prompt = image_generation.image_prompt("测试", seed["title"], template, external_reference_count=1)
+        self.assertIn("@图片1", prompt)
+        self.assertIn("@图片2", prompt)
         self.assertIn("{{product_copy}}", template)
 
     def test_four_image_modules_have_distinct_themes(self) -> None:
@@ -149,11 +150,13 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertEqual(image_generation.image_generation_retries({"AIHUB_IMAGE_RETRIES": "9"}), 2)
         self.assertEqual(image_generation.image_generation_retries({"AIHUB_IMAGE_RETRIES": "invalid"}), 2)
 
-    def test_image_prompt_template_hash_is_fixed(self) -> None:
-        self.assertEqual(
-            hashlib.sha256(IMAGE_PROMPT.read_bytes()).hexdigest(),
-            "2ea87bb53770f8147d991e06f711ed8f233100bf6e716f4d937ae69aa1dad4d2",
-        )
+    def test_platform_template_only_supplies_single_image_style(self) -> None:
+        template = IMAGE_PROMPT.read_text(encoding="utf-8-sig")
+        self.assertEqual(template.count("{{product_copy}}"), 1)
+        self.assertIn("16:9", template)
+        self.assertNotIn("Hero", template)
+        self.assertNotIn("@图片", template)
+        self.assertLess(len(template), 300)
 
     def test_image_prompt_template_is_selected_by_language(self) -> None:
         """运行时语言必须解析到各自模板，不允许调用方猜测文件名。"""
@@ -193,15 +196,14 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertNotEqual(english, chinese)
         self.assertEqual(english, _stage_idempotency_key(*common, "en"))
 
-    def test_chinese_image_prompt_has_only_the_confirmed_dynamic_slot_change(self) -> None:
-        """固定中文模板加入占位符后的内容，防止后续误改提示词主体。"""
+    def test_chinese_image_prompt_delegates_content_to_slot_contract(self) -> None:
+        """平台风格与槽位内容各定义一次，避免重复堆叠。"""
 
         template = IMAGE_PROMPT_CHINESE.read_text(encoding="utf-8-sig")
         self.assertEqual(template.count("{{product_copy}}"), 1)
-        self.assertEqual(
-            hashlib.sha256(IMAGE_PROMPT_CHINESE.read_bytes()).hexdigest(),
-            "965e0efafa38df105aaf00f6820ee91f3e2e51ea16e92345ae629cd63616b397",
-        )
+        self.assertIn("槽位合同", template)
+        self.assertNotIn("【参考图使用】", template)
+        self.assertLess(len(template), 300)
 
     def test_vision_description_reuses_image_api_with_ordered_models(self) -> None:
         """视觉描述复用生图 API 地址和密钥，但使用独立的文本视觉模型顺序。"""
@@ -763,8 +765,8 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertIn("稍后人工重试", result["error"])
         edits.assert_called_once()
 
-    def test_local_input_image_does_not_satisfy_external_reference_gate(self) -> None:
-        """本地输入主图不能因未声明来源而被当作外部商品参考图。"""
+    def test_original_only_generation_uploads_only_the_input_image(self) -> None:
+        """外部图缺失时仍可依照原图生成，输入角色如实记录。"""
         config = {
             "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
             "AIHUB_IMAGE_API_KEY": "test-key",
@@ -774,13 +776,15 @@ class PipelineLogicTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             input_image = Path(directory) / "input.jpg"
             Image.new("RGB", (32, 32), "blue").save(input_image)
-            with patch.object(image_generation, "http_multipart_json") as edits:
+            with patch.object(
+                image_generation, "_generate_image_from_references", return_value={"ok": True},
+            ) as generate:
                 result = image_generation.generate_detail_image(
                     config, "prompt", Path(directory) / "result.jpg", [input_image],
                 )
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["attempts"], 0)
-        edits.assert_not_called()
+            self.assertEqual(generate.call_args.args[3], [input_image])
+            self.assertEqual(generate.call_args.kwargs["reference_mode"], "input_main_only")
+        self.assertTrue(result["ok"])
 
     def test_chinese_detail_images_use_portrait_size_and_three_mib_limit(self) -> None:
         """淘宝和亚马逊中文详情图均固定输出 3:4，且不超过 3 MiB。"""
