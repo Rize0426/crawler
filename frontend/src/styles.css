@@ -208,6 +208,8 @@ button, input, textarea { font: inherit; }
 .job-strip > .el-button { align-self: center; margin: 0 12px; }
 .single-image-page > .el-progress { margin-bottom: 14px; }
 .pricing-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 16px; margin: 16px 0 0; }
+.pricing-currency { width: 160px; max-width: 100%; }
+.pricing-currency .el-segmented__item { min-width: 64px; }
 .pricing-summary > div { min-width: 0; }
 .pricing-summary dt { color: #65747b; font-size: 12px; }
 .pricing-summary dd { margin: 6px 0 0; font-size: 18px; font-weight: 600; overflow-wrap: anywhere; }

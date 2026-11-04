@@ -30,6 +30,7 @@ const imageTextLanguage = ref<'zh-CN' | 'en'>('en')
 const templateKey = ref('amazon-us-v1')
 watch(templateKey, (key) => {
   if (key === 'douyin-miaoshou-v1') imageTextLanguage.value = 'zh-CN'
+  if (key === 'miaoshou-crossborder-v1') imageTextLanguage.value = 'en'
 })
 const batches = useQuery({ queryKey: ['batches'], queryFn: api.listBatches })
 const templates = useQuery({ queryKey: ['platform-templates'], queryFn: api.listPlatformTemplates })
@@ -72,6 +73,7 @@ const statusLabel: Record<string, string> = {
 const templateLabel: Record<string, string> = {
   'amazon-us-v1': 'Amazon 美国站 · 当前模板',
   'douyin-miaoshou-v1': '抖音 · 妙手模板 v1',
+  'miaoshou-crossborder-v1': '跨境电商 · 妙手英文模板',
 }
 const productSourceLabel: Record<string, string> = { amazon: '亚马逊源', taobao: '淘宝源' }
 const imageLanguageLabel: Record<string, string> = { en: 'English', 'zh-CN': '中文' }
@@ -135,7 +137,7 @@ const templateWidth = computed(() => textColumnWidth(
           <el-segmented v-model="productSource" :options="[{ label: '淘宝源', value: 'taobao' }, { label: '亚马逊源', value: 'amazon' }]" />
         </el-form-item>
         <el-form-item label="生成图片文案" required>
-          <el-segmented v-model="imageTextLanguage" :options="[{ label: '中文', value: 'zh-CN' }, { label: 'English', value: 'en' }]" />
+          <el-segmented v-model="imageTextLanguage" :disabled="templateKey !== 'amazon-us-v1'" :options="[{ label: '中文', value: 'zh-CN' }, { label: 'English', value: 'en' }]" />
         </el-form-item>
         <el-form-item label="目标平台模板" required>
           <el-select v-model="templateKey" style="width: 100%">

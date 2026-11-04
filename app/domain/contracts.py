@@ -256,13 +256,18 @@ class ProductDraft(BaseModel):
     @model_validator(mode="after")
     def refresh_processing_price(self) -> "ProductDraft":
         """Processing prices are derived facts, including when reading old snapshots."""
-        if self.form_data.get("product_processing_profile") != "miaoshou-v1":
+        overseas = self.form_data.get("publication_template") == "miaoshou-crossborder-v1"
+        if self.form_data.get("product_processing_profile") != "miaoshou-v1" and not overseas:
             return self
         from app.domain.pricing import calculate_product_pricing
 
+        settings = dict(self.form_data.get("pricing_settings") or {})
+        if overseas:
+            settings["mode"] = "overseas"
+            settings.setdefault("currency", "USD")
         pricing = calculate_product_pricing((
             self.product_length.value, self.product_width.value, self.product_height.value,
-        ))
+        ), settings)
         if pricing is None:
             self.form_data.pop("pricing", None)
         else:

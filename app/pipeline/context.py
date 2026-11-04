@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.domain.contracts import ImageTextLanguage, ProductDraft
 from app.io_utils import atomic_write_text, save_json
-from app.importers.product_document import parse_product_sections
+from app.generation.detail_content import detail_sources_from_fields
 from app.product_sources.contracts import ProductSourceKind
 
 
@@ -156,14 +156,23 @@ def context_from_product(
     action_images: list[Path] = []
     action_facts: list[str] = []
     evidence = form_data.get("_processing_action_reference")
-    if template_key == "douyin-miaoshou-v1" and isinstance(evidence, dict) and evidence.get("source") == "product_processing":
-        original = next((asset for asset in draft.assets if asset.valid
-                         and str(asset.id) == evidence.get("original_asset_id")
-                         and asset.origin == "product_processing"
-                         and asset.sha256 == evidence.get("original_sha256")), None)
+    if template_key in {"douyin-miaoshou-v1", "miaoshou-crossborder-v1"} and isinstance(evidence, dict) and evidence.get("source") == "product_processing":
+        sources = evidence.get("sources") or [evidence]
+        originals_valid = isinstance(sources, list) and bool(sources)
+        for action_source in sources if isinstance(sources, list) else []:
+            if not isinstance(action_source, dict):
+                originals_valid = False
+                break
+            original = next((asset for asset in draft.assets if asset.valid
+                             and str(asset.id) == action_source.get("original_asset_id")
+                             and asset.origin == "product_processing"
+                             and asset.sha256 == action_source.get("original_sha256")), None)
+            if not (original and Path(original.path).is_file()
+                    and hashlib.sha256(Path(original.path).read_bytes()).hexdigest() == action_source.get("original_sha256")):
+                originals_valid = False
+                break
         path = Path(str(evidence.get("path") or ""))
-        if (original and Path(original.path).is_file() and path.is_file()
-                and hashlib.sha256(Path(original.path).read_bytes()).hexdigest() == evidence.get("original_sha256")
+        if (originals_valid and path.is_file()
                 and hashlib.sha256(path.read_bytes()).hexdigest() == evidence.get("sha256")):
             action_images = [path]
             action_facts = [str(value) for value in evidence.get("facts", []) if str(value).strip()]
@@ -214,19 +223,7 @@ def context_from_product(
     )))
     generation_product_copy = "\n".join(filter(None, (seed_text, color_copy)))
     dimension_details = source_text("dimension_details")
-    if "attributes" in form_data:
-        attributes = "\n".join(source_lines("attributes"))
-        detail_sections = parse_product_sections(attributes)
-        # 已清空的属性不从导入时的隐藏字段补回；无分区的手工属性供两张细节图使用。
-        detail_facts = {
-            slot: detail_sections.get(field, "") if detail_sections else attributes
-            for slot, field in (("02_detail_closeup", "design_inspiration"), ("03_features_function", "function"))
-        }
-    else:
-        detail_facts = {
-            "02_detail_closeup": source_text("design_inspiration"),
-            "03_features_function": source_text("function"),
-        }
+    detail_facts = detail_sources_from_fields(form_data)
     seed_path = input_dir / "seed_listing.txt"
     facts_path = input_dir / "product_facts.json"
     draft_path = input_dir / "product_draft.json"
@@ -294,7 +291,7 @@ def context_from_product(
                 "component_colors": draft.component_colors,
                 "dimensions_mm": [draft.product_length.value, draft.product_width.value, draft.product_height.value],
             },
-        } if template_key == "douyin-miaoshou-v1" else {}),
+        } if template_key in {"douyin-miaoshou-v1", "miaoshou-crossborder-v1"} else {}),
         "prepared_white_main_sha256": next((
             asset.sha256 for asset in draft.assets
             if asset.valid and asset.role.value == "main" and asset.origin == "product_processing"
@@ -323,6 +320,35 @@ def context_from_product(
             for item in draft.skus
         ],
     }
+    if template_key == "miaoshou-crossborder-v1":
+        from app.export.crossborder import publication_issues
+
+        issues = publication_issues(draft)
+        if issues:
+            raise ValueError("跨境英文文案未通过检查：" + "；".join(issue.message for issue in issues))
+        english_copy = "\n".join(filter(None, (
+            draft_title, str(draft.listing.description.value or ""),
+            str(form_data.get("attributes") or ""),
+            *[str(bullet.value or "") for bullet in draft.listing.bullet_points],
+        )))
+        facts.update(
+            title_zh="", title=draft_title, product_name=draft_title,
+            product_info=str(draft.listing.description.value or ""),
+            generation_product_copy=english_copy,
+            specification_copy="\n".join(
+                f"{label}: {value} mm" for label, value in (
+                    ("Length", draft.product_length.value), ("Width", draft.product_width.value),
+                    ("Height", draft.product_height.value),
+                ) if value is not None
+            ) + ("\n" + dimension_details if dimension_details else ""),
+        )
+        facts["main_image_template"]["language"] = "en"
+        facts["generation_contract"] += (
+            "\nAll visible copy must be English. Use only the approved factual English copy. "
+            "No superlatives, promotional, medical, safety, certification or environmental claims. "
+            "No third-party brands, logos or character names."
+        )
+        atomic_write_text(seed_path, english_copy)
     # 导出业务事实每次刷新，生图输入按确认版本保留独立快照。
     save_json(facts_path, facts)
     atomic_write_text(draft_path, draft.model_dump_json(indent=2))

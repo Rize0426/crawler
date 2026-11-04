@@ -21,6 +21,7 @@ import {
   ElRadioGroup,
   ElRadioButton,
   ElSelect,
+  ElSegmented,
   ElTabPane,
   ElTable,
   ElTableColumn,
@@ -143,12 +144,14 @@ const selectedTemplate = computed(() => (templates.data.value ?? []).find(
 ))
 const templateLabel = computed(() => selectedTemplate.value?.label ?? batch.data.value?.template_key ?? '平台模板')
 const templateKey = computed(() => batch.data.value?.template_key ?? '')
-const isMiaoshouForm = computed(() => templateKey.value === 'douyin-miaoshou-v1')
+const isCrossborder = computed(() => templateKey.value === 'miaoshou-crossborder-v1')
+const isDomesticMiaoshou = computed(() => templateKey.value === 'douyin-miaoshou-v1')
+const isMiaoshouForm = computed(() => isDomesticMiaoshou.value || isCrossborder.value)
 const isAmazonForm = computed(() => templateKey.value === 'amazon-us-v1')
 const xiaohongshuExport = useQuery({
   queryKey: computed(() => ['xiaohongshu-export', batchId.value]),
   queryFn: () => api.getXiaohongshuExport(batchId.value),
-  enabled: computed(() => hasBatchId.value && isMiaoshouForm.value && store.activeTab === 'results'),
+  enabled: computed(() => hasBatchId.value && isDomesticMiaoshou.value && store.activeTab === 'results'),
 })
 const xiaohongshuSettings = ref<XiaohongshuSettings | null>(null)
 const xiaohongshuDirty = ref(false)
@@ -180,7 +183,32 @@ function xiaohongshuOverride(key: string) {
 const xiaohongshuCategory = xiaohongshuOverride('category')
 const xiaohongshuSize = xiaohongshuOverride('size')
 const xiaohongshuBrand = xiaohongshuOverride('brand')
-const automaticPricing = computed(() => localDraft.value?.form_data.product_processing_profile === 'miaoshou-v1')
+const automaticPricing = computed(() => isCrossborder.value || localDraft.value?.form_data.product_processing_profile === 'miaoshou-v1')
+const pricingSettings = computed(() => ({
+  mode: isCrossborder.value ? 'overseas' : 'domestic',
+  currency: isCrossborder.value ? 'USD' : 'CNY',
+  exchange_rate: 6.6644, target_margin: isCrossborder.value ? 0.9656 : 0.84, discount: 1,
+  ...(localDraft.value?.form_data.pricing_settings as Record<string, unknown> ?? {}),
+}))
+function setPricingSetting(key: string, value: unknown) {
+  if (localDraft.value) localDraft.value.form_data.pricing_settings = { ...pricingSettings.value, [key]: value }
+}
+const pricingMargin = computed({
+  get: () => Math.round(Number(pricingSettings.value.target_margin) * 10000) / 100,
+  set: (value: number) => setPricingSetting('target_margin', value / 100),
+})
+const pricingExchangeRate = computed({
+  get: () => Number(pricingSettings.value.exchange_rate),
+  set: (value: number) => setPricingSetting('exchange_rate', value),
+})
+const pricingDiscount = computed({
+  get: () => Number(pricingSettings.value.discount) * 10,
+  set: (value: number) => setPricingSetting('discount', value / 10),
+})
+const pricingCurrency = computed({
+  get: () => String(pricingSettings.value.currency),
+  set: (value: string) => setPricingSetting('currency', value),
+})
 const pricingDimensions = computed(() => [
   localDraft.value?.product_length.value,
   localDraft.value?.product_width.value,
@@ -190,8 +218,8 @@ const validPricingDimensions = computed(() => pricingDimensions.value.every(
   (value) => typeof value === 'number' && Number.isFinite(value) && value > 0,
 ))
 const pricingPreview = useQuery({
-  queryKey: computed(() => ['product-pricing', localDraft.value?.id, ...pricingDimensions.value]),
-  queryFn: () => api.previewProductPricing(pricingDimensions.value as [number, number, number]),
+  queryKey: computed(() => ['product-pricing', localDraft.value?.id, ...pricingDimensions.value, pricingSettings.value]),
+  queryFn: () => api.previewProductPricing(pricingDimensions.value as [number, number, number], pricingSettings.value),
   enabled: computed(() => automaticPricing.value && validPricingDimensions.value),
   retry: false,
 })
@@ -203,8 +231,10 @@ watch([() => pricingPreview.data.value, automaticPricing, validPricingDimensions
   if (!automatic || !localDraft.value) return
   for (const sku of localDraft.value.skus) sku.price.value = valid && pricing ? Number(pricing.final_price) : null
 }, { immediate: true })
-const resultFileLabel = computed(() => isMiaoshouForm.value ? '妙手批量导入 XLSX' : 'Amazon 批量导入 XLSX')
+const resultFileLabel = computed(() => isCrossborder.value ? '妙手跨境批量导入 XLSX' : isMiaoshouForm.value ? '妙手批量导入 XLSX' : 'Amazon 批量导入 XLSX')
 const imageStrategyLabels: Record<string, string> = {
+  'en-six-v1': '英文六图（旧版）',
+  'en-six-v2': '英文六图 · 1024×1024 · 每张 ≤2 MB',
   'zh-cn-six-v1': '中文六图',
   'zh-cn-six-v2': '中文六图',
   'amazon-detail-four-v1': 'Amazon 四图',
@@ -231,6 +261,13 @@ const dimensionDetails = computed({
     if (localDraft.value) localDraft.value.form_data.dimension_details = value
   },
 })
+const crossborderCategory = computed({
+  get: () => String(localDraft.value?.form_data.source_category ?? ''),
+  set: (value: string) => {
+    if (localDraft.value) localDraft.value.form_data.source_category = value
+  },
+})
+const crossborderCopyError = computed(() => String(localDraft.value?.form_data._crossborder_copy_error ?? ''))
 const generatedProducts = computed<GeneratedImageProduct[]>(() => generatedImages.data.value?.products ?? [])
 const canRefreshExport = computed(() => (
   (isMiaoshouForm.value || isAmazonForm.value)
@@ -253,7 +290,6 @@ const productBlockerCount = (productId: string) => (
   blockers.data.value ?? []
 ).filter((item) => item.product_id === productId).reduce((count, item) => count + (item.issue_count ?? 1), 0)
 const productStatus = (productId: string) => productById.value.get(productId)?.status ?? 'draft'
-const stageSnapshot = (product: unknown) => (product as { stage_snapshot?: ProductDraft['stage_snapshot'] }).stage_snapshot || {}
 const stageProgressLabel = (product: unknown) => productStageLabel(product as ProductDraft, statusLabel)
 const executionInfo = (product: unknown) => productExecutionInfo(product as ProductDraft)
 function imageForSlot(productImages: GeneratedImageProduct, slot: string) {
@@ -979,7 +1015,7 @@ async function approveGeneratedSubjectReview(productId: string) {
 async function refreshLatestExport() {
   refreshingExport.value = true
   try {
-    if (isMiaoshouForm.value && xiaohongshuDirty.value) await saveXiaohongshuSettings()
+    if (isDomesticMiaoshou.value && xiaohongshuDirty.value) await saveXiaohongshuSettings()
     await api.refreshBatchExport(batchId.value)
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['artifacts', batchId.value] }),
@@ -987,7 +1023,7 @@ async function refreshLatestExport() {
       queryClient.invalidateQueries({ queryKey: ['batch', batchId.value] }),
       queryClient.invalidateQueries({ queryKey: ['xiaohongshu-export', batchId.value] }),
     ])
-    ElMessage.success(isMiaoshouForm.value ? '抖音 XLSX 和小红书压缩包已刷新' : '最新 XLSX 已生成')
+    ElMessage.success(isDomesticMiaoshou.value ? '抖音 XLSX 和小红书压缩包已刷新' : '最新 XLSX 已生成')
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '刷新 XLSX 失败')
   } finally {
@@ -1100,10 +1136,14 @@ onBeforeUnmount(() => {
           <main v-if="localDraft" ref="editorRef" class="editor" tabindex="0" aria-label="商品表单">
             <el-alert v-if="conflictMessage" :title="conflictMessage" type="warning" show-icon :closable="false" />
             <section v-if="isMiaoshouForm" class="form-section">
-              <div class="section-heading"><div><h2>妙手商品信息</h2><p>对应模板的商品ID、商品标题和商品属性；主图与详情图由六图流程自动填入。</p></div><el-tag effect="plain">17 列模板</el-tag></div>
+              <div class="section-heading"><h2>{{ isCrossborder ? '妙手跨境商品信息' : '妙手商品信息' }}</h2><el-tag effect="plain">{{ isCrossborder ? '22 列模板' : '17 列模板' }}</el-tag></div>
+              <el-alert v-if="isCrossborder && crossborderCopyError" :title="crossborderCopyError" type="error" show-icon :closable="false" />
               <el-form label-position="top" class="form-grid" :disabled="editingLocked">
                 <el-form-item label="商品ID" required><el-input v-model="localDraft.spu.value" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.spu)" /><small class="field-source">同一商品的多个 SKU 共用该商品ID</small></el-form-item>
-                <el-form-item label="中文商品标题" required><el-input v-model="localDraft.title.value" :minlength="selectedTemplate?.title_min_length ?? 1" :maxlength="selectedTemplate?.title_max_length ?? 150" show-word-limit @update:model-value="markManual(localDraft.title)" /><small class="field-source">1-150 个字符 · {{ sourceLabel[localDraft.title.source] }}</small></el-form-item>
+                <el-form-item :label="isCrossborder ? '英文商品标题' : '中文商品标题'" required><el-input v-model="localDraft.title.value" :minlength="selectedTemplate?.title_min_length ?? 1" :maxlength="selectedTemplate?.title_max_length ?? 150" show-word-limit @update:model-value="markManual(localDraft.title)" /><small class="field-source">1-150 个字符 · {{ sourceLabel[localDraft.title.source] }}</small></el-form-item>
+                <el-form-item v-if="isCrossborder" label="英文商品描述" class="form-field-wide"><el-input v-model="localDraft.listing.description.value" type="textarea" :rows="4" @update:model-value="markManual(localDraft.listing.description)" /></el-form-item>
+                <el-form-item v-if="isCrossborder" label="重量（kg）"><el-input-number v-model="localDraft.weight.value" :min="0" :precision="3" controls-position="right" @update:model-value="markManual(localDraft.weight)" /></el-form-item>
+                <el-form-item v-if="isCrossborder" label="货源类目（英文）"><el-input v-model="crossborderCategory" clearable /></el-form-item>
                 <el-form-item label="主标题"><el-input v-model="localDraft.main_image_title.value" @update:model-value="markManual(localDraft.main_image_title)" /></el-form-item>
                 <el-form-item label="副标题"><el-input v-model="localDraft.main_image_subtitle.value" @update:model-value="markManual(localDraft.main_image_subtitle)" /></el-form-item>
                 <el-form-item label="材质"><el-input v-model="localDraft.material.value" @update:model-value="markManual(localDraft.material)" /></el-form-item>
@@ -1112,10 +1152,10 @@ onBeforeUnmount(() => {
                 <el-form-item label="商品宽度（mm）"><el-input-number v-model="localDraft.product_width.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.product_width)" /></el-form-item>
                 <el-form-item label="商品高度（mm）"><el-input-number v-model="localDraft.product_height.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.product_height)" /></el-form-item>
                 <el-form-item label="尺寸明细（04 图）" class="form-field-wide"><el-input v-model="dimensionDetails" type="textarea" :rows="5" /></el-form-item>
-                <el-form-item label="商品属性" class="form-field-wide"><el-input v-model="miaoshouAttributes" type="textarea" :rows="3" maxlength="1000" show-word-limit placeholder="可填写材质、功能、适用场景等已确认事实；选填" /><small class="field-source">写入模板 Q 列；请勿填写未经确认的品牌、材质或认证</small></el-form-item>
-                <el-form-item label="小红书类目"><el-input v-model="xiaohongshuCategory" placeholder="留空继承批次小红书类目" clearable /></el-form-item>
-                <el-form-item label="小红书品牌"><el-input v-model="xiaohongshuBrand" placeholder="留空继承批次品牌" clearable /></el-form-item>
-                <el-form-item label="小红书尺码"><el-input v-model="xiaohongshuSize" placeholder="留空继承批次尺码" clearable /></el-form-item>
+                <el-form-item label="商品属性" class="form-field-wide"><el-input v-model="miaoshouAttributes" type="textarea" :rows="3" maxlength="1000" show-word-limit placeholder="可填写材质、功能、适用场景等已确认事实；选填" /><small v-if="!isCrossborder" class="field-source">写入模板 Q 列；请勿填写未经确认的品牌、材质或认证</small></el-form-item>
+                <el-form-item v-if="isDomesticMiaoshou" label="小红书类目"><el-input v-model="xiaohongshuCategory" placeholder="留空继承批次小红书类目" clearable /></el-form-item>
+                <el-form-item v-if="isDomesticMiaoshou" label="小红书品牌"><el-input v-model="xiaohongshuBrand" placeholder="留空继承批次品牌" clearable /></el-form-item>
+                <el-form-item v-if="isDomesticMiaoshou" label="小红书尺码"><el-input v-model="xiaohongshuSize" placeholder="留空继承批次尺码" clearable /></el-form-item>
               </el-form>
             </section>
 
@@ -1137,13 +1177,20 @@ onBeforeUnmount(() => {
             </section>
 
             <section v-if="automaticPricing" class="form-section" aria-label="商品定价">
-              <div class="section-heading"><h2>商品定价（CNY）</h2><span v-if="pricingPreview.isFetching.value">计算中...</span></div>
+              <div class="section-heading"><h2>{{ isCrossborder ? '国外定价' : '国内定价' }}（{{ pricingCurrency }}）</h2><span v-if="pricingPreview.isFetching.value">计算中...</span></div>
+              <el-form label-position="top" class="form-grid" :disabled="editingLocked">
+                <el-form-item label="目标毛利率（%）"><el-input-number v-model="pricingMargin" :min="0" :max="99.99" :precision="2" :step="0.01" controls-position="right" /></el-form-item>
+                <el-form-item label="折扣"><el-input-number v-model="pricingDiscount" :min="0.1" :max="10" :precision="1" controls-position="right" /></el-form-item>
+                <el-form-item v-if="isCrossborder" label="导出货币"><el-segmented v-model="pricingCurrency" class="pricing-currency" block :options="['USD', 'CNY']" /></el-form-item>
+                <el-form-item v-if="isCrossborder" label="汇率（1 USD = CNY）"><el-input-number v-model="pricingExchangeRate" :min="0.0001" :precision="4" :step="0.01" controls-position="right" /></el-form-item>
+              </el-form>
               <el-alert v-if="pricingError" :title="pricingError" type="warning" show-icon :closable="false" />
               <dl class="pricing-summary">
                 <div><dt>产品体积（cm³）</dt><dd>{{ pricingPreview.data.value?.volume_cm3 ?? '-' }}</dd></div>
                 <div><dt>生产成本（元）</dt><dd>{{ pricingPreview.data.value?.production_cost_display ?? '-' }}</dd></div>
-                <div><dt>理论售价（元）</dt><dd>{{ pricingPreview.data.value?.rounded_price ?? '-' }}</dd></div>
-                <div><dt>最终售价（元）</dt><dd>{{ pricingPreview.data.value?.final_price ?? '-' }}</dd></div>
+                <div><dt>理论售价（{{ pricingCurrency }}）</dt><dd>{{ pricingPreview.data.value?.rounded_price ?? '-' }}</dd></div>
+                <div><dt>最终售价（{{ pricingCurrency }}）</dt><dd>{{ pricingPreview.data.value?.final_price ?? '-' }}</dd></div>
+                <div v-if="isCrossborder"><dt>美元售价（USD）</dt><dd>{{ pricingPreview.data.value?.usd_price ?? '-' }}</dd></div>
                 <div><dt>实际毛利率</dt><dd>{{ pricingPreview.data.value ? `${pricingPreview.data.value.actual_margin}%` : '-' }}</dd></div>
               </dl>
             </section>
@@ -1236,12 +1283,12 @@ onBeforeUnmount(() => {
           <div><span>有问题的商品/批次</span><strong>{{ blockers.data.value?.length ?? 0 }}</strong></div>
         </div>
         <section class="result-actions">
-          <a v-if="isMiaoshouForm || isAmazonForm" class="el-button el-button--primary" :href="`/api/v1/batches/${batchId}/result.xlsx`"><Download :size="16" />{{ isMiaoshouForm ? '下载抖音妙手 XLSX' : '下载 Amazon 批量导入 XLSX' }}</a>
+          <a v-if="isMiaoshouForm || isAmazonForm" class="el-button el-button--primary" :href="`/api/v1/batches/${batchId}/result.xlsx`"><Download :size="16" />{{ isCrossborder ? '下载妙手跨境 XLSX' : isMiaoshouForm ? '下载抖音妙手 XLSX' : '下载 Amazon 批量导入 XLSX' }}</a>
           <a v-if="isMiaoshouForm || isAmazonForm" class="el-button" :href="`/api/v1/batches/${batchId}/validated-result.xlsx`"><FileCheck2 :size="16" />下载仅通过校验的数据</a>
-          <el-button v-if="isMiaoshouForm || isAmazonForm" :icon="FileCheck2" :loading="refreshingExport" :disabled="!canRefreshExport" @click="refreshLatestExport">{{ isMiaoshouForm ? '重新导出抖音与小红书' : '重新生成最新 XLSX' }}</el-button>
-          <template v-if="isMiaoshouForm"><a v-for="(item, index) in xiaohongshuPackages" :key="item.id" class="el-button el-button--primary" :href="`/api/v1/artifacts/${item.id}/download`"><Download :size="16" />下载小红书妙手 ZIP{{ xiaohongshuPackages.length > 1 ? `（${index + 1}）` : '' }}</a></template>
+          <el-button v-if="isMiaoshouForm || isAmazonForm" :icon="FileCheck2" :loading="refreshingExport" :disabled="!canRefreshExport" @click="refreshLatestExport">{{ isDomesticMiaoshou ? '重新导出抖音与小红书' : '重新生成最新 XLSX' }}</el-button>
+          <template v-if="isDomesticMiaoshou"><a v-for="(item, index) in xiaohongshuPackages" :key="item.id" class="el-button el-button--primary" :href="`/api/v1/artifacts/${item.id}/download`"><Download :size="16" />下载小红书妙手 ZIP{{ xiaohongshuPackages.length > 1 ? `（${index + 1}）` : '' }}</a></template>
         </section>
-        <section v-if="isMiaoshouForm" class="form-section">
+        <section v-if="isDomesticMiaoshou" class="form-section">
           <div class="section-heading xiaohongshu-heading"><h2>小红书妙手导出</h2><el-tag effect="plain">{{ xiaohongshuStatus }} · {{ xiaohongshuExport.data.value?.ready_count ?? 0 }} 个商品</el-tag></div>
           <el-form v-if="xiaohongshuSettings" label-position="top" class="form-grid" @input="xiaohongshuDirty = true" @change="xiaohongshuDirty = true">
             <el-form-item label="品牌"><el-input v-model="xiaohongshuSettings.brand" maxlength="200" /></el-form-item>

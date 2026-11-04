@@ -236,8 +236,8 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  previewProductPricing: (dimensions: [number, number, number]) => request<ProductPricing>('/api/v1/product-pricing', {
-    method: 'POST', headers, body: JSON.stringify({ dimensions_mm: dimensions }),
+  previewProductPricing: (dimensions: [number, number, number], settings?: Record<string, unknown>) => request<ProductPricing>('/api/v1/product-pricing', {
+    method: 'POST', headers, body: JSON.stringify({ dimensions_mm: dimensions, settings }),
   }),
   processProducts: (id: string, files: File[], mode: 'single_product' | 'per_image') => {
     const body = new FormData()

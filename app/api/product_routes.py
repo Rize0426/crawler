@@ -14,7 +14,7 @@ router = APIRouter(prefix="/api/v1")
 @router.post("/product-pricing", response_model=ProductPricing)
 def preview_product_pricing(payload: ProductPricingRequest, user_id: User) -> ProductPricing:
     try:
-        return calculate_product_pricing(payload.dimensions_mm)
+        return calculate_product_pricing(payload.dimensions_mm, payload.settings)
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
@@ -57,6 +57,9 @@ def create_product(batch_id: UUID, draft: ProductDraft, db: Db, user_id: User) -
         raise HTTPException(status_code=422, detail="单批最多 20 个商品")
     draft.batch_id = batch_id
     draft.form_data.pop("_processing_action_reference", None)
+    if batch.template_key == "miaoshou-crossborder-v1":
+        draft.form_data["publication_template"] = batch.template_key
+        draft.refresh_processing_price()
     record = ProductRecord(
         id=draft.id, batch_id=batch_id, version=draft.version, status=draft.status.value,
         spu=draft.spu.value, draft=draft.model_dump(mode="json"),
@@ -152,8 +155,17 @@ def patch_product(product_id: UUID, payload: ProductPatch, db: Db, user_id: User
     # A client cannot disable automatic pricing by removing the processing marker.
     if record.draft.get("form_data", {}).get("product_processing_profile") == "miaoshou-v1":
         draft.form_data["product_processing_profile"] = "miaoshou-v1"
+    if record.draft.get("form_data", {}).get("publication_template") == "miaoshou-crossborder-v1":
+        draft.form_data["publication_template"] = "miaoshou-crossborder-v1"
     try:
         draft.refresh_processing_price()
+        if draft.form_data.get("publication_template") == "miaoshou-crossborder-v1":
+            from app.config import load_dotenv
+            from app.export.copy_adapter import adapt_listing_for_template
+            from app.paths import ROOT
+
+            draft, audit = adapt_listing_for_template(draft, "miaoshou-crossborder-v1", load_dotenv(ROOT / ".env"))
+            draft.form_data["_publication_copy_audit"] = audit
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     draft.id = record.id

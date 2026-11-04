@@ -14,8 +14,8 @@ from app.diagnostics import diagnostic_context, diagnostic_event, diagnostic_pha
 from app.generation.rate_limit import image_request_slot
 from app.generation.images import _image_progress_heartbeat
 from app.http_client import HttpRequestError, http_json, http_multipart_json
-from app.product_processing import prepare_product
-from tests.test_product_processing import extraction
+from app.product_processing import _validated_extraction, prepare_product
+from tests.test_product_processing import extraction, semantic_extraction
 
 
 def events(path):
@@ -23,6 +23,26 @@ def events(path):
 
 
 class ProcessingDiagnosticsTests(TestCase):
+    def test_recognition_schema_diagnostics_preserve_field_paths_without_response_content(self):
+        with TemporaryDirectory() as directory:
+            trace = Path(directory) / "trace.jsonl"
+            payload = semantic_extraction()
+            payload["dominant_color"] = {"private-response": "private-value"}
+            with diagnostic_context(trace_path=trace), self.assertRaises(ValueError):
+                _validated_extraction({"id": "recognition-test-id", "output_text": json.dumps(payload)}, 1)
+            record = next(item for item in events(trace) if item["event"] == "recognition_validation_failed")
+            self.assertEqual(record["response_id"], "recognition-test-id")
+            self.assertIn({"field": "dominant_color", "type": "string_type"}, record["errors"])
+            self.assertNotIn("private-response", trace.read_text())
+            self.assertNotIn("private-value", trace.read_text())
+
+    def test_recognition_non_object_response_is_a_recorded_validation_failure(self):
+        with TemporaryDirectory() as directory:
+            trace = Path(directory) / "trace.jsonl"
+            with diagnostic_context(trace_path=trace), self.assertRaisesRegex(ValueError, "JSON object"):
+                _validated_extraction({"output_text": "[]"}, 1)
+            self.assertEqual(events(trace)[-1]["reason"], "expected_object")
+
     def test_http_open_read_decode_and_correlation_are_recorded_without_content(self):
         for multipart in (False, True):
             with self.subTest(multipart=multipart), TemporaryDirectory() as directory:

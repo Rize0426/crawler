@@ -10,7 +10,7 @@ _SECTION_NAMES = {
     "产品名称": "product_name", "商品名称": "product_name", "商品标题": "product_name",
     "产品尺寸": "dimension_details", "商品尺寸": "dimension_details",
     "打印配置": "print_configuration",
-    "设计灵感": "design_inspiration", "功能": "function",
+    "设计灵感": "design_inspiration", "特点细节": "feature_details", "功能": "function",
 }
 _METADATA_LABEL = re.compile(
     r"^(?:商品\s*id|spu(?:编码)?|(?:商品)?sku(?:编码|编号|价格|库存|规格名称)?|规格[123](?:名称)?|价格|库存)$", re.I,
@@ -67,7 +67,9 @@ def parse_product_sections(text: str) -> dict[str, str]:
 
 def format_product_attributes(sections: dict[str, str]) -> str:
     blocks: list[str] = []
-    for field, label in (("design_inspiration", "设计灵感"), ("function", "功能")):
+    for field, label in (
+        ("design_inspiration", "设计灵感"), ("feature_details", "特点细节"), ("function", "功能"),
+    ):
         lines = [re.sub(r"^[-*•·]\s*", "", line.strip()) for line in sections.get(field, "").splitlines()]
         if any(lines):
             blocks.append(f"{label}：\n" + "\n".join(f"- {line}" for line in lines if line))

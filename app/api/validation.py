@@ -8,6 +8,10 @@ from app.export.templates import get_platform_template
 
 def validate_product(product: ProductDraft, template_key: str = "amazon-us-v1") -> list[ValidationIssue]:
     template = get_platform_template(template_key)
+    if template_key == "miaoshou-crossborder-v1":
+        from app.export.crossborder import publication_issues
+
+        return _validate_douyin_miaoshou(product) + publication_issues(product)
     if template.validation_profile == "douyin-miaoshou-v1":
         return _validate_douyin_miaoshou(product)
     if template.validation_profile != "amazon-us":

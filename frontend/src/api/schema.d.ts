@@ -1242,6 +1242,33 @@ export interface components {
             /** Export Profile */
             export_profile: string;
         };
+        /** PricingSettings */
+        PricingSettings: {
+            /**
+             * Mode
+             * @default domestic
+             * @enum {string}
+             */
+            mode: "domestic" | "overseas";
+            /**
+             * Currency
+             * @default CNY
+             * @enum {string}
+             */
+            currency: "CNY" | "USD";
+            /** Target Margin */
+            target_margin?: number | string | null;
+            /**
+             * Exchange Rate
+             * @default 6.6644
+             */
+            exchange_rate: number | string;
+            /**
+             * Discount
+             * @default 1
+             */
+            discount: number | string;
+        };
         /**
          * ProductDraft
          * @description 商品/SPU 级标准输入；所有导入方式必须生成此结构。
@@ -1411,6 +1438,23 @@ export interface components {
              * @default CNY
              */
             currency: string;
+            /**
+             * Mode
+             * @default domestic
+             */
+            mode: string;
+            /**
+             * Target Margin
+             * @default 84.00
+             */
+            target_margin: string;
+            /**
+             * Exchange Rate
+             * @default 6.6644
+             */
+            exchange_rate: string;
+            /** Usd Price */
+            usd_price?: string | null;
             /** Volume Cm3 */
             volume_cm3: string;
             /** Production Cost */
@@ -1428,6 +1472,7 @@ export interface components {
         };
         /** ProductPricingRequest */
         ProductPricingRequest: {
+            settings?: components["schemas"]["PricingSettings"] | null;
             /** Dimensions Mm */
             dimensions_mm: [
                 number,

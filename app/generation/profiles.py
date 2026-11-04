@@ -58,6 +58,17 @@ def image_profile(
 
     normalized = ImageTextLanguage(language)
     detail_modules = modules or load_image_modules(IMAGE_MODULES_CONFIG)
+    if template_key == "miaoshou-crossborder-v1":
+        from app.generation.crossborder import OUTPUT_SIZE as CROSSBORDER_SIZE
+
+        if normalized != ImageTextLanguage.EN:
+            raise ValueError("CROSSBORDER_IMAGE_LANGUAGE_MUST_BE_EN")
+        return ImageProfile("en-six", "en-six-v2", (
+            ImageSlotSpec(PRODUCT_MAIN_TEXT_SLOT, "generated_main", 1, CROSSBORDER_SIZE, "主图、详情图"),
+            ImageSlotSpec(PRODUCT_MAIN_PLAIN_SLOT, "generated_main", 2, CROSSBORDER_SIZE, "主图、详情图"),
+            *(ImageSlotSpec(str(module["slot"]), "detail", index + 3, CROSSBORDER_SIZE, str(module.get("brief") or "详情图"))
+              for index, module in enumerate(detail_modules)),
+        ))
     if template_key == "douyin-miaoshou-v1":
         if normalized != ImageTextLanguage.ZH_CN:
             raise ValueError("MIAOSHOU_IMAGE_LANGUAGE_MUST_BE_ZH_CN")

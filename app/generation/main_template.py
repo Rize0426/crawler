@@ -128,12 +128,24 @@ def render_template(subject: Image.Image, fields: dict[str, Any]) -> tuple[Image
     boxes = layout["boxes"]
     with Image.open(ROOT / layout["background_file"]) as background:
         canvas = background.convert("RGB")
+    english = fields.get("language") == "en"
+    if english:
+        draw = ImageDraw.Draw(canvas)
+        # Replace the three labels baked into the shared bitmap.
+        for box, label in (
+            ([60, 1118, 170, 1182], "Material"),
+            ([289, 1118, 398, 1182], "Color"),
+            ([790, 1118, 944, 1182], "Size"),
+        ):
+            draw.rounded_rectangle(box, radius=30, fill="#91420F")
+            font = _font(22)
+            draw.text(((box[0] + box[2]) / 2, (box[1] + box[3]) / 2), label, font=font, anchor="mm", fill="white")
     area = boxes["product"]
     product = ImageOps.contain(subject, (area[2] - area[0], area[3] - area[1]), Image.Resampling.LANCZOS)
     canvas.paste(product, ((area[0] + area[2] - product.width) // 2, (area[1] + area[3] - product.height) // 2))
     def text(key: str) -> str:
         return " ".join(str(fields.get(key) or "").split())
-    title = _place_arc(canvas, text("main_image_title"), boxes["title"], outlined=True)
+    title = _place_arc(canvas, text("main_image_title"), boxes["title"], outlined=not english)
     subtitle = _place_arc(canvas, text("main_image_subtitle"), boxes["subtitle"], outlined=False)
     colors = list(dict.fromkeys(str(value).strip() for value in fields.get("component_colors", []) if str(value).strip()))
     displayed = colors[:4]
@@ -149,13 +161,16 @@ def render_template(subject: Image.Image, fields: dict[str, Any]) -> tuple[Image
             raise ValueError("商品尺寸必须是大于零的有效毫米数值") from error
         if not all(value.is_finite() and value > 0 for value in numbers):
             raise ValueError("商品尺寸必须是大于零的有效毫米数值")
-        dimensions = "约 " + "×".join(format(value.normalize(), "f") for value in numbers) + " mm"
+        dimensions = ("Approx. " if english else "约 ") + "×".join(format(value.normalize(), "f") for value in numbers) + " mm"
     footer = {
         "colors": _single_line(canvas, "/".join(displayed), boxes["colors"], 30),
         "material": _single_line(canvas, text("material"), boxes["material"], 30),
         "dimensions": _single_line(canvas, dimensions, boxes["dimensions"], 27),
     }
-    return canvas.resize((480, 480), Image.Resampling.LANCZOS), {
+    from app.generation.crossborder import OUTPUT_SIZE as CROSSBORDER_SIZE
+
+    output_size = CROSSBORDER_SIZE if english else (480, 480)
+    return canvas.resize(output_size, Image.Resampling.LANCZOS), {
         "template": template_fingerprint(), "rendered_title": title, "rendered_subtitle": subtitle,
         "footer": footer, "colors_displayed": displayed, "colors_input": colors,
     }

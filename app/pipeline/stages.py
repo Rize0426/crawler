@@ -61,11 +61,11 @@ def idempotency_key(context: PipelineContext, step: StepName) -> str:
         "input_assets": context.model_dump(mode="json", include={"input_assets"})["input_assets"],
         "service_options": context.service_options.model_dump(mode="json"),
     }
-    if step == StepName.GENERATE_IMAGES and context.template_key == "douyin-miaoshou-v1":
+    if step == StepName.GENERATE_IMAGES and context.template_key in {"douyin-miaoshou-v1", "miaoshou-crossborder-v1"}:
         from app.generation.main_template import template_fingerprint
 
         payload["main_image_template"] = template_fingerprint()
-    if context.template_key == "douyin-miaoshou-v1" and step == StepName.UPLOAD_ASSETS:
+    if context.template_key in {"douyin-miaoshou-v1", "miaoshou-crossborder-v1"} and step == StepName.UPLOAD_ASSETS:
         results_path = context.output_dir / "image_results.json"
         payload["generated_results"] = _file_fingerprint(results_path)
         if results_path.is_file():
@@ -74,8 +74,16 @@ def idempotency_key(context: PipelineContext, step: StepName) -> str:
                 _file_fingerprint(Path(item["output"])) for item in results
                 if item.get("ok") and item.get("output")
             ]
-    if context.template_key == "douyin-miaoshou-v1" and step == StepName.EXPORT_PRODUCT:
+    if context.template_key in {"douyin-miaoshou-v1", "miaoshou-crossborder-v1"} and step == StepName.EXPORT_PRODUCT:
         payload["uploaded_assets"] = _file_fingerprint(context.output_dir / "oss_assets.json")
+        if context.template_key == "miaoshou-crossborder-v1":
+            bundle_path = context.output_dir / "oss_assets.json"
+            if bundle_path.is_file():
+                bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+                payload["generated_files"] = [
+                    _file_fingerprint(Path(item["local_path"])) for item in bundle.get("details") or []
+                    if item.get("local_path")
+                ]
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -91,7 +99,17 @@ def _run_stage(
     if manifest_path.is_file():
         saved = json.loads(manifest_path.read_text(encoding="utf-8"))
         if saved.get("idempotency_key") == key and saved.get("status") == StepStatus.SUCCEEDED:
-            return StageResult.model_validate({**saved, "reused": True})
+            reusable = True
+            if context.template_key == "miaoshou-crossborder-v1" and step == StepName.GENERATE_IMAGES:
+                from app.generation.crossborder import SLOTS, image_problem
+
+                images = (saved.get("data") or {}).get("images") or []
+                reusable = (
+                    {item.get("slot") for item in images if item.get("ok")} == set(SLOTS)
+                    and all(not image_problem(item.get("output")) for item in images)
+                )
+            if reusable:
+                return StageResult.model_validate({**saved, "reused": True})
 
     data, issues = handler(context)
     status = StepStatus.FAILED if any(issue.level == IssueLevel.ERROR for issue in issues) else StepStatus.SUCCEEDED
@@ -558,6 +576,10 @@ def generate_images(context: PipelineContext) -> StageResult:
             else source_route_for_language(current.image_text_language)
         )
         template = current.image_prompt_path.read_text(encoding="utf-8-sig")
+        is_crossborder = current.template_key == "miaoshou-crossborder-v1"
+        if is_crossborder:
+            # The shared English template is landscape; this template has its own square contract.
+            template = template.replace("采用 16:9 横版", "采用 1:1 正方形（1024×1024）")
         modules = load_image_modules(current.image_modules_path)
         profile = image_profile(current.template_key, current.image_text_language, modules=modules)
         requested_slots = [
@@ -571,6 +593,10 @@ def generate_images(context: PipelineContext) -> StageResult:
             )]
         config = load_dotenv(Path(__file__).resolve().parents[2] / ".env")
         detail_options = detail_image_generation_options(route.source, current.image_text_language)
+        if is_crossborder:
+            from app.generation.crossborder import MAX_BYTES, OUTPUT_SIZE, REQUEST_SIZE, image_problem
+
+            detail_options = {"output_size": OUTPUT_SIZE, "request_size": REQUEST_SIZE, "max_output_bytes": MAX_BYTES}
         external_reference_paths: list[Path] = []
         reference_fallback_reason = None
         main_slots = {"00_product_main_plain", "00_product_main_text"}
@@ -709,6 +735,10 @@ def generate_images(context: PipelineContext) -> StageResult:
 
         def finish_slot(result: dict[str, Any], slot: str, input_key: str) -> None:
             result.update(slot=slot, input_key=input_key)
+            if is_crossborder and result.get("ok"):
+                problem = image_problem(result.get("output"))
+                if problem:
+                    result.update(ok=False, error=problem, error_code="CROSSBORDER_IMAGE_INVALID")
             if result.get("ok") and result.get("output") and Path(result["output"]).is_file():
                 result["output_sha256"] = hashlib.sha256(Path(result["output"]).read_bytes()).hexdigest()
             results.append(result)
@@ -753,6 +783,7 @@ def generate_images(context: PipelineContext) -> StageResult:
                 and previous and previous.get("ok")
                 and previous.get("input_key", input_key) == input_key
                 and previous.get("output") and Path(str(previous["output"])).is_file()
+                and (not is_crossborder or not image_problem(previous["output"]))
                 and (not previous.get("output_sha256") or previous["output_sha256"] == hashlib.sha256(Path(previous["output"]).read_bytes()).hexdigest())
             ):
                 results.append(previous)
@@ -794,6 +825,7 @@ def generate_images(context: PipelineContext) -> StageResult:
                 elif (
                     slot == "00_product_main_plain"
                     and not current.force_image_generation and not current.subject_retry_strategy
+                    and current.template_key != "miaoshou-crossborder-v1"
                     and facts.get("prepared_white_main_sha256")
                     and hashlib.sha256(current.seed_images[0].read_bytes()).hexdigest() == facts["prepared_white_main_sha256"]
                 ):
@@ -808,6 +840,7 @@ def generate_images(context: PipelineContext) -> StageResult:
                         product_name=product_name, component_colors=facts.get("component_colors"),
                         **({"template_fields": facts["main_image_template"]}
                            if slot == "00_product_main_text" and "main_image_template" in facts else {}),
+                        **({"output_size": OUTPUT_SIZE, "max_output_bytes": MAX_BYTES} if is_crossborder else {}),
                         progress_callback=lambda snapshot, slot=slot, completed=len(results): slot_progress(snapshot, slot, completed),
                         cancel_check=current.cancel_check,
                     )
@@ -857,6 +890,14 @@ def generate_images(context: PipelineContext) -> StageResult:
                 **specification_options,
                 **detail_options_for_slot,
             )
+            if is_crossborder:
+                prompt += (
+                    "\nCanvas contract: create one square 1:1 image at 1024x1024. "
+                    "Arrange all product parts, English labels and dimension annotations inside the square "
+                    "with clear margins; no cropping or portrait/landscape composition. "
+                    "All visible text must be English and factual. No medical, therapeutic, safety, "
+                    "environmental, certification, trademark, promotional or guaranteed-result claims.\n"
+                )
             retry_suffix = (
                 f".retry-{current.image_task_attempt}" if current.force_image_generation else
                 f".subject-retry-{current.image_task_attempt}" if current.subject_retry_strategy else ""
@@ -932,6 +973,20 @@ def upload_assets(context: PipelineContext) -> StageResult:
 
         config = load_dotenv(Path(__file__).resolve().parents[2] / ".env")
         images = json.loads((current.output_dir / "image_results.json").read_text(encoding="utf-8"))
+        if current.template_key == "miaoshou-crossborder-v1":
+            from app.generation.crossborder import SLOTS, image_problem
+
+            by_slot = {item.get("slot"): item for item in images if item.get("ok")}
+            issues = []
+            for slot in SLOTS:
+                problem = image_problem((by_slot.get(slot) or {}).get("output"))
+                if problem:
+                    issues.append(ValidationIssue(
+                        level=IssueLevel.ERROR, code="CROSSBORDER_IMAGE_INVALID",
+                        message=f"{slot}：{problem}", product_id=current.product_id, field=f"assets.{slot}",
+                    ))
+            if issues:
+                return {"assets": {"upload_complete": False, "public_access_complete": False}}, issues
         if current.service_options.skip_oss or current.service_options.offline:
             result = {"configured": oss_is_configured(config), "skipped": True, "upload_complete": False, "public_access_complete": False}
             save_json(current.output_dir / "oss_assets.json", result)
@@ -970,7 +1025,7 @@ def export_product(context: PipelineContext) -> StageResult:
     """按当前发布模板导出单商品文件；批次导出仍由 worker 统一生成。"""
 
     def handler(current: PipelineContext) -> tuple[dict[str, Any], list[ValidationIssue]]:
-        if current.template_key == "douyin-miaoshou-v1":
+        if current.template_key in {"douyin-miaoshou-v1", "miaoshou-crossborder-v1"}:
             from app.export.batch_excel import VerifiedAssetUrls, export_batch
 
             if current.product_draft_path is None or not current.product_draft_path.is_file():
@@ -994,6 +1049,11 @@ def export_product(context: PipelineContext) -> StageResult:
             }
             verified_assets = VerifiedAssetUrls(
                 sku_by_id=sku_by_id, generated_by_slot=generated,
+                generated_paths_by_slot={
+                    str(item["slot"]): str(item.get("local_path") or "")
+                    for item in bundle.get("details") or []
+                    if generated.get(str(item.get("slot"))) == item.get("public_url")
+                },
                 verified=bool(bundle.get("public_access_complete")),
             )
             report = export_batch(

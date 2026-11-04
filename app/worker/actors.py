@@ -322,6 +322,9 @@ def _prepare_uploaded_product_impl(db, record: ImportRecord, source: Path, conte
 
     paths = sorted(path for path in source.iterdir() if path.is_file())
     draft = prepare_product(paths, source / "prepared", load_dotenv(ROOT / ".env"), progress, cancelled)
+    if batch.template_key == "miaoshou-crossborder-v1":
+        draft, copy_audit = adapt_listing_for_template(draft, batch.template_key, load_dotenv(ROOT / ".env"))
+        draft.form_data["_publication_copy_audit"] = copy_audit
     batch = db.scalar(select(BatchRecord).where(BatchRecord.id == record.batch_id)
                       .with_for_update().execution_options(populate_existing=True))
     if batch is None or _batch_cancelled(batch) or batch.status in {"queued", "running"}:
@@ -609,7 +612,7 @@ _STAGES: list[tuple[str, ProductStatus]] = [
 def _stages_for_template(template_key: str) -> list[tuple[str, ProductStatus]]:
     """妙手直接使用确认表单，不进入 Amazon Listing 文案生成阶段。"""
 
-    if template_key == "douyin-miaoshou-v1":
+    if template_key in {"douyin-miaoshou-v1", "miaoshou-crossborder-v1"}:
         return [stage for stage in _STAGES if stage[0] != "generate_copy"]
     if template_key == "amazon-us-v1":
         return _STAGES
@@ -803,11 +806,19 @@ def _verified_asset_urls(records: list[AssetRecord]) -> VerifiedAssetUrls:
         if spec_index is None or not item.sku_id:
             continue
         spec_requested_by_sku.setdefault(str(item.sku_id), set()).add(spec_index)
+    generated_by_slot = _generated_slot_urls(records)
+    generated_paths_by_slot = {}
+    for item in records:
+        storage_path = str(getattr(item, "storage_path", "") or "")
+        slot = str(getattr(item, "slot", "") or Path(storage_path).stem)
+        if item.public_verified and item.public_url and generated_by_slot.get(slot) == str(item.public_url):
+            generated_paths_by_slot[slot] = storage_path
     return VerifiedAssetUrls(
         main=main, sku_by_id=sku_by_id,
         spec_images_by_sku=spec_images_by_sku,
         spec_requested_by_sku=spec_requested_by_sku,
-        generated_by_slot=_generated_slot_urls(records),
+        generated_by_slot=generated_by_slot,
+        generated_paths_by_slot=generated_paths_by_slot,
         carousel=ordered_urls, details=ordered_urls,
         verified=bool(ordered_urls and all(item.public_verified for item in ordered_records)),
     )
@@ -963,7 +974,7 @@ def _export_finished_batch(db, batch: BatchRecord) -> set[str] | None:
         for issue in report.get("issues", [])
         if issue.get("level") == "error" and issue.get("product_id")
     }
-    is_miaoshou = batch.template_key == "douyin-miaoshou-v1"
+    is_miaoshou = batch.template_key in {"douyin-miaoshou-v1", "miaoshou-crossborder-v1"}
     artifact_specs = [
         ("batch_import_ready", Path(report["artifacts"]["ready"]), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
         ("batch_full_draft", Path(report["artifacts"]["full"]), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
@@ -1001,6 +1012,8 @@ def _export_finished_batch(db, batch: BatchRecord) -> set[str] | None:
         ))
 
     if is_miaoshou:
+        if batch.template_key == "miaoshou-crossborder-v1":
+            return blocked_product_ids
         try:
             # A savepoint isolates secondary packaging/DB failures from the Douyin export.
             with db.begin_nested():

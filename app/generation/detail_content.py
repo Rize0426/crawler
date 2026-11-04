@@ -19,9 +19,9 @@ from app.io_utils import save_json
 from app.vision.rate_limit import vision_request_slot
 
 
-CONTENT_PLAN_VERSION = "source-bound-detail-copy-v1"
+CONTENT_PLAN_VERSION = "source-bound-detail-copy-v2"
 DETAIL_SLOTS = ("02_detail_closeup", "03_features_function")
-SOURCE_FIELDS = dict(zip(DETAIL_SLOTS, ("design_inspiration", "function")))
+SOURCE_FIELDS = dict(zip(DETAIL_SLOTS, ("design_details", "function")))
 
 
 def detail_sources_from_fields(fields: dict[str, Any]) -> dict[str, str]:
@@ -32,11 +32,17 @@ def detail_sources_from_fields(fields: dict[str, Any]) -> dict[str, str]:
         value = fields["attributes"]
         attributes = "\n".join(str(item) for item in value) if isinstance(value, list) else str(value or "")
         sections = parse_product_sections(attributes)
-        return {
-            slot: sections.get(field, "") if sections else attributes
-            for slot, field in SOURCE_FIELDS.items()
-        }
-    return {slot: str(fields.get(field) or "") for slot, field in SOURCE_FIELDS.items()}
+        if not sections:
+            return dict.fromkeys(DETAIL_SLOTS, attributes)
+    else:
+        sections = fields
+    return {
+        DETAIL_SLOTS[0]: "\n".join(
+            str(sections[field]) for field in ("design_inspiration", "feature_details")
+            if sections.get(field)
+        ),
+        DETAIL_SLOTS[1]: str(sections.get("function") or ""),
+    }
 
 
 def normalize_content_plan(

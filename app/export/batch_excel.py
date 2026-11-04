@@ -33,6 +33,7 @@ class VerifiedAssetUrls:
     carousel: tuple[str, ...] = ()
     details: tuple[str, ...] = ()
     generated_by_slot: dict[str, str] = field(default_factory=dict)
+    generated_paths_by_slot: dict[str, str] = field(default_factory=dict)
     verified: bool = False
     # 旧 worker 构造参数暂时保留；新导出不会用全局图片回填任一 SKU 槽位。
     sku: str = ""
@@ -316,6 +317,61 @@ def miaoshou_product_rows(
     return rows, issues
 
 
+def crossborder_product_rows(
+    product: ProductDraft, assets: VerifiedAssetUrls, *, first_excel_row: int,
+) -> tuple[list[dict[str, Any]], list[ValidationIssue]]:
+    from app.export.crossborder import KEY, publication_issues
+    from app.generation.crossborder import SLOTS, image_problem
+
+    product.form_data["publication_template"] = KEY
+    product.refresh_processing_price()
+    pricing = product.form_data.get("pricing") or {}
+    urls = [assets.generated_by_slot.get(slot, "") for slot in SLOTS]
+    image_text = ",".join(url for url in urls if url)
+    issues = publication_issues(product)
+    for slot in SLOTS:
+        problem = image_problem(assets.generated_paths_by_slot.get(slot))
+        if problem:
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR, code="CROSSBORDER_IMAGE_INVALID",
+                message=f"{slot}：{problem}", product_id=product.id, field=f"assets.{slot}",
+            ))
+    if not assets.verified or len([url for url in urls if url.startswith("https://")]) != 6:
+        issues.append(ValidationIssue(
+            level=IssueLevel.ERROR, code="CROSSBORDER_IMAGES_NOT_READY",
+            message="跨境模板要求六张已验证的 HTTPS 图片", product_id=product.id, field="images",
+        ))
+    rows = []
+    for index, sku in enumerate(product.skus):
+        values = {
+            "spu": product.spu.value, "title": product.title.value,
+            "currency": pricing.get("currency") or (product.form_data.get("pricing_settings") or {}).get("currency", "USD"),
+            "main_images": image_text,
+            "source_link": "", "source_platform": "", "source_id": "",
+            "description": product.listing.description.value or "",
+            "detail_images": image_text, "source_category": product.form_data.get("source_category") or "",
+            "custom_attributes": "", "product_video": "", "product_certificate": "", "size_chart": "",
+            "spec_1": _miaoshou_spec_value(sku.spec_1), "spec_2": _miaoshou_spec_value(sku.spec_2),
+            "sku": sku.sku.value, "price": sku.price.value,
+            "sku_image": "", "inventory": sku.stock.value,
+            "weight_kg": product.weight.value,
+            "dimensions_cm": "X".join(_millimeters_to_centimeters(value) for value in (
+                product.product_length.value, product.product_width.value, product.product_height.value,
+            )) if all(value is not None for value in (
+                product.product_length.value, product.product_width.value, product.product_height.value,
+            )) else "",
+        }
+        for field in ("spu", "title", "sku", "price"):
+            if values[field] in (None, ""):
+                issues.append(ValidationIssue(
+                    level=IssueLevel.ERROR, code="EXPORT_REQUIRED_FIELD",
+                    message=f"跨境导出必填字段为空：{field}", product_id=product.id,
+                    field=field, sku=sku.sku.value, excel_row=first_excel_row + index,
+                ))
+        rows.append(values)
+    return rows, issues
+
+
 def _write_rows(template: Path, mapping: dict[str, Any], destination: Path, rows: list[dict[str, Any]]) -> None:
     with atomic_output_path(destination) as temporary:
         shutil.copy2(template, temporary)
@@ -366,7 +422,9 @@ def export_batch(
         if issue.product_id is not None:
             extra_by_product.setdefault(str(issue.product_id), []).append(issue)
     ready_product_ids: set[str] = set()
-    if template_key == "douyin-miaoshou-v1":
+    if template_key == "miaoshou-crossborder-v1":
+        row_builder = crossborder_product_rows
+    elif template_key == "douyin-miaoshou-v1":
         row_builder = miaoshou_product_rows
     elif template_key == "amazon-us-v1":
         row_builder = product_rows
@@ -385,9 +443,10 @@ def export_batch(
             ready_product_ids.add(str(product.id))
 
     report_path = output_dir / f"批次校验报告_{batch_id}.json"
-    if template_key == "douyin-miaoshou-v1":
-        full_path = output_dir / "妙手批量导入.xlsx"
-        ready_path = output_dir / "妙手批量导入_仅通过校验.xlsx"
+    if template_key in {"douyin-miaoshou-v1", "miaoshou-crossborder-v1"}:
+        prefix = "妙手跨境批量导入" if template_key == "miaoshou-crossborder-v1" else "妙手批量导入"
+        full_path = output_dir / f"{prefix}.xlsx"
+        ready_path = output_dir / f"{prefix}_仅通过校验.xlsx"
         _write_rows(template, mapping, full_path, all_rows)
         _write_rows(template, mapping, ready_path, ready_rows)
         artifacts = {"full": str(full_path), "ready": str(ready_path), "report": str(report_path)}

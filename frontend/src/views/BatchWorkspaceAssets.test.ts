@@ -566,6 +566,39 @@ describe('image retry progress', () => {
 })
 
 describe('single-product image actions', () => {
+  it('renders crossborder pricing and currency controls with its own download and no Xiaohongshu settings', async () => {
+    server.template_key = 'miaoshou-crossborder-v1'
+    server.image_text_language = 'en'
+    const draft = server.products[0]
+    draft.product_length.value = 74
+    draft.product_width.value = 65
+    draft.product_height.value = 75
+    vi.mocked(api.previewProductPricing).mockImplementation(async (_dimensions, settings) => ({
+      currency: String(settings?.currency ?? 'USD'), mode: 'overseas', target_margin: '96.56',
+      exchange_rate: '6.6644', usd_price: '8.99', volume_cm3: '360.75', production_cost: '2.0613255',
+      production_cost_display: '2.06', raw_price: '8.991395', rounded_price: '8.99',
+      final_price: settings?.currency === 'CNY' ? '59.99' : '8.99', actual_margin: '96.56',
+    }))
+    await mountPage()
+    expect(wrapper.text()).toContain('妙手跨境商品信息')
+    expect(wrapper.text()).toContain('22 列模板')
+    expect(wrapper.find('[data-label="英文商品描述"]').exists()).toBe(true)
+    expect(wrapper.find('[data-label="小红书类目"]').exists()).toBe(false)
+    expect(wrapper.find('[aria-label="商品定价"]').text()).toContain('国外定价（USD）')
+    expect(api.previewProductPricing).toHaveBeenCalledWith([74, 65, 75], expect.objectContaining({
+      mode: 'overseas', currency: 'USD', target_margin: 0.9656, exchange_rate: 6.6644,
+    }))
+    await wrapper.find('[data-label="导出货币"]').findComponent({ name: 'ElSegmented' }).vm.$emit('update:modelValue', 'CNY')
+    await flushPromises()
+    expect(wrapper.find('[aria-label="商品定价"]').text()).toContain('59.99')
+    expect(wrapper.find('.result-actions').text()).toContain('下载妙手跨境 XLSX')
+    expect(wrapper.find('.result-actions').text()).not.toContain('小红书')
+    expect(api.getXiaohongshuExport).not.toHaveBeenCalled()
+    await wrapper.findAll('button').find((button) => button.text() === '保存草稿')!.trigger('click')
+    await flushPromises()
+    expect(server.products[0].form_data.pricing_settings).toMatchObject({ currency: 'CNY', mode: 'overseas' })
+  })
+
   it('shows server pricing, updates all SKUs after dimension changes and clears incomplete prices', async () => {
     server.template_key = 'douyin-miaoshou-v1'
     const draft = server.products[0]
@@ -574,12 +607,13 @@ describe('single-product image actions', () => {
     draft.product_width.value = 65
     draft.product_height.value = 75
     vi.mocked(api.previewProductPricing).mockResolvedValue({
-      currency: 'CNY', volume_cm3: '360.75', production_cost: '2.0613255',
+      currency: 'CNY', mode: 'domestic', target_margin: '84.00', exchange_rate: '6.6644',
+      volume_cm3: '360.75', production_cost: '2.0613255',
       production_cost_display: '2.06', raw_price: '12.883284375', rounded_price: '12.88',
       final_price: '12.99', actual_margin: '84.13',
     })
     await mountPage()
-    expect(api.previewProductPricing).toHaveBeenCalledWith([74, 65, 75])
+    expect(api.previewProductPricing).toHaveBeenCalledWith([74, 65, 75], expect.objectContaining({ mode: 'domestic', currency: 'CNY' }))
     const summary = wrapper.find('[aria-label="商品定价"]')
     expect(summary.text()).toContain('360.75')
     expect(summary.text()).toContain('2.06')
@@ -596,13 +630,14 @@ describe('single-product image actions', () => {
     expect(priceInput().every((input) => input.attributes('modelvalue') === '12.99')).toBe(true)
 
     vi.mocked(api.previewProductPricing).mockResolvedValue({
-      currency: 'CNY', volume_cm3: '384.8', production_cost: '2.1987472',
+      currency: 'CNY', mode: 'domestic', target_margin: '84.00', exchange_rate: '6.6644',
+      volume_cm3: '384.8', production_cost: '2.1987472',
       production_cost_display: '2.20', raw_price: '13.74217', rounded_price: '13.74',
       final_price: '13.99', actual_margin: '84.28',
     })
     await wrapper.find('[data-label="商品高度（mm）"]').findComponent({ name: 'ElInputNumber' }).vm.$emit('update:modelValue', 80)
     await flushPromises()
-    expect(api.previewProductPricing).toHaveBeenLastCalledWith([74, 65, 80])
+    expect(api.previewProductPricing).toHaveBeenLastCalledWith([74, 65, 80], expect.objectContaining({ mode: 'domestic', currency: 'CNY' }))
     expect(summary.text()).toContain('13.99')
     expect(priceInput().every((input) => input.attributes('modelvalue') === '13.99')).toBe(true)
     await wrapper.findAll('button').find((button) => button.text() === '保存草稿')!.trigger('click')
@@ -645,7 +680,7 @@ describe('single-product image actions', () => {
       'SKU规格名称', '规格 1', '商品长度（mm）', '商品宽度（mm）', '商品高度（mm）', '尺寸明细（04 图）',
       '主标题', '副标题', '材质', '组成颜色']))
     expect(labels).not.toEqual(expect.arrayContaining(['平台类目 ID', '品牌 ID', '重量（kg）', '英文标题']))
-    expect(wrapper.text()).toContain('主图与详情图由六图流程自动填入')
+    expect(wrapper.text()).toContain('17 列模板')
     const attributes = wrapper.find<HTMLInputElement>('[data-label="商品属性"] input')
     expect(attributes.element.value).toBe('便携耐用；细节清晰')
     await attributes.setValue('耐磨；适合桌面摆放')

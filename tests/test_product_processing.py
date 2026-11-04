@@ -18,6 +18,7 @@ from app.domain.contracts import FieldSource, ProductDraft, SourceField
 from app.http_client import HttpRequestError
 from app.product_processing import ProductExtraction, build_draft, extract_product, prepare_product, size_price
 from app.product_processing import image_asset
+from app.product_processing import EXTRACTION_VERSION
 from app.domain.contracts import AssetRole, StepStatus
 from app.pipeline.context import context_from_product
 from app.pipeline.stages import generate_images
@@ -56,6 +57,41 @@ def template_extraction():
                 {"caption": "松手复位", "fact": "松手后复位"},
             ],
         },
+    }
+
+
+def semantic_extraction():
+    previous = template_extraction()
+    story = previous["action_story"]
+    return {
+        **extraction(), "extraction_profile": EXTRACTION_VERSION,
+        "title_block": {**previous["title_block"], "selected_text": "小狗护食员", "confidence": .95},
+        "regions": [
+            {**extraction()["subject"], "role": "product_view"},
+            {**previous["title_block"], "role": "product_name"},
+        ],
+        "features": [{
+            "kind": "structure", "fact": "底座包含骨头造型按键",
+            "evidence": [{
+                "image_index": 0, "bbox": [.4, .05, .95, .45], "kind": "visual",
+                "observation": "小狗前方底座上有骨头造型按键", "confidence": .9,
+            }],
+        }],
+        "functions": [], "colors": [],
+        "action_sequences": [{
+            "image_index": 0, "bbox": story["bbox"], "heading": "玩法演示",
+            "text": story["text"].replace("动作故事", "玩法演示"),
+            "steps": [{
+                **step, "trigger": step["caption"] if index == 0 else "",
+                "affected_part": "骨头按键" if index == 0 else "前爪",
+                "movement": step["fact"],
+                "evidence": [{
+                    "image_index": 0, "bbox": story["bbox"], "kind": "printed",
+                    "text": step["caption"], "confidence": .95,
+                }],
+            } for index, step in enumerate(story["steps"])],
+        }],
+        "review_issues": [], "refinement_requests": [],
     }
 
 
@@ -215,12 +251,12 @@ class ProductProcessingTests(TestCase):
                 },
             })
 
-    def test_new_request_without_action_story_discards_inferred_function(self):
+    def test_new_request_without_supported_functions_discards_inferred_function(self):
         with TemporaryDirectory() as directory:
             image = Path(directory) / "reference.jpg"
             Image.new("RGB", (100, 100), "white").save(image)
             payload = {
-                **template_extraction(), "action_story": None,
+                **semantic_extraction(), "action_sequences": [],
                 "function": "由名称推断的用途", "function_evidence": "其他分块",
             }
             with patch("app.product_processing.vision_request_slot"), patch(
@@ -232,20 +268,23 @@ class ProductProcessingTests(TestCase):
             self.assertEqual(result["facts"]["function"], "")
             self.assertEqual(result["facts"]["function_evidence"], "")
             self.assertEqual(result["facts"]["product_name"], "小狗护食员")
-            self.assertEqual(result["extraction_version"], "template-font-spans-v2")
+            self.assertEqual(result["extraction_version"], EXTRACTION_VERSION)
 
-    def test_new_request_requires_title_evidence_and_valid_block_image_indices(self):
+    def test_new_request_requires_semantic_contract_and_valid_evidence_indices(self):
         with TemporaryDirectory() as directory:
             image = Path(directory) / "reference.jpg"
             Image.new("RGB", (100, 100), "white").save(image)
-            cases = [{**template_extraction(), "title_block": None}]
-            without_spans = template_extraction()
-            without_spans["title_block"]["spans"] = []
-            cases.append(without_spans)
-            for key in ("title_block", "action_story"):
-                payload = template_extraction()
+            cases = [template_extraction(), {**semantic_extraction(), "regions": []}]
+            for key in ("title_block", "subject"):
+                payload = semantic_extraction()
                 payload[key]["image_index"] = 1
                 cases.append(payload)
+            payload = semantic_extraction()
+            payload["features"][0]["evidence"][0]["image_index"] = 1
+            cases.append(payload)
+            payload = semantic_extraction()
+            payload["action_sequences"][0]["steps"][0]["evidence"][0]["image_index"] = 1
+            cases.append(payload)
             for payload in cases:
                 with self.subTest(payload=payload), patch(
                     "app.product_processing.vision_request_slot",
@@ -514,12 +553,12 @@ class ProductProcessingTests(TestCase):
             config = {"AIHUB_IMAGE_BASE_URL": "https://test.invalid/v1", "AIHUB_IMAGE_API_KEY": "test"}
             with patch("app.product_processing.vision_request_slot"), patch(
                 "app.product_processing.http_json",
-                return_value={"output_text": json.dumps(template_extraction())},
+                return_value={"output_text": json.dumps(semantic_extraction())},
             ) as request:
                 result = extract_product([image], config)
                 self.assertEqual(result["model"], "gpt-5.6-terra")
-                self.assertEqual(result["facts"]["title_block"], template_extraction()["title_block"])
-                self.assertEqual(result["facts"]["function_evidence"], template_extraction()["action_story"]["text"])
+                self.assertEqual(result["facts"]["title_block"]["selected_text"], "小狗护食员")
+                self.assertIn("按下骨头", result["facts"]["function_evidence"])
                 request.assert_called_once()
                 self.assertEqual(request.call_args_list[0].kwargs["payload"]["model"], "gpt-5.6-terra")
                 self.assertEqual(request.call_args_list[0].args[0], "https://test.invalid/v1/responses")
@@ -558,7 +597,7 @@ class ProductProcessingTests(TestCase):
                     }
                     with patch("app.product_processing.vision_request_slot"), patch(
                         "app.product_processing.http_json",
-                        return_value={"choices": [{"message": {"content": json.dumps(template_extraction())}}]},
+                        return_value={"choices": [{"message": {"content": json.dumps(semantic_extraction())}}]},
                     ) as request:
                         result = extract_product([image], config)
                     self.assertEqual(result["model"], "gpt-5.6-terra")

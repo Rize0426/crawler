@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "template_key": "miaoshou-crossborder-v1",
+  "template_sha256": "35652accc1a1ac1e8e9d62244984b47d8e60d2e933064e852a140943b023984f",
+  "sheet": "模板",
+  "header_rows": 9,
+  "data_start_row": 10,
+  "columns": {
+    "spu": 1,
+    "title": 2,
+    "currency": 3,
+    "main_images": 4,
+    "source_link": 5,
+    "source_platform": 6,
+    "source_id": 7,
+    "description": 8,
+    "detail_images": 9,
+    "source_category": 10,
+    "custom_attributes": 11,
+    "product_video": 12,
+    "product_certificate": 13,
+    "size_chart": 14,
+    "spec_1": 15,
+    "spec_2": 16,
+    "sku": 17,
+    "price": 18,
+    "sku_image": 19,
+    "inventory": 20,
+    "weight_kg": 21,
+    "dimensions_cm": 22
+  },
+  "required_for_import": [
+    "spu",
+    "title",
+    "currency",
+    "main_images",
+    "sku",
+    "price"
+  ]
+}

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import itertools
 import tempfile
 import threading
 import unittest
@@ -91,6 +92,42 @@ class DetailContentTests(unittest.TestCase):
         self.assertEqual(
             detail_sources_from_fields({"attributes": [], "function": "旧字段"}),
             dict.fromkeys(DETAIL_SLOTS, ""),
+        )
+
+    def test_detail_sections_are_order_independent_and_never_become_functions(self):
+        sections = [
+            "设计灵感：服务员端餐盘造型。",
+            "特点细节：柜台前板有竖向凹槽；导轨隐藏于柜台内。",
+            "功能：按铃后餐盘前探；松手收回。",
+        ]
+        expected = {
+            DETAIL_SLOTS[0]: "服务员端餐盘造型。\n柜台前板有竖向凹槽；导轨隐藏于柜台内。",
+            DETAIL_SLOTS[1]: "按铃后餐盘前探；松手收回。",
+        }
+        for order in itertools.permutations(sections):
+            with self.subTest(order=order):
+                self.assertEqual(detail_sources_from_fields({"attributes": "\n".join(order)}), expected)
+                self.assertEqual(detail_sources_from_fields({"attributes": list(order)}), expected)
+
+    def test_details_without_inspiration_and_cleared_details(self):
+        self.assertEqual(detail_sources_from_fields({
+            "attributes": "功能：按铃后餐盘前探。\n特点细节：柜台前板有竖向凹槽。",
+        }), {
+            DETAIL_SLOTS[0]: "柜台前板有竖向凹槽。",
+            DETAIL_SLOTS[1]: "按铃后餐盘前探。",
+        })
+        self.assertEqual(detail_sources_from_fields({
+            "attributes": "设计灵感：\n特点细节：\n功能：按铃后餐盘前探。",
+            "feature_details": "已删除的旧细节",
+        }), {
+            DETAIL_SLOTS[0]: "", DETAIL_SLOTS[1]: "按铃后餐盘前探。",
+        })
+        self.assertEqual(detail_sources_from_fields({
+            "design_inspiration": "角色造型", "feature_details": "竖向凹槽", "function": "按压",
+        }), {DETAIL_SLOTS[0]: "角色造型\n竖向凹槽", DETAIL_SLOTS[1]: "按压"})
+        self.assertEqual(
+            detail_sources_from_fields({"attributes": "无分区的手工描述"}),
+            dict.fromkeys(DETAIL_SLOTS, "无分区的手工描述"),
         )
 
     def test_atomic_cache_reused_across_slots_and_concurrent_calls_and_invalidated_by_source(self):

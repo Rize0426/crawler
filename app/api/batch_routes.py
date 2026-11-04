@@ -23,6 +23,8 @@ def create_batch(payload: BatchCreate, db: Db, user_id: User) -> BatchSummary:
     template = get_platform_template(payload.template_key)
     if template.copy_language == ImageTextLanguage.ZH_CN and payload.image_text_language != ImageTextLanguage.ZH_CN:
         raise HTTPException(status_code=422, detail="抖音妙手模板 v1 固定使用中文图片文案")
+    if template.required_image_language and payload.image_text_language != template.required_image_language:
+        raise HTTPException(status_code=422, detail="当前模板固定使用英文图片文案")
     record = BatchRecord(
         name=payload.name, owner_id=user_id, platform=template.platform,
         marketplace=template.marketplace, language=template.language,

@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from app.domain.contracts import BatchStatus, ImageTextLanguage, ProductDraft, ValidationIssue
 from app.product_sources.contracts import ProductSourceKind
+from app.domain.pricing import PricingSettings
 
 
 class BatchCreate(BaseModel):
@@ -59,6 +60,7 @@ class ProductPatch(BaseModel):
 
 
 class ProductPricingRequest(BaseModel):
+    settings: PricingSettings | None = None
     dimensions_mm: tuple[
         Annotated[float, Field(gt=0, allow_inf_nan=False, strict=True)],
         Annotated[float, Field(gt=0, allow_inf_nan=False, strict=True)],

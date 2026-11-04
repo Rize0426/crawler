@@ -15,6 +15,9 @@ from app.paths import (
     MIAOSHOU_DOUYIN_MAPPING,
     MIAOSHOU_DOUYIN_TEMPLATE,
 )
+from app.paths import resource_path
+
+CROSSBORDER_TEMPLATE_KEY = "miaoshou-crossborder-v1"
 
 
 @dataclass(frozen=True)
@@ -47,6 +50,19 @@ class PlatformTemplate:
 
 
 TEMPLATES = {
+    CROSSBORDER_TEMPLATE_KEY: PlatformTemplate(
+        key=CROSSBORDER_TEMPLATE_KEY, label="跨境电商 · 妙手英文模板",
+        platform="miaoshou", marketplace="global", language="en",
+        copy_language=ImageTextLanguage.EN, copy_adapter=CROSSBORDER_TEMPLATE_KEY,
+        validation_profile=CROSSBORDER_TEMPLATE_KEY,
+        rules_summary="英文商品文案；22 列；六张 1024×1024 图片，每张不超过 2 MB；USD/CNY 国外定价",
+        template_path=resource_path("miaoshou_crossborder_v1.xlsx"),
+        mapping_path=resource_path("miaoshou_crossborder_v1.mapping.json"),
+        form_profile="miaoshou-v1", image_profile="en-six-v2",
+        export_profile=CROSSBORDER_TEMPLATE_KEY, required_image_language=ImageTextLanguage.EN,
+        required_product_fields=("spu", "title"), title_label="英文商品标题",
+        title_min_length=1, title_language="en", spec_format="value", spec_required=False,
+    ),
     "amazon-us-v1": PlatformTemplate(
         key="amazon-us-v1", label="Amazon 美国站表单",
         platform="amazon", marketplace="us", language="en-US",

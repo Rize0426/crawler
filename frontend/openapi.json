@@ -3875,6 +3875,68 @@
         ],
         "title": "PlatformTemplateResponse"
       },
+      "PricingSettings": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "domestic",
+              "overseas"
+            ],
+            "title": "Mode",
+            "default": "domestic"
+          },
+          "currency": {
+            "type": "string",
+            "enum": [
+              "CNY",
+              "USD"
+            ],
+            "title": "Currency",
+            "default": "CNY"
+          },
+          "target_margin": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Margin"
+          },
+          "exchange_rate": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Exchange Rate",
+            "default": "6.6644"
+          },
+          "discount": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Discount",
+            "default": "1"
+          }
+        },
+        "type": "object",
+        "title": "PricingSettings"
+      },
       "ProductDraft-Input": {
         "properties": {
           "id": {
@@ -4218,6 +4280,32 @@
             "title": "Currency",
             "default": "CNY"
           },
+          "mode": {
+            "type": "string",
+            "title": "Mode",
+            "default": "domestic"
+          },
+          "target_margin": {
+            "type": "string",
+            "title": "Target Margin",
+            "default": "84.00"
+          },
+          "exchange_rate": {
+            "type": "string",
+            "title": "Exchange Rate",
+            "default": "6.6644"
+          },
+          "usd_price": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Usd Price"
+          },
           "volume_cm3": {
             "type": "string",
             "title": "Volume Cm3"
@@ -4261,6 +4349,16 @@
       },
       "ProductPricingRequest": {
         "properties": {
+          "settings": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PricingSettings"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "dimensions_mm": {
             "prefixItems": [
               {

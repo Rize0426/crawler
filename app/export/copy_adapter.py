@@ -122,6 +122,10 @@ def adapt_listing_for_template(
     """按发布模板映射/翻译 Listing，并返回可审计结果。"""
 
     template = get_platform_template(template_key)
+    if template_key == "miaoshou-crossborder-v1":
+        from app.export.crossborder import adapt_crossborder_copy
+
+        return adapt_crossborder_copy(draft, config)
     audit: dict[str, Any] = {
         "template_key": template.key,
         "adapter": template.copy_adapter,

@@ -68,7 +68,7 @@ def save_xiaohongshu_export(batch_id: UUID, payload: XiaohongshuSettings, db: Db
 @router.get("/batches/{batch_id}/result.xlsx")
 def download_batch_result(batch_id: UUID, db: Db, user_id: User) -> FileResponse:
     batch = _owned_batch(db, batch_id, user_id)
-    if batch.template_key not in {"amazon-us-v1", "douyin-miaoshou-v1"}:
+    if batch.template_key not in {"amazon-us-v1", "douyin-miaoshou-v1", "miaoshou-crossborder-v1"}:
         raise HTTPException(status_code=404, detail="当前模板不生成 Excel")
     return _batch_artifact_response(db, batch_id, "batch_full_draft", user_id)
 
@@ -92,7 +92,7 @@ def refresh_batch_export(batch_id: UUID, db: Db, user_id: User) -> MessageRespon
     ).with_for_update()).all()
     if any(item.status not in {"succeeded", "failed", "cancelled"} for item in tasks):
         raise HTTPException(status_code=409, detail="仍有图片槽位待处理，暂时不能刷新 XLSX")
-    if batch.template_key not in {"amazon-us-v1", "douyin-miaoshou-v1"}:
+    if batch.template_key not in {"amazon-us-v1", "douyin-miaoshou-v1", "miaoshou-crossborder-v1"}:
         raise HTTPException(status_code=404, detail="当前模板不生成 Excel")
     finalize_batch_if_terminal(db, batch_id)
     db.commit()
@@ -308,7 +308,7 @@ def list_artifacts(batch_id: UUID, db: Db, user_id: User) -> list[dict[str, obje
     batch = _owned_batch(db, batch_id, user_id)
     kinds = (
         {"batch_full_draft", "batch_import_ready", "xiaohongshu_report"}
-        if batch.template_key == "douyin-miaoshou-v1"
+        if batch.template_key in {"douyin-miaoshou-v1", "miaoshou-crossborder-v1"}
         else {"batch_full_draft", "optimized_copy"}
     )
     records = db.scalars(select(ArtifactRecord).where(
@@ -323,6 +323,12 @@ def list_artifacts(batch_id: UUID, db: Db, user_id: User) -> list[dict[str, obje
 
 
 def _artifact_matches_template(record: ArtifactRecord, template_key: str) -> bool:
+    if template_key == "miaoshou-crossborder-v1":
+        return (
+            record.kind in {"batch_full_draft", "batch_import_ready"}
+            and Path(record.filename).suffix.lower() == ".xlsx"
+            and Path(record.storage_path).suffix.lower() == ".xlsx"
+        )
     if template_key == "douyin-miaoshou-v1":
         if record.kind.startswith("xiaohongshu_package_"):
             return Path(record.filename).suffix.lower() == Path(record.storage_path).suffix.lower() == ".zip"
@@ -346,7 +352,7 @@ def _artifact_matches_template(record: ArtifactRecord, template_key: str) -> boo
 @router.get("/batches/{batch_id}/validated-result.xlsx")
 def download_validated_batch_result(batch_id: UUID, db: Db, user_id: User) -> FileResponse:
     batch = _owned_batch(db, batch_id, user_id)
-    if batch.template_key not in {"amazon-us-v1", "douyin-miaoshou-v1"}:
+    if batch.template_key not in {"amazon-us-v1", "douyin-miaoshou-v1", "miaoshou-crossborder-v1"}:
         raise HTTPException(status_code=404, detail="当前模板不生成 Excel")
     return _batch_artifact_response(db, batch_id, "batch_import_ready", user_id)
 
