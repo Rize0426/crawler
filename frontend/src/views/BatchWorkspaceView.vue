@@ -94,6 +94,15 @@ function cloneDraft(product: ProductDraft): ProductDraft {
   draft.material ??= defaultField('PLA')
   draft.component_colors ??= []
   draft.component_colors_source ??= 'default'
+  if (batch.data.value?.template_key === 'miaoshou-crossborder-v1') {
+    if (!Object.prototype.hasOwnProperty.call(draft.form_data, 'attributes')) {
+      draft.form_data.attributes = draft.listing.description.value
+        || draft.form_data.description_zh || draft.form_data.product_info || ''
+    }
+    if (draft.weight.value === null && draft.weight.source !== 'manual') {
+      draft.weight = { ...draft.weight, value: 1, source: 'default' }
+    }
+  }
   draft.skus.forEach((sku) => {
     sku.upload_sku_image = sku.upload_sku_image === true
     sku.sku_spec_name = sku.sku_spec_name || {
@@ -1141,7 +1150,6 @@ onBeforeUnmount(() => {
               <el-form label-position="top" class="form-grid" :disabled="editingLocked">
                 <el-form-item label="商品ID" required><el-input v-model="localDraft.spu.value" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.spu)" /><small class="field-source">同一商品的多个 SKU 共用该商品ID</small></el-form-item>
                 <el-form-item :label="isCrossborder ? '英文商品标题' : '中文商品标题'" required><el-input v-model="localDraft.title.value" :minlength="selectedTemplate?.title_min_length ?? 1" :maxlength="selectedTemplate?.title_max_length ?? 150" show-word-limit @update:model-value="markManual(localDraft.title)" /><small class="field-source">1-150 个字符 · {{ sourceLabel[localDraft.title.source] }}</small></el-form-item>
-                <el-form-item v-if="isCrossborder" label="英文商品描述" class="form-field-wide"><el-input v-model="localDraft.listing.description.value" type="textarea" :rows="4" @update:model-value="markManual(localDraft.listing.description)" /></el-form-item>
                 <el-form-item v-if="isCrossborder" label="重量（kg）"><el-input-number v-model="localDraft.weight.value" :min="0" :precision="3" controls-position="right" @update:model-value="markManual(localDraft.weight)" /></el-form-item>
                 <el-form-item v-if="isCrossborder" label="货源类目（英文）"><el-input v-model="crossborderCategory" clearable /></el-form-item>
                 <el-form-item label="主标题"><el-input v-model="localDraft.main_image_title.value" @update:model-value="markManual(localDraft.main_image_title)" /></el-form-item>

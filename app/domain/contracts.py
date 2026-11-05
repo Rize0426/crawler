@@ -257,6 +257,8 @@ class ProductDraft(BaseModel):
     def refresh_processing_price(self) -> "ProductDraft":
         """Processing prices are derived facts, including when reading old snapshots."""
         overseas = self.form_data.get("publication_template") == "miaoshou-crossborder-v1"
+        if overseas and self.weight.value is None and self.weight.source != FieldSource.MANUAL:
+            self.weight = SourceField[float](value=1.0, source=FieldSource.DEFAULT)
         if self.form_data.get("product_processing_profile") != "miaoshou-v1" and not overseas:
             return self
         from app.domain.pricing import calculate_product_pricing

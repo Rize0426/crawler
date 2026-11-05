@@ -15,7 +15,7 @@ from app.http_client import http_json
 from app.importers.translation import _translation_response, _translation_routes
 
 KEY = "miaoshou-crossborder-v1"
-COPY_VERSION = "crossborder-en-v1"
+COPY_VERSION = "crossborder-en-v2"
 # This is an application screening policy, not an exhaustive marketplace dictionary.
 RISK_PATTERNS = (
     r"\b(?:best\s*seller|best\s*selling|number\s*one|no[.\s]*1|world'?s?\s*best)\b",
@@ -49,14 +49,25 @@ def copy_problems(value: Any) -> list[str]:
     return issues
 
 
+def publication_description(draft: ProductDraft) -> str:
+    """The editable attributes own both export description and generation copy."""
+    if "attributes" in draft.form_data:
+        value = draft.form_data["attributes"]
+    else:
+        value = (draft.listing.description.value or draft.form_data.get("description_zh")
+                 or draft.form_data.get("product_info") or "")
+    if isinstance(value, list):
+        return "\n".join(str(item).strip() for item in value if str(item).strip())
+    return str(value or "").strip()
+
+
 def copy_fields(draft: ProductDraft) -> dict[str, str]:
     fields = {
         "title": str(draft.title.value or ""),
-        "description": str(draft.listing.description.value or ""),
         "main_image_title": str(draft.main_image_title.value or ""),
         "main_image_subtitle": str(draft.main_image_subtitle.value or ""),
         "material": str(draft.material.value or ""),
-        "attributes": str(draft.form_data.get("attributes") or ""),
+        "attributes": publication_description(draft),
         "dimension_details": str(draft.form_data.get("dimension_details") or ""),
         "source_category": str(draft.form_data.get("source_category") or ""),
     }
@@ -116,8 +127,6 @@ def adapt_crossborder_copy(draft: ProductDraft, config: dict[str, str] | None = 
     fields = copy_fields(draft)
     if not fields["title"]:
         fields["title"] = str(draft.form_data.get("title_zh") or draft.listing.english_title.value or "")
-    if not fields["description"]:
-        fields["description"] = str(draft.form_data.get("description_zh") or draft.form_data.get("product_info") or fields["attributes"] or "")
     source = {key: value for key, value in fields.items() if value.strip()}
     fingerprint = hashlib.sha256(json.dumps(source, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     audit = {"adapter": KEY, "version": COPY_VERSION, "ok": False, "attempts": [], "remaining_fields": []}
@@ -161,7 +170,7 @@ def adapt_crossborder_copy(draft: ProductDraft, config: dict[str, str] | None = 
                 incoming = SourceField[str](value=value.strip(), source=FieldSource.LLM, source_file=KEY, confirmed=True)
                 if key in ("title", "main_image_title", "main_image_subtitle", "material"):
                     setattr(draft, key, incoming)
-                elif key in ("description", "search_terms"):
+                elif key == "search_terms":
                     setattr(draft.listing, key, incoming)
                 elif key.startswith("bullet_"):
                     draft.listing.bullet_points[int(key.split("_")[1])] = incoming

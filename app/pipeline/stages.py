@@ -64,7 +64,9 @@ def idempotency_key(context: PipelineContext, step: StepName) -> str:
     if step == StepName.GENERATE_IMAGES and context.template_key in {"douyin-miaoshou-v1", "miaoshou-crossborder-v1"}:
         from app.generation.main_template import template_fingerprint
 
-        payload["main_image_template"] = template_fingerprint()
+        payload["main_image_template"] = template_fingerprint(
+            "en" if context.template_key == "miaoshou-crossborder-v1" else None,
+        )
     if context.template_key in {"douyin-miaoshou-v1", "miaoshou-crossborder-v1"} and step == StepName.UPLOAD_ASSETS:
         results_path = context.output_dir / "image_results.json"
         payload["generated_results"] = _file_fingerprint(results_path)
@@ -707,7 +709,10 @@ def generate_images(context: PipelineContext) -> StageResult:
             if slot == "00_product_main_text" and facts.get("main_image_template") is not None:
                 from app.generation.main_template import template_fingerprint
 
-                payload.update(fields=facts["main_image_template"], template=template_fingerprint())
+                payload.update(
+                    fields=facts["main_image_template"],
+                    template=template_fingerprint(facts["main_image_template"].get("language")),
+                )
             elif slot == "00_product_main_plain":
                 payload["renderer"] = "local-plain-v1"
             else:

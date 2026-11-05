@@ -13,7 +13,7 @@ from PIL import Image, ImageDraw
 
 from app.api.main import app
 from app.api.validation import validate_product
-from app.domain.contracts import AssetRole, ProductDraft, StepStatus
+from app.domain.contracts import AssetRole, FieldSource, ProductDraft, StepStatus
 from app.domain.pricing import calculate_product_pricing
 from app.export.batch_excel import VerifiedAssetUrls, crossborder_product_rows, export_batch
 from app.export.crossborder import KEY, adapt_crossborder_copy, copy_fields, copy_problems, publication_issues
@@ -88,7 +88,59 @@ class CrossborderTests(TestCase):
         self.assertFalse(copy_problems("3D printed PLA figure. Press the button to lift the cover."))
         draft = product()
         draft.listing.description.value = "Guaranteed anxiety relief"
-        self.assertTrue(any(issue.field == "description" for issue in publication_issues(draft)))
+        self.assertFalse(publication_issues(draft))
+        draft.form_data["attributes"] = "Guaranteed anxiety relief"
+        self.assertTrue(any(issue.field == "attributes" for issue in publication_issues(draft)))
+
+    def test_attributes_supply_export_and_generation_description_and_preserve_clearing(self):
+        draft = product()
+        draft.listing.description.value = "Guaranteed anxiety relief"
+        draft.form_data["attributes"] = "Press the button to lift the lens cover."
+        with TemporaryDirectory() as root:
+            verified = assets(root)
+            for attributes in ("Press the button to lift the lens cover.", ""):
+                with self.subTest(attributes=attributes):
+                    draft.form_data["attributes"] = attributes
+                    rows, issues = crossborder_product_rows(draft, verified, first_excel_row=10)
+                    self.assertFalse(issues)
+                    self.assertEqual(rows[0]["description"], attributes)
+                    context = context_from_product(draft, Path(root) / "pipeline", template_key=KEY,
+                                                   image_text_language="en")
+                    facts = json.loads(context.product_facts_path.read_text(encoding="utf-8"))
+                    self.assertEqual(facts["product_info"], attributes)
+                    self.assertNotIn("Guaranteed", facts["generation_product_copy"])
+                    self.assertEqual(set(facts["detail_facts"].values()), {attributes})
+                    self.assertNotIn("description", copy_fields(draft))
+        self.assertEqual(draft.listing.description.value, "Guaranteed anxiety relief")
+
+    def test_legacy_description_moves_to_attributes_during_translation(self):
+        draft = product()
+        del draft.form_data["attributes"]
+        draft.listing.description.value = "按下按钮抬起镜头盖。"
+        translated_attributes = "Press the button to lift the lens cover."
+        response = {key: value for key, value in copy_fields(draft).items() if value}
+        response["attributes"] = translated_attributes
+        config = {"AIHUB_BASE_URL": "https://example.test", "AIHUB_API_KEY": "test", "AIHUB_TEXT_MODEL": "test"}
+        with patch("app.export.crossborder.http_json", return_value={"output_text": json.dumps(response)}):
+            translated, audit = adapt_crossborder_copy(draft, config)
+        self.assertTrue(audit["ok"])
+        self.assertEqual(translated.form_data["attributes"], translated_attributes)
+        self.assertEqual(translated.listing.description.value, "按下按钮抬起镜头盖。")
+        self.assertFalse(publication_issues(translated))
+
+    def test_crossborder_default_weight_preserves_manual_and_other_templates(self):
+        draft = product()
+        self.assertEqual((draft.weight.value, draft.weight.source), (1.0, FieldSource.DEFAULT))
+        snapshot = draft.model_dump(mode="json")
+        for weight, source, expected in ((None, "default", 1.0), (2.5, "manual", 2.5),
+                                         (None, "manual", None), (0.8, "llm", 0.8)):
+            with self.subTest(weight=weight, source=source):
+                snapshot["weight"] = {"value": weight, "source": source}
+                restored = ProductDraft.model_validate(snapshot)
+                self.assertEqual(restored.weight.value, expected)
+        snapshot["form_data"]["publication_template"] = "douyin-miaoshou-v1"
+        snapshot["weight"] = {"value": None, "source": "default"}
+        self.assertIsNone(ProductDraft.model_validate(snapshot).weight.value)
 
     def test_translation_is_atomic_preserves_blanks_and_reuses_approved_copy(self):
         draft = product()
@@ -117,6 +169,7 @@ class CrossborderTests(TestCase):
 
     def test_export_has_22_columns_all_six_images_and_no_optional_defaults(self):
         draft = product()
+        draft.form_data["attributes"] = "Press the button to lift the lens cover."
         template = get_platform_template(KEY)
         with TemporaryDirectory() as root:
             verified = assets(root)
@@ -131,8 +184,10 @@ class CrossborderTests(TestCase):
                 self.assertEqual(sheet["C10"].value, "USD")
                 self.assertEqual(sheet["D10"].value, sheet["I10"].value)
                 self.assertEqual(len(sheet["D10"].value.split(",")), 6)
+                self.assertEqual(sheet["H10"].value, draft.form_data["attributes"])
+                self.assertEqual(sheet["U10"].value, 1)
                 self.assertEqual(sheet["V10"].value, "7.4X6.5X7.5")
-                for column in ("E", "F", "G", "J", "K", "L", "M", "N", "P", "S", "U"):
+                for column in ("E", "F", "G", "J", "K", "L", "M", "N", "P", "S"):
                     self.assertIsNone(sheet[f"{column}10"].value)
             finally:
                 wb.close()

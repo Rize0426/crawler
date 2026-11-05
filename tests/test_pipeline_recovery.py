@@ -158,6 +158,28 @@ class TransferRetryTests(unittest.TestCase):
                     ["stable-key", "stable-key"],
                 )
 
+    def test_html_response_reports_endpoint_without_leaking_body_or_retrying(self) -> None:
+        for multipart in (False, True):
+            with self.subTest(multipart=multipart):
+                fake = response(b"<!doctype html><html>secret-upstream-body</html>")
+                fake.__enter__.return_value.status = 200
+                fake.__enter__.return_value.headers = {"Content-Type": "text/html; charset=utf-8"}
+                with patch.object(http_client, "urlopen", return_value=fake) as request:
+                    with self.assertRaises(ValueError) as error:
+                        if multipart:
+                            http_client.http_multipart_json(
+                                "https://example.test/images/edits", fields={}, files=[], api_key="test-secret",
+                            )
+                        else:
+                            http_client.http_json("https://example.test/responses", payload={}, api_key="test-secret")
+                message = str(error.exception)
+                self.assertIn("网页 HTML", message)
+                self.assertIn("HTTP 200", message)
+                self.assertIn("/images/edits" if multipart else "/responses", message)
+                self.assertNotIn("secret-upstream-body", message)
+                self.assertNotIn("test-secret", message)
+                request.assert_called_once()
+
     def test_image_timeout_then_truncated_read_succeeds_on_third_attempt(self) -> None:
         config = {
             "AIHUB_IMAGE_BASE_URL": "https://example.test/v1", "AIHUB_IMAGE_API_KEY": "test",

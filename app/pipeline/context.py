@@ -321,19 +321,20 @@ def context_from_product(
         ],
     }
     if template_key == "miaoshou-crossborder-v1":
-        from app.export.crossborder import publication_issues
+        from app.export.crossborder import publication_description, publication_issues
 
         issues = publication_issues(draft)
         if issues:
             raise ValueError("跨境英文文案未通过检查：" + "；".join(issue.message for issue in issues))
+        description = publication_description(draft)
         english_copy = "\n".join(filter(None, (
-            draft_title, str(draft.listing.description.value or ""),
-            str(form_data.get("attributes") or ""),
+            draft_title, description,
             *[str(bullet.value or "") for bullet in draft.listing.bullet_points],
         )))
         facts.update(
             title_zh="", title=draft_title, product_name=draft_title,
-            product_info=str(draft.listing.description.value or ""),
+            product_info=description,
+            detail_facts=detail_sources_from_fields({**form_data, "attributes": description}),
             generation_product_copy=english_copy,
             specification_copy="\n".join(
                 f"{label}: {value} mm" for label, value in (

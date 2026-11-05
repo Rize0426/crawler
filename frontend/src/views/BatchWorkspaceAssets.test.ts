@@ -573,6 +573,9 @@ describe('single-product image actions', () => {
     draft.product_length.value = 74
     draft.product_width.value = 65
     draft.product_height.value = 75
+    draft.weight.source = 'default'
+    draft.listing.description.value = 'Original hidden description'
+    draft.form_data.attributes = 'Press the button to lift the cover.'
     vi.mocked(api.previewProductPricing).mockImplementation(async (_dimensions, settings) => ({
       currency: String(settings?.currency ?? 'USD'), mode: 'overseas', target_margin: '96.56',
       exchange_rate: '6.6644', usd_price: '8.99', volume_cm3: '360.75', production_cost: '2.0613255',
@@ -582,7 +585,9 @@ describe('single-product image actions', () => {
     await mountPage()
     expect(wrapper.text()).toContain('妙手跨境商品信息')
     expect(wrapper.text()).toContain('22 列模板')
-    expect(wrapper.find('[data-label="英文商品描述"]').exists()).toBe(true)
+    expect(wrapper.find('[data-label="英文商品描述"]').exists()).toBe(false)
+    expect(wrapper.find<HTMLInputElement>('[data-label="商品属性"] input').element.value).toBe('Press the button to lift the cover.')
+    expect(wrapper.find('[data-label="重量（kg）"]').findComponent({ name: 'ElInputNumber' }).attributes('modelvalue')).toBe('1')
     expect(wrapper.find('[data-label="小红书类目"]').exists()).toBe(false)
     expect(wrapper.find('[aria-label="商品定价"]').text()).toContain('国外定价（USD）')
     expect(api.previewProductPricing).toHaveBeenCalledWith([74, 65, 75], expect.objectContaining({
@@ -594,9 +599,29 @@ describe('single-product image actions', () => {
     expect(wrapper.find('.result-actions').text()).toContain('下载妙手跨境 XLSX')
     expect(wrapper.find('.result-actions').text()).not.toContain('小红书')
     expect(api.getXiaohongshuExport).not.toHaveBeenCalled()
+    await wrapper.find('[data-label="商品属性"] input').setValue('Moving lens cover.')
     await wrapper.findAll('button').find((button) => button.text() === '保存草稿')!.trigger('click')
     await flushPromises()
     expect(server.products[0].form_data.pricing_settings).toMatchObject({ currency: 'CNY', mode: 'overseas' })
+    expect(server.products[0].form_data.attributes).toBe('Moving lens cover.')
+    expect(server.products[0].listing.description.value).toBe('Original hidden description')
+    expect(server.products[0].weight.value).toBe(1)
+  })
+
+  it.each([
+    [undefined, 'Legacy description', 2.5],
+    ['', '', null],
+  ])('keeps crossborder attributes and manual weight authoritative (%s)', async (attributes, expected, weight) => {
+    server.template_key = 'miaoshou-crossborder-v1'
+    server.products[0].listing.description.value = 'Legacy description'
+    server.products[0].weight.value = weight
+    if (attributes !== undefined) server.products[0].form_data.attributes = attributes
+    await mountPage()
+    expect(wrapper.find<HTMLInputElement>('[data-label="商品属性"] input').element.value).toBe(expected)
+    await wrapper.findAll('button').find((button) => button.text() === '保存草稿')!.trigger('click')
+    await flushPromises()
+    expect(server.products[0].form_data.attributes).toBe(expected)
+    expect(server.products[0].weight.value).toBe(weight)
   })
 
   it('shows server pricing, updates all SKUs after dimension changes and clears incomplete prices', async () => {

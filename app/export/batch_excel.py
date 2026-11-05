@@ -320,7 +320,7 @@ def miaoshou_product_rows(
 def crossborder_product_rows(
     product: ProductDraft, assets: VerifiedAssetUrls, *, first_excel_row: int,
 ) -> tuple[list[dict[str, Any]], list[ValidationIssue]]:
-    from app.export.crossborder import KEY, publication_issues
+    from app.export.crossborder import KEY, publication_description, publication_issues
     from app.generation.crossborder import SLOTS, image_problem
 
     product.form_data["publication_template"] = KEY
@@ -348,7 +348,7 @@ def crossborder_product_rows(
             "currency": pricing.get("currency") or (product.form_data.get("pricing_settings") or {}).get("currency", "USD"),
             "main_images": image_text,
             "source_link": "", "source_platform": "", "source_id": "",
-            "description": product.listing.description.value or "",
+            "description": publication_description(product),
             "detail_images": image_text, "source_category": product.form_data.get("source_category") or "",
             "custom_attributes": "", "product_video": "", "product_certificate": "", "size_chart": "",
             "spec_1": _miaoshou_spec_value(sku.spec_1), "spec_2": _miaoshou_spec_value(sku.spec_2),

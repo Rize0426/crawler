@@ -739,7 +739,7 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertEqual(edits.call_count, 1)
         json_request.assert_not_called()
 
-    def test_image_model_404_has_actionable_message_and_is_not_retried(self) -> None:
+    def test_image_model_404_has_actionable_message_and_bounded_retries(self) -> None:
         config = {
             "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
             "AIHUB_IMAGE_API_KEY": "test-key",
@@ -753,17 +753,134 @@ class PipelineLogicTests(unittest.TestCase):
             with patch.object(
                 image_generation, "http_multipart_json",
                 side_effect=HttpRequestError("resource not found", status_code=404),
-            ) as edits:
+            ) as edits, patch.object(image_generation.time, "sleep"):
                 result = image_generation.generate_product_main_image(
                     config, "prompt", root / "product-main.jpg", input_image,
                 )
 
         self.assertFalse(result["ok"])
-        self.assertEqual(result["attempts"], 1)
+        self.assertEqual(result["attempts"], 3)
         self.assertEqual(result["error_code"], "IMAGE_MODEL_UNAVAILABLE")
-        self.assertIn("模型 gpt-image-test 的可用渠道", result["error"])
-        self.assertIn("稍后人工重试", result["error"])
-        edits.assert_called_once()
+        self.assertIn("模型 gpt-image-test 时返回 HTTP 404", result["error"])
+        self.assertIn("重试配置", result["error"])
+        self.assertEqual(edits.call_count, 3)
+        self.assertTrue(all(item["transient"] for item in result["model_attempts"]))
+        self.assertEqual(len({call.kwargs["idempotency_key"] for call in edits.call_args_list}), 3)
+
+    def test_image_404_switches_immediately_to_fallback_and_auth_errors_do_not_retry(self) -> None:
+        buffer = BytesIO()
+        Image.new("RGB", (64, 64), "white").save(buffer, format="PNG")
+        success = {"data": [{"b64_json": base64.b64encode(buffer.getvalue()).decode()}]}
+        config = {
+            "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
+            "AIHUB_IMAGE_API_KEY": "test-key", "AIHUB_TEXT_MODEL": "gpt-main",
+            "AIHUB_IMAGE_MODEL": "gpt-image-2.5",
+            "AIHUB_IMAGE_FALLBACK_MODEL": "gpt-image-2",
+        }
+        for failures, models in (
+            (1, ["gpt-image-2.5", "gpt-image-2"]),
+            (2, ["gpt-image-2.5", "gpt-image-2", "gpt-image-2"]),
+        ):
+            with self.subTest(failures=failures), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                source = root / "source.jpg"
+                Image.new("RGB", (64, 64), "white").save(source)
+                progress = []
+                with patch.object(image_generation, "http_multipart_json", side_effect=[
+                    *[HttpRequestError("channel unavailable", status_code=404) for _ in range(failures)], success,
+                ]) as request, patch.object(image_generation.time, "sleep"), patch.object(
+                    image_generation, "record_image_service_failure",
+                ) as record_failure:
+                    result = image_generation.generate_product_main_image(
+                        config, "prompt", root / "main.jpg", source,
+                        request_idempotency_key="stable-task", progress_callback=progress.append,
+                    )
+                self.assertTrue(result["ok"], result)
+                self.assertEqual([call.kwargs["fields"]["model"] for call in request.call_args_list], models)
+                self.assertEqual(result["image_model"], models[-1])
+                self.assertEqual(result["attempts"], failures + 1)
+                self.assertTrue(any(item.get("state") == "retrying" for item in progress))
+                self.assertEqual(record_failure.call_count, failures - 1)
+                self.assertNotEqual(request.call_args_list[0].kwargs["idempotency_key"],
+                                    request.call_args_list[1].kwargs["idempotency_key"])
+        for status in (400, 401, 403):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                source = root / "source.jpg"
+                Image.new("RGB", (64, 64), "white").save(source)
+                with patch.object(image_generation, "http_multipart_json", side_effect=HttpRequestError(
+                    "request rejected", status_code=status,
+                )) as request, patch.object(image_generation.time, "sleep") as sleep:
+                    result = image_generation.generate_product_main_image(config, "prompt", root / "main.jpg", source)
+                self.assertFalse(result["ok"])
+                request.assert_called_once()
+                sleep.assert_not_called()
+
+    def test_image_404_fallback_obeys_retry_budget_on_both_api_routes(self) -> None:
+        for edits_route in (True, False):
+            config = {
+                "AIHUB_BASE_URL": "https://images.example/v1", "AIHUB_API_KEY": "test-key",
+                "AIHUB_TEXT_MODEL": "gpt-main", "AIHUB_IMAGE_MODEL": "gpt-image-2.5",
+                "AIHUB_IMAGE_FALLBACK_MODEL": "gpt-image-2",
+            }
+            if edits_route:
+                config["AIHUB_IMAGE_BASE_URL"] = config["AIHUB_BASE_URL"]
+            for retries in (0, 1, 2):
+                with self.subTest(edits_route=edits_route, retries=retries), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    source = root / "source.jpg"
+                    Image.new("RGB", (64, 64), "white").save(source)
+                    request_name = "http_multipart_json" if edits_route else "http_json"
+                    with patch.object(image_generation, request_name, side_effect=HttpRequestError(
+                        "channel unavailable", status_code=404,
+                    )) as request, patch.object(image_generation.time, "sleep"):
+                        result = image_generation.generate_product_main_image(
+                            config, "prompt", root / "main.jpg", source, retries=retries,
+                        )
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(request.call_count, retries + 1)
+                    self.assertEqual(result["attempts"], retries + 1)
+                    self.assertEqual([item["model"] for item in result["model_attempts"]],
+                                     ["gpt-image-2.5"] + ["gpt-image-2"] * retries)
+                    for call, item in zip(request.call_args_list, result["model_attempts"]):
+                        payload = call.kwargs["fields"] if edits_route else call.kwargs["payload"]["tools"][0]
+                        self.assertEqual(payload["model"], item["model"])
+                        self.assertEqual(call.kwargs["retries"], 0)
+
+    def test_no_image_fallback_retries_only_primary_for_404_and_timeout(self) -> None:
+        self.assertEqual(image_generation.image_generation_models({"AIHUB_IMAGE_MODEL": "gpt-image-2.5"}),
+                         ("gpt-image-2.5",))
+        self.assertEqual(image_generation.image_generation_models({
+            "AIHUB_IMAGE_MODEL": "custom-image", "AIHUB_IMAGE_FALLBACK_MODEL": "",
+        }), ("custom-image",))
+        for edits_route in (True, False):
+            for error in (HttpRequestError("missing", status_code=404), TimeoutError("timeout")):
+                with self.subTest(edits_route=edits_route, error=error), tempfile.TemporaryDirectory() as directory:
+                    config = {
+                        "AIHUB_BASE_URL": "https://images.example/v1", "AIHUB_API_KEY": "test-key",
+                        "AIHUB_TEXT_MODEL": "gpt-main", "AIHUB_IMAGE_MODEL": "custom-image",
+                    }
+                    if edits_route:
+                        config["AIHUB_IMAGE_BASE_URL"] = config["AIHUB_BASE_URL"]
+                    root = Path(directory)
+                    source = root / "source.jpg"
+                    Image.new("RGB", (64, 64), "white").save(source)
+                    request_name = "http_multipart_json" if edits_route else "http_json"
+                    with patch.object(image_generation, request_name, side_effect=error) as request, patch.object(
+                        image_generation.time, "sleep",
+                    ):
+                        result = image_generation.generate_product_main_image(
+                            config, "prompt", root / "main.jpg", source, request_idempotency_key="stable",
+                        )
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(result["attempts"], 3)
+                    self.assertEqual([item["model"] for item in result["model_attempts"]], ["custom-image"] * 3)
+                    self.assertEqual(request.call_count, 3)
+                    for call in request.call_args_list:
+                        payload = call.kwargs["fields"] if edits_route else call.kwargs["payload"]["tools"][0]
+                        self.assertEqual(payload["model"], "custom-image")
+                    if isinstance(error, TimeoutError):
+                        self.assertEqual({call.kwargs["idempotency_key"] for call in request.call_args_list}, {"stable"})
 
     def test_original_only_generation_uploads_only_the_input_image(self) -> None:
         """外部图缺失时仍可依照原图生成，输入角色如实记录。"""
@@ -1050,7 +1167,7 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertLess(plain["file_size_bytes"], image_generation.PRODUCT_MAIN_MAX_BYTES)
         self.assertLess(text["file_size_bytes"], image_generation.PRODUCT_MAIN_MAX_BYTES)
 
-    def test_transient_image_failure_retries_primary_before_fallback(self) -> None:
+    def test_image_timeout_retries_fallback_then_primary_with_same_primary_key(self) -> None:
         image_buffer = BytesIO()
         Image.new("RGB", (32, 32), "red").save(image_buffer, format="PNG")
         encoded = base64.b64encode(image_buffer.getvalue()).decode("ascii")
@@ -1078,14 +1195,16 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["attempts"], 3)
         self.assertEqual([call.kwargs["fields"]["model"] for call in request.call_args_list], [
-            "gpt-image-2.5", "gpt-image-2.5", "gpt-image-2",
+            "gpt-image-2.5", "gpt-image-2", "gpt-image-2.5",
         ])
-        self.assertEqual(result["image_model"], "gpt-image-2")
+        self.assertEqual(result["image_model"], "gpt-image-2.5")
         self.assertEqual([item["model"] for item in result["model_attempts"]], [
-            "gpt-image-2.5", "gpt-image-2.5", "gpt-image-2",
+            "gpt-image-2.5", "gpt-image-2", "gpt-image-2.5",
         ])
+        self.assertEqual(request.call_args_list[0].kwargs["idempotency_key"], request.call_args_list[2].kwargs["idempotency_key"])
+        self.assertNotEqual(request.call_args_list[0].kwargs["idempotency_key"], request.call_args_list[1].kwargs["idempotency_key"])
 
-    def test_final_retry_uses_fallback_model(self) -> None:
+    def test_all_image_timeouts_return_to_primary_within_retry_budget(self) -> None:
         config = {
             "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
             "AIHUB_IMAGE_API_KEY": "test-key", "AIHUB_TEXT_MODEL": "gpt-main",
@@ -1109,8 +1228,56 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(result["attempts"], 3)
         self.assertEqual([call.kwargs["fields"]["model"] for call in request.call_args_list], [
-            "gpt-image-2.5", "gpt-image-2.5", "gpt-image-2",
+            "gpt-image-2.5", "gpt-image-2", "gpt-image-2.5",
         ])
+
+    def test_mixed_image_timeout_and_404_switch_only_when_primary_unavailable(self) -> None:
+        buffer = BytesIO()
+        Image.new("RGB", (64, 64), "white").save(buffer, format="PNG")
+        encoded = base64.b64encode(buffer.getvalue()).decode()
+        for edits_route in (True, False):
+            config = {
+                "AIHUB_BASE_URL": "https://images.example/v1", "AIHUB_API_KEY": "test-key",
+                "AIHUB_TEXT_MODEL": "gpt-main", "AIHUB_IMAGE_MODEL": "gpt-image-2.5",
+                "AIHUB_IMAGE_FALLBACK_MODEL": "gpt-image-2",
+            }
+            if edits_route:
+                config["AIHUB_IMAGE_BASE_URL"] = config["AIHUB_BASE_URL"]
+            success = ({"data": [{"b64_json": encoded}]} if edits_route else
+                       {"output": [{"type": "image_generation_call", "result": encoded}]})
+            scenarios = (
+                ([HttpRequestError("missing channel", status_code=404), TimeoutError("timed out")],
+                 ["gpt-image-2.5", "gpt-image-2", "gpt-image-2"]),
+                ([TimeoutError("timed out"), HttpRequestError("missing channel", status_code=404)],
+                 ["gpt-image-2.5", "gpt-image-2", "gpt-image-2.5"]),
+                ([TimeoutError("timed out"), TimeoutError("timed out")],
+                 ["gpt-image-2.5", "gpt-image-2", "gpt-image-2.5"]),
+            )
+            for errors, models in scenarios:
+                with self.subTest(edits_route=edits_route, models=models, errors=errors), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    source = root / "source.jpg"
+                    Image.new("RGB", (64, 64), "white").save(source)
+                    request_name = "http_multipart_json" if edits_route else "http_json"
+                    with patch.object(image_generation, request_name, side_effect=[
+                        *errors, success,
+                    ]) as request, patch.object(image_generation.time, "sleep"):
+                        result = image_generation.generate_product_main_image(
+                            config, "prompt", root / "main.jpg", source,
+                            request_idempotency_key="stable-task",
+                        )
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(result["attempts"], 3)
+                    for call, model in zip(request.call_args_list, models):
+                        payload = call.kwargs["fields"] if edits_route else call.kwargs["payload"]["tools"][0]
+                        self.assertEqual(payload["model"], model)
+                    self.assertEqual([item["model"] for item in result["model_attempts"]], models)
+                    if models[-1] == "gpt-image-2.5":
+                        self.assertEqual(request.call_args_list[0].kwargs["idempotency_key"],
+                                         request.call_args_list[2].kwargs["idempotency_key"])
+                    else:
+                        self.assertEqual(request.call_args_list[1].kwargs["idempotency_key"],
+                                         request.call_args_list[2].kwargs["idempotency_key"])
 
     def test_excel_mapping_uses_local_paths_and_listing(self) -> None:
         listing = {

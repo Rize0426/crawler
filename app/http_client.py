@@ -49,7 +49,19 @@ def _request_json(request: Request, *, timeout: int, attempt: int, model: str, t
                 read_audit["response_bytes"] = len(raw)
                 request_audit["response_bytes"] = len(raw)
             with diagnostic_phase(logger, "http_decode"):
-                result = json.loads(raw.decode("utf-8"))
+                try:
+                    result = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                    content_type = headers.get("Content-Type", "") if headers is not None else ""
+                    content_type = content_type if isinstance(content_type, str) else ""
+                    html = "text/html" in content_type.lower() or raw.lstrip().lower().startswith(
+                        (b"<!doctype html", b"<html"),
+                    )
+                    kind = "网页 HTML" if html else "非 JSON 数据"
+                    raise ValueError(
+                        f"上游接口 {address.path} 返回了{kind}（HTTP {status or '未知'}），"
+                        "请检查 API 地址、路径及服务商接口文档。"
+                    ) from error
             if isinstance(result, dict) and isinstance(result.get("id"), str):
                 request_audit["response_id"] = result["id"][:160]
             return result

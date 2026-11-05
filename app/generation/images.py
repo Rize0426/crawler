@@ -56,7 +56,6 @@ MAX_IMAGE_RETRIES = 2
 IMAGE_PROGRESS_HEARTBEAT_SECONDS = 15
 LOCAL_MAIN_BAND_HEIGHT = 48
 LOCAL_MAIN_SUBJECT_MARGIN = 36
-DEFAULT_IMAGE_FALLBACK_MODEL = "gpt-image-2"
 LOCAL_MAIN_FIXED_TITLE = "3D打印创意模型"
 IMAGE_UPLOAD_MAIN_MAX_EDGE = 1280
 IMAGE_UPLOAD_REFERENCE_MAX_EDGE = 1024
@@ -70,8 +69,6 @@ def image_generation_models(config: dict[str, str]) -> tuple[str, ...]:
 
     primary = str(config.get("AIHUB_IMAGE_MODEL", "") or "").strip()
     fallback = str(config.get("AIHUB_IMAGE_FALLBACK_MODEL", "") or "").strip()
-    if not fallback and primary == "gpt-image-2.5":
-        fallback = DEFAULT_IMAGE_FALLBACK_MODEL
     return tuple(dict.fromkeys(model for model in (primary, fallback) if model))
 
 
@@ -920,15 +917,19 @@ def _generate_image_from_references(
     last_error = ""
     last_error_code = "IMAGE_GENERATION_REQUEST_FAILED"
     model_attempts: list[dict[str, Any]] = []
+    request_keys: dict[str, str] = {}
+    primary_unavailable = False
     for attempt in range(1, retries + 2):
-        # Give the preferred model one normal retry before using the fallback for
-        # the final request in the existing three-attempt budget.
-        use_fallback = len(image_models) > 1 and retries > 0 and attempt == retries + 1
+        # Network failures alternate primary/fallback/primary. A missing primary
+        # channel keeps the remaining attempts on the fallback.
+        use_fallback = len(image_models) > 1 and (
+            primary_unavailable or attempt == 2
+        )
         current_model = image_models[1] if use_fallback else image_models[0]
-        model_key = (
+        model_key = request_keys.setdefault(current_model, (
             idempotency_key if current_model == image_model else
             hashlib.sha256(f"{idempotency_key}:{current_model}".encode()).hexdigest()
-        )
+        ))
         attempt_started = time.monotonic()
         attempt_context = diagnostic_context(
             service="image_generation", image_attempt=attempt,
@@ -1027,6 +1028,10 @@ def _generate_image_from_references(
             raise
         except Exception as error:
             last_error_code, last_error = _image_request_error(error, endpoint, current_model)
+            missing_primary_channel = (
+                isinstance(error, HttpRequestError) and error.status_code == 404
+                and current_model == image_model and len(image_models) > 1
+            )
             elapsed_seconds = round(time.monotonic() - attempt_started, 3)
             model_attempts.append({
                 "attempt": attempt, "model": current_model, "ok": False,
@@ -1037,18 +1042,25 @@ def _generate_image_from_references(
                 logger, "image_attempt_finished", ok=False, elapsed_seconds=elapsed_seconds,
                 error_type=type(error).__name__, error_code=last_error_code,
             )
-            if _is_transient_image_error(error):
+            # A missing primary channel must not block the available fallback
+            # by opening the circuit shared by all image models.
+            if _is_transient_image_error(error) and not missing_primary_channel:
                 record_image_service_failure()
             if progress_callback:
                 progress_callback({
                     "state": "retrying" if attempt < retries + 1 and _is_transient_image_error(error) else "failed",
                     "request_attempt": attempt, "max_attempts": retries + 1,
                     "image_model": current_model,
-                    "last_error": str(error)[:500],
+                    "last_error": last_error[:500],
                 })
             print(f"[!] 图片生成失败 ({attempt}/{retries + 1}): {last_error[:200]}")
             if attempt >= retries + 1 or not _is_transient_image_error(error):
                 break
+            if isinstance(error, HttpRequestError) and error.status_code == 404:
+                if missing_primary_channel:
+                    primary_unavailable = True
+                # A confirmed rejection can be cached by the gateway; unknown timeout results keep their key.
+                request_keys[current_model] = uuid.uuid4().hex
             # 本层统一控制有限重试；HTTP 适配器保持 retries=0，避免请求次数被放大。
             delay = _image_retry_delay(error, attempt)
             diagnostic_event(logger, "image_retry_scheduled", delay_seconds=delay)
@@ -1090,8 +1102,8 @@ def _image_request_error(
     if isinstance(error, HttpRequestError) and error.status_code == 404:
         return (
             "IMAGE_MODEL_UNAVAILABLE",
-            f"图片服务未找到模型 {image_model} 的可用渠道（上游 HTTP 404）。"
-            "网关可能将模型未启用或渠道波动包装为 404；请稍后人工重试。",
+            f"图片服务请求模型 {image_model} 时返回 HTTP 404，可能是模型渠道或接口不可用。"
+            "自动重试受重试配置次数限制；若仍失败，请检查模型渠道及接口路径。",
         )
     return "IMAGE_GENERATION_REQUEST_FAILED", str(error)
 
@@ -1101,7 +1113,8 @@ def _is_transient_image_error(error: BaseException) -> bool:
 
     if isinstance(error, HttpRequestError):
         status = error.status_code
-        return status is None or status == 429 or 500 <= status < 600
+        # Image gateways can report a temporarily unavailable model channel as 404.
+        return status is None or status in {404, 429} or 500 <= status < 600
     return isinstance(error, (TimeoutError, ConnectionError, OSError, IncompleteRead, RemoteDisconnected))
 
 
