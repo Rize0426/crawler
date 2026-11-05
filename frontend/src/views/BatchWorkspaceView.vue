@@ -198,7 +198,7 @@ const xiaohongshuBrand = xiaohongshuOverride('brand')
 const automaticPricing = computed(() => isCrossborder.value || localDraft.value?.form_data.product_processing_profile === 'miaoshou-v1')
 const pricingSettings = computed(() => ({
   mode: isCrossborder.value ? 'overseas' : 'domestic',
-  currency: isCrossborder.value ? 'USD' : 'CNY',
+  currency: 'CNY',
   exchange_rate: 6.6644, target_margin: isCrossborder.value ? 0.9656 : 0.84, discount: 1,
   ...(localDraft.value?.form_data.pricing_settings as Record<string, unknown> ?? {}),
 }))

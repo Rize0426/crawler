@@ -155,7 +155,7 @@ def _adapt_crossborder_copy(
     draft.form_data["publication_template"] = KEY
     settings = dict(draft.form_data.get("pricing_settings") or {})
     settings["mode"] = "overseas"
-    settings.setdefault("currency", "USD")
+    settings.setdefault("currency", "CNY")
     draft.form_data["pricing_settings"] = settings
     draft.refresh_processing_price()
     fields = copy_fields(draft)

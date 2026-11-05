@@ -71,10 +71,14 @@ class CrossborderTests(TestCase):
 
     def test_crossborder_snapshot_reprices_all_skus_without_processing_marker(self):
         draft = product()
-        self.assertEqual(draft.skus[0].price.value, 8.99)
-        draft.form_data["pricing_settings"] = {"currency": "CNY"}
-        draft.refresh_processing_price()
         self.assertEqual(draft.skus[0].price.value, 59.99)
+        self.assertEqual(draft.form_data["pricing"]["currency"], "CNY")
+        draft.form_data["pricing_settings"] = {"currency": "USD"}
+        draft.refresh_processing_price()
+        self.assertEqual(draft.skus[0].price.value, 8.99)
+        restored = ProductDraft.model_validate(draft.model_dump(mode="json"))
+        self.assertEqual(restored.form_data["pricing"]["currency"], "USD")
+        self.assertEqual(restored.skus[0].price.value, 8.99)
         draft.product_height.value = None
         draft.refresh_processing_price()
         self.assertIsNone(draft.skus[0].price.value)
@@ -156,8 +160,13 @@ class CrossborderTests(TestCase):
             self.assertEqual(translated.form_data["attributes"], "")
             self.assertIsNone(translated.skus[0].spec_2.value)
             self.assertEqual(translated.form_data["_crossborder_source_copy"]["title"], "摄影师按压摆件")
+            self.assertEqual(translated.form_data["pricing_settings"]["currency"], "CNY")
+            self.assertEqual(translated.skus[0].price.value, 59.99)
+            translated.form_data["pricing_settings"]["currency"] = "USD"
             _, reused = adapt_crossborder_copy(translated, config)
             self.assertTrue(reused["reused"])
+            self.assertEqual(translated.form_data["pricing_settings"]["currency"], "USD")
+            self.assertEqual(translated.skus[0].price.value, 8.99)
             self.assertEqual(request.call_count, 1)
         draft = product()
         draft.title.value = "中文标题"
@@ -180,8 +189,8 @@ class CrossborderTests(TestCase):
             try:
                 sheet = wb.active
                 self.assertEqual(sheet.max_column, 22)
-                self.assertEqual(sheet["R10"].value, 8.99)
-                self.assertEqual(sheet["C10"].value, "USD")
+                self.assertEqual(sheet["R10"].value, 59.99)
+                self.assertEqual(sheet["C10"].value, "CNY")
                 self.assertEqual(sheet["D10"].value, sheet["I10"].value)
                 self.assertEqual(len(sheet["D10"].value.split(",")), 6)
                 self.assertEqual(sheet["H10"].value, draft.form_data["attributes"])

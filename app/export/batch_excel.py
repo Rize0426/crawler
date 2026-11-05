@@ -345,7 +345,7 @@ def crossborder_product_rows(
     for index, sku in enumerate(product.skus):
         values = {
             "spu": product.spu.value, "title": product.title.value,
-            "currency": pricing.get("currency") or (product.form_data.get("pricing_settings") or {}).get("currency", "USD"),
+            "currency": pricing.get("currency") or (product.form_data.get("pricing_settings") or {}).get("currency", "CNY"),
             "main_images": image_text,
             "source_link": "", "source_platform": "", "source_id": "",
             "description": publication_description(product),

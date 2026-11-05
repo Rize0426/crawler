@@ -266,7 +266,7 @@ class ProductDraft(BaseModel):
         settings = dict(self.form_data.get("pricing_settings") or {})
         if overseas:
             settings["mode"] = "overseas"
-            settings.setdefault("currency", "USD")
+            settings.setdefault("currency", "CNY")
         pricing = calculate_product_pricing((
             self.product_length.value, self.product_width.value, self.product_height.value,
         ), settings)

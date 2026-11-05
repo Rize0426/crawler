@@ -615,7 +615,7 @@ describe('image retry progress', () => {
 })
 
 describe('single-product image actions', () => {
-  it('renders crossborder pricing and currency controls with its own download and no Xiaohongshu settings', async () => {
+  it.each([undefined, 'USD'])('renders crossborder pricing with default CNY and preserves saved currency (%s)', async (savedCurrency) => {
     server.template_key = 'miaoshou-crossborder-v1'
     server.image_text_language = 'en'
     const draft = server.products[0]
@@ -625,8 +625,11 @@ describe('single-product image actions', () => {
     draft.weight.source = 'default'
     draft.listing.description.value = 'Original hidden description'
     draft.form_data.attributes = 'Press the button to lift the cover.'
+    if (savedCurrency) draft.form_data.pricing_settings = { currency: savedCurrency }
+    const initialCurrency = savedCurrency ?? 'CNY'
+    const nextCurrency = initialCurrency === 'CNY' ? 'USD' : 'CNY'
     vi.mocked(api.previewProductPricing).mockImplementation(async (_dimensions, settings) => ({
-      currency: String(settings?.currency ?? 'USD'), mode: 'overseas', target_margin: '96.56',
+      currency: String(settings?.currency ?? 'CNY'), mode: 'overseas', target_margin: '96.56',
       exchange_rate: '6.6644', usd_price: '8.99', volume_cm3: '360.75', production_cost: '2.0613255',
       production_cost_display: '2.06', raw_price: '8.991395', rounded_price: '8.99',
       final_price: settings?.currency === 'CNY' ? '59.99' : '8.99', actual_margin: '96.56',
@@ -638,20 +641,21 @@ describe('single-product image actions', () => {
     expect(wrapper.find<HTMLInputElement>('[data-label="商品属性"] input').element.value).toBe('Press the button to lift the cover.')
     expect(wrapper.find('[data-label="重量（kg）"]').findComponent({ name: 'ElInputNumber' }).attributes('modelvalue')).toBe('1')
     expect(wrapper.find('[data-label="小红书类目"]').exists()).toBe(false)
-    expect(wrapper.find('[aria-label="商品定价"]').text()).toContain('国外定价（USD）')
+    expect(wrapper.find('[aria-label="商品定价"]').text()).toContain(`国外定价（${initialCurrency}）`)
+    expect(wrapper.find('[aria-label="商品定价"]').text()).toContain(initialCurrency === 'CNY' ? '59.99' : '8.99')
     expect(api.previewProductPricing).toHaveBeenCalledWith([74, 65, 75], expect.objectContaining({
-      mode: 'overseas', currency: 'USD', target_margin: 0.9656, exchange_rate: 6.6644,
+      mode: 'overseas', currency: initialCurrency, target_margin: 0.9656, exchange_rate: 6.6644,
     }))
-    await wrapper.find('[data-label="导出货币"]').findComponent({ name: 'ElSegmented' }).vm.$emit('update:modelValue', 'CNY')
+    await wrapper.find('[data-label="导出货币"]').findComponent({ name: 'ElSegmented' }).vm.$emit('update:modelValue', nextCurrency)
     await flushPromises()
-    expect(wrapper.find('[aria-label="商品定价"]').text()).toContain('59.99')
+    expect(wrapper.find('[aria-label="商品定价"]').text()).toContain(nextCurrency === 'CNY' ? '59.99' : '8.99')
     expect(wrapper.find('.result-actions').text()).toContain('下载妙手跨境 XLSX')
     expect(wrapper.find('.result-actions').text()).not.toContain('小红书')
     expect(api.getXiaohongshuExport).not.toHaveBeenCalled()
     await wrapper.find('[data-label="商品属性"] input').setValue('Moving lens cover.')
     await wrapper.findAll('button').find((button) => button.text() === '保存草稿')!.trigger('click')
     await flushPromises()
-    expect(server.products[0].form_data.pricing_settings).toMatchObject({ currency: 'CNY', mode: 'overseas' })
+    expect(server.products[0].form_data.pricing_settings).toMatchObject({ currency: nextCurrency, mode: 'overseas' })
     expect(server.products[0].form_data.attributes).toBe('Moving lens cover.')
     expect(server.products[0].listing.description.value).toBe('Original hidden description')
     expect(server.products[0].weight.value).toBe(1)
