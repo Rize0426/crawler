@@ -12,13 +12,7 @@ outputs/
 node_modules/
 frontend/dist/
 
-docs/*
-!docs/architecture/
-!docs/architecture/**
-!docs/development/
-!docs/development/**
-!docs/operations/
-!docs/operations/**
+# Keep docs/ and execution-checklists/ tracked as project history.
 
 storage/batches/
 storage/runtime-logs/
@@ -32,4 +26,3 @@ storage/rule_center_*.json
 %SystemDrive%/
 rename_probe_old.txt
 secrets/
-execution-checklists/

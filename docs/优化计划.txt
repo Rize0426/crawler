@@ -1,0 +1,136 @@
+做成网页--输入端有单图，多图（正视图+三视图),压缩包(图片+listing五点信息)--输出一条excel给曹
+
+
+
+需要做出网页端，可以交互通过输入图片来执行整个自动化流程，
+resources的参考图片要通过llm识图从亚马逊商店抓取(在抓取爆品的时候会抓商品的全部照片吗
+
+目标结构
+crawler/
+├─ app/
+│  ├─ config.py
+│  ├─ models.py
+│  ├─ providers/
+│  ├─ collectors/
+│  ├─ storage/
+│  ├─ ranking/
+│  ├─ generation/
+│  ├─ validation/
+│  ├─ assets/
+│  ├─ export/
+│  └─ workflow/
+├─ resources/
+│  ├─ initial-samples/
+│  ├─ reference-images/
+│  ├─ product_facts.json
+│  └─ 批量导入模板.xlsx
+├─ tests/
+├─ output/
+├─ run_pipeline.py
+└─ mvp_pipeline.py   # 仅保留兼容转发，最终可移除
+阶段 0：拆除原型耦合
+预计：2至3个工作日。
+1. 固化当前 12 个测试和一份离线基准输出，保证重构前后主要行为一致。
+2. 从 mvp_pipeline.py 拆出：
+   - config.py：环境变量和业务配置。
+   - models.py：商品、任务、文案、图片和导出结果模型。
+   - http_client.py：HTTP、重试、脱敏。
+   - generation/：GPT 文案和生图。
+   - export/：Excel 模板处理。
+3. mvp_pipeline.py 暂时只重新导出旧函数，避免 run_pipeline.py 和测试立即失效。
+4. 删除 [amazon_browser_collect.py (line 20)](/D:/cmy/crawler/amazon_browser_collect.py:20) 中默认魔法棒关键词。
+5. 删除 [mvp_pipeline.py (line 716)](/D:/cmy/crawler/mvp_pipeline.py:716) 中固定的 STAR-WAND-001、尺寸和颜色。
+6. 新建 resources/product_facts.json，保存 SKU、尺寸、重量、价格、库存、品牌和类目等真实业务字段。
+7. .env 只放密钥、Endpoint、模型名；阈值和非敏感规则放配置文件。
+8. 启动时统一校验目录、TXT、样例图、参考图、Excel 模板和 API 配置。
+验收：原流程仍能运行；代码中没有商品类型、SKU、尺寸和本机绝对路径硬编码。
+阶段 1：Amazon 实时采集闭环
+预计：4至6个工作日。
+1. 从 Suggested Title | English 提取品类、用途、形态和排除词。
+2. 生成核心词、同义词、长尾词，并为每个关键词建立独立搜索任务。
+3. 先宽召回商品，不能继续使用当前“所有核心 token 必须同时出现”作为抓取前置条件。
+4. 翻页增加停止条件：最大页数、连续空页、ASIN 高重复率、CAPTCHA、页面结构异常。
+5. 保存关键词、页码、自然位置、Sponsored 状态和首次发现时间。
+6. 搜索结果按 ASIN 合并，详情完成后按 parent ASIN 去重。
+7. 详情页采集标题、品牌、五点、描述、A+ 文本、A+ 图片、模块顺序、变体、BSR、价格、评分、评论、月购、库存、类目和图片。
+8. ES 数据增加时间和完整度判断；即使已有 10 条，只要详情缺失也启动浏览器补抓。
+9. 搜索页、详情页分别配置超时、重试、随机延迟和最大失败比例。
+10. CAPTCHA 时关闭当前浏览器会话，记录原因并切换数据源；不自动破解验证码。
+11. 为典型页面保存脱敏 HTML fixture，避免 Amazon 页面改版后无法回归解析器。
+验收：当前样例能自动得到至少 10 条详情完整的同类商品；每个字段都能追溯来源和抓取时间。
+阶段 2：统一接口、SQLite 和断点续跑
+预计：3至5个工作日。
+1. 定义统一接口：
+   - search(query, cursor) -> SearchPage
+   - fetch_detail(asin) -> ProductRecord
+   - health_check() -> ProviderStatus
+2. 实现 ElasticsearchProvider、AmazonBrowserProvider、JsonFileProvider。
+3. 所有来源转换为统一 ProductRecord，字段保留 value/source/scraped_at。
+4. SQLite 建立 runs、search_tasks、products、snapshots、failures、assets、exports 表。
+5. 每阶段保存 pending/running/succeeded/failed/skipped 状态。
+6. 为任务生成稳定 run_id，重复运行不重复写商品和图片。
+7. 增加 --resume <run_id> 和 --resume-latest。
+8. 原始响应和 HTML 保存在运行目录，数据库只保存路径、摘要和结构化数据。
+9. 模拟运行中断，验证重新执行能从失败阶段继续。
+验收：采集或 API 中途终止后，可以继续运行且不会重复抓取已成功详情。
+阶段 3：语义检索与详情综合 Top 10
+预计：4至6个工作日。
+1. 引入 open_clip_torch、PyTorch 和经过验证的 CLIP 模型。
+2. 样例图和商品主图生成归一化向量，按图片 SHA-256 缓存。
+3. 使用文本宽召回、类目过滤、CLIP 图片相似度进行多模态重排。
+4. 增加数字下载、STL、无关配件、品牌/IP 和商品形态排除规则。
+5. 相关性先作为准入门槛，再使用详情公开指标排名。
+6. 建议排名权重配置化：
+   - 月购 30%
+   - BSR 25%
+   - 评论数 15%
+   - 评分 10%
+   - 自然搜索位置 10%
+   - 文本与图片匹配度 10%
+7. 缺少某项指标时对剩余权重重新归一化，不把空值当真实零销量。
+8. Sponsored 商品不使用广告位置作为自然排名证据。
+9. 修复当前统一写入 high 置信度的问题：[run_pipeline.py (line 268)](/D:/cmy/crawler/run_pipeline.py:268)。
+10. 输出每个商品的原始指标、标准化分数、淘汰原因和最终排名。
+验收：输出 detail_signal_top10；不足 10 条时明确失败，不能用低相关商品补满。
+阶段 4：文案与图片质量门禁
+预计：4至6个工作日。
+1. GPT 流程拆成市场分析、Listing 写作、规则校验、自动重写。
+2. 建立事实清单，只允许种子 TXT、资产说明和 product_facts.json 中的事实进入成稿。
+3. 校验标题长度、五点数量及长度、搜索词、重复度、关键词堆砌和 JSON 结构。
+4. 检查竞品品牌、角色/IP、认证、适龄、材质、配件和无依据绝对化宣称。
+5. 校验失败自动重写，最多两次；仍失败则标记 content_blocked。
+6. 文案 API 失败时保留种子草稿，但不得标记成 GPT 优化成功。
+7. 每张图片保存提示词、输入参考图哈希、模型、响应 ID 和接口路由。
+8. 校验四张图片的可解码性、最小分辨率、16:9 比例、文件大小和完整数量。
+9. 图片缺失或降级成提示词模式时，asset_set_complete=false。
+10. 建议生图尽量减少长文本，再由 Pillow 使用固定字体叠加经过校验的英文文案。
+验收：文案和四张图片全部通过门禁后，流程才允许进入资产上传和正式导出。
+阶段 5：OSS 和真实模板
+预计：3至4个工作日，不含账号申请等待时间。
+1. 引入阿里云官方 oss2 SDK。
+2. 对图片计算 SHA-256，使用 products/{spu}/{hash}.jpg 作为对象路径。
+3. 上传前校验 MIME、尺寸、扩展名和图片完整性。
+4. 上传后执行 HeadObject 和 HTTPS 访问验证。
+5. 已存在相同哈希时复用 URL，避免重复上传。
+6. Excel 字段映射改为版本化配置，不在代码中写列号和商品值。
+7. SKU、尺寸、价格、库存、品牌 ID、类目 ID 从业务配置读取。
+8. 导出前检查必填字段、唯一性、数值类型、图片 URL、分隔符和单元格长度。
+9. 任一必填项缺失时只输出草稿和阻塞报告，不标记可导入。
+OSS 联调时需要向阿里云管理员获取：
+OSS_ENDPOINT=
+OSS_BUCKET=
+OSS_ACCESS_KEY_ID=
+OSS_ACCESS_KEY_SECRET=
+OSS_PUBLIC_BASE_URL=
+OSS_OBJECT_PREFIX=products/
+账号需要指定 Bucket 前缀的 PutObject、GetObject、HeadObject、ListObjects 权限，不需要删除 Bucket 或修改权限策略。还需确认 Bucket 地域、公开读/CDN方式、长期 HTTPS 域名和生命周期规则。
+阶段 6：运行管理和测试
+预计：3至5个工作日。
+1. 每次运行生成 run.log.jsonl、run_report.json 和问题报告。
+2. 日志包含阶段、耗时、重试次数、候选数、字段完整率和 API 调用结果。
+3. 日志禁止记录 API Key、Authorization、Cookie 和完整图片 Base64。
+4. 增加配置错误、采集失败、排名不足、文案失败、图片失败和导出阻塞状态。
+5. 增加搜索/详情 HTML fixture 测试、Provider 契约测试、SQLite 续跑测试。
+6. 增加 CLIP 相似度回归、排名稳定性、文案合规和 Excel 模板测试。
+7. 使用固定本地数据跑完整端到端测试，再执行一次真实联网验收。
+8. 单机单任务继续直接运行；出现多种子并发或定时任务后再引入任务队列。

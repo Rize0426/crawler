@@ -1,0 +1,20 @@
+OSS 现在不需要正式密钥。开始端到端图片 URL 和表格测试前，需要准备：
+- Bucket 名称、地域和 Endpoint
+- 长期可访问的 HTTPS 图片方案
+- 最小权限 RAM 用户
+- AccessKey ID/Secret，届时只放本机 .env，不要发到聊天中
+- 可选的自定义域名和 CDN
+
+- 阿里云账号管理员配合创建或指定 Bucket。
+- Bucket 地域与 Endpoint。
+- 图片访问方式：公开读自定义域名/CDN，或其他能长期访问的 HTTPS URL。
+- 一个仅能访问指定图片前缀的 RAM 用户/角色。
+- RAM AccessKey ID 和 Secret，仅放入本机 `.env` 或密钥管理系统，不在聊天、代码、Excel 中传递。
+- 可选自定义域名、HTTPS 证书和 CDN 配置。
+
+
+OSS 本次不需要。正式输出可导入表格时才需要，因为模板要求长期有效的图片 URL。届时必须提供：
+- Bucket
+- 地域与 Endpoint
+- 最小权限 RAM 凭证
+- 公网 HTTPS 访问方式，建议自定义域名/CDN或可长期公开访问的 Bucket URL
