@@ -10,9 +10,40 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import urlsplit, urlunsplit
+from uuid import uuid4
+
+from app.io_utils import save_json
 
 _context: ContextVar[dict[str, Any]] = ContextVar("diagnostic_context", default={})
 _trace_path: ContextVar[Path | None] = ContextVar("diagnostic_trace_path", default=None)
+
+
+def diagnostic_request_url(url: str) -> str:
+    """Expose scheme, host, port and route without credentials or query secrets."""
+
+    address = urlsplit(url)
+    host = address.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    if address.port is not None:
+        host += f":{address.port}"
+    return urlunsplit((address.scheme, host, address.path, "", ""))
+
+
+def save_diagnostic_artifact(name: str, data: Any) -> str | None:
+    """Keep failed response data beside the task trace, never in shared logs."""
+
+    trace = _trace_path.get()
+    if trace is None:
+        return None
+    path = trace.parent / f"{name}-{uuid4().hex}.json"
+    try:
+        save_json(path, data)
+    except OSError as error:
+        logging.getLogger(__name__).warning("Cannot persist diagnostic artifact: %s", type(error).__name__)
+        return None
+    return path.name
 
 
 @contextmanager

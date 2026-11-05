@@ -16,10 +16,13 @@ import {
   ElSelect,
   ElTable,
   ElTableColumn,
-  ElTag,
 } from 'element-plus'
-import { ArrowRight, Plus, RefreshCw, Trash2 } from 'lucide-vue-next'
+import { ArrowRight, Boxes, FileSpreadsheet, Package, Plus, RefreshCw, Trash2 } from 'lucide-vue-next'
 import { api, type BatchSummary } from '../api/client'
+import PageHeader from '../components/PageHeader.vue'
+import StatCard from '../components/StatCard.vue'
+import StatusBadge from '../components/StatusBadge.vue'
+import EmptyState from '../components/EmptyState.vue'
 
 const router = useRouter()
 const queryClient = useQueryClient()
@@ -48,11 +51,15 @@ const createBatch = useMutation({
 })
 
 async function removeBatch(batch: BatchSummary) {
-  await ElMessageBox.confirm(
-    `将删除批次“${batch.name}”及其导入文件、商品草稿和产物。此操作不可撤销。`,
-    '删除批次',
-    { confirmButtonText: '删除', confirmButtonClass: 'el-button--danger', type: 'warning' },
-  )
+  try {
+    await ElMessageBox.confirm(
+      `将删除批次“${batch.name}”及其导入文件、商品草稿和产物。此操作不可撤销。`,
+      '删除批次',
+      { confirmButtonText: '删除', cancelButtonText: '取消', confirmButtonClass: 'el-button--danger', type: 'warning' },
+    )
+  } catch {
+    return
+  }
   try {
     await api.deleteBatch(batch.id)
     await queryClient.invalidateQueries({ queryKey: ['batches'] })
@@ -100,39 +107,39 @@ const templateWidth = computed(() => textColumnWidth(
 
 <template>
   <section class="page">
-    <header class="page-header">
-      <div><h1>批次管理</h1><p>创建、审核并执行商品批次</p></div>
-      <div class="header-actions">
-        <el-button :icon="RefreshCw" circle title="刷新" @click="batches.refetch()" />
-        <el-button type="primary" :icon="Plus" @click="dialogVisible = true">新建批次</el-button>
-      </div>
-    </header>
+    <PageHeader title="批次管理" description="从商品信息到可交付物料，集中管理每一批生产任务。" eyebrow="BATCH PRODUCTION">
+      <el-button :icon="RefreshCw" :loading="batches.isFetching.value" @click="batches.refetch()">刷新</el-button>
+      <el-button type="primary" :icon="Plus" @click="dialogVisible = true">新建批次</el-button>
+    </PageHeader>
 
     <div class="metric-strip">
-      <div><span>批次数</span><strong>{{ batches.data.value?.length ?? 0 }}</strong></div>
-      <div><span>商品数</span><strong>{{ batches.data.value?.reduce((sum, item) => sum + item.product_count, 0) ?? 0 }}</strong></div>
-      <div><span>SKU 行数</span><strong>{{ batches.data.value?.reduce((sum, item) => sum + item.sku_count, 0) ?? 0 }}</strong></div>
+      <StatCard label="批次数" :value="batches.data.value?.length ?? 0" :icon="Boxes" tone="blue" :loading="batches.isLoading.value" />
+      <StatCard label="商品数" :value="batches.data.value?.reduce((sum, item) => sum + item.product_count, 0) ?? 0" :icon="Package" :loading="batches.isLoading.value" />
+      <StatCard label="SKU 行数" :value="batches.data.value?.reduce((sum, item) => sum + item.sku_count, 0) ?? 0" :icon="FileSpreadsheet" :loading="batches.isLoading.value" />
     </div>
 
-    <el-alert v-if="batches.isError.value" title="批次加载失败，请检查 API 服务后重试" type="error" show-icon :closable="false" />
+    <el-alert v-if="batches.isError.value" title="批次加载失败，请检查 API 服务后重试" :description="batches.error.value?.message" type="error" show-icon :closable="false" />
+    <div class="collection-heading"><h2>全部批次 <span class="count-label">{{ batches.data.value?.length ?? 0 }}</span></h2><span>商品信息 · 图片素材 · Excel 数据包</span></div>
     <el-table v-loading="batches.isLoading.value" :data="batches.data.value ?? []" class="data-table batch-table" :fit="true" empty-text="尚无批次" @row-click="(row: BatchSummary) => router.push(`/batches/${row.id}`)">
-      <el-table-column prop="name" label="批次" :min-width="batchNameWidth" show-overflow-tooltip />
+      <template #empty><EmptyState :icon="Boxes" :title="batches.isError.value ? '暂时无法获取批次' : '创建你的第一个生产批次'" :description="batches.isError.value ? '请检查服务后重新加载。' : '集中整理商品、SKU 与图片，完成物料生产与数据包交付。'"><el-button v-if="!batches.isError.value" type="primary" :icon="Plus" @click="dialogVisible = true">新建批次</el-button><el-button v-else :icon="RefreshCw" @click="batches.refetch()">重新加载</el-button></EmptyState></template>
+      <el-table-column prop="name" label="批次" :min-width="batchNameWidth" show-overflow-tooltip><template #default="scope"><div class="batch-name-cell"><span class="batch-glyph"><Boxes :size="16" /></span><router-link class="table-name" :to="`/batches/${scope.row.id}`" @click.stop>{{ scope.row.name }}</router-link></div></template></el-table-column>
       <el-table-column label="状态" min-width="104">
-        <template #default="scope"><el-tag effect="plain">{{ statusLabel[scope.row.status] ?? scope.row.status }}</el-tag></template>
+        <template #default="scope"><StatusBadge :status="scope.row.status" :label="statusLabel[scope.row.status] ?? scope.row.status" /></template>
       </el-table-column>
-      <el-table-column prop="product_count" label="商品/SPU" min-width="88" />
-      <el-table-column prop="sku_count" label="SKU 行" min-width="82" />
-      <el-table-column label="数据源" min-width="92"><template #default="scope">{{ productSourceLabel[scope.row.product_source] ?? scope.row.product_source }}</template></el-table-column>
+      <el-table-column prop="product_count" label="商品/SPU" min-width="88" align="right" />
+      <el-table-column prop="sku_count" label="SKU 行" min-width="82" align="right" />
+      <el-table-column label="数据源" min-width="92"><template #default="scope"><span class="source-label">{{ productSourceLabel[scope.row.product_source] ?? scope.row.product_source }}</span></template></el-table-column>
       <el-table-column label="图片文案" min-width="96"><template #default="scope">{{ imageLanguageLabel[scope.row.image_text_language] ?? scope.row.image_text_language }}</template></el-table-column>
       <el-table-column label="目标模板" :min-width="templateWidth" show-overflow-tooltip><template #default="scope">{{ templateLabel[scope.row.template_key] ?? scope.row.template_key }}</template></el-table-column>
-      <el-table-column width="92" align="right" fixed="right">
-        <template #default="scope"><div class="table-actions"><el-button :icon="Trash2" circle title="删除批次" @click.stop="removeBatch(asBatchSummary(scope.row))" /><el-button :icon="ArrowRight" circle title="打开批次" @click.stop="router.push(`/batches/${scope.row.id}`)" /></div></template>
+      <el-table-column label="操作" width="110" align="right" fixed="right">
+        <template #default="scope"><div class="table-actions"><el-button class="danger-action" :icon="Trash2" circle title="删除批次" aria-label="删除批次" @click.stop="removeBatch(asBatchSummary(scope.row))" /><el-button :icon="ArrowRight" circle title="打开批次" aria-label="打开批次" @click.stop="router.push(`/batches/${scope.row.id}`)" /></div></template>
       </el-table-column>
     </el-table>
 
     <el-dialog v-model="dialogVisible" title="新建批次" width="420px" class="batch-create-dialog">
       <el-form label-position="top" @submit.prevent="createBatch.mutate()">
-        <el-form-item label="批次名称" required><el-input v-model="batchName" autofocus maxlength="120" /></el-form-item>
+        <el-alert v-if="createBatch.isError.value" :title="createBatch.error.value?.message ?? '批次创建失败'" type="error" show-icon :closable="false" />
+        <el-form-item label="批次名称" required><el-input v-model="batchName" autofocus maxlength="120" placeholder="例如：秋冬家居 · 第一期" /></el-form-item>
         <el-form-item label="商品数据源" required>
           <el-segmented v-model="productSource" :options="[{ label: '淘宝源', value: 'taobao' }, { label: '亚马逊源', value: 'amazon' }]" />
         </el-form-item>

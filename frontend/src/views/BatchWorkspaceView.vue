@@ -37,6 +37,8 @@ import { api, type ArtifactPreview, type GeneratedImage, type GeneratedImageProd
 import { useWorkspaceStore } from '../stores/workspace'
 import { confirmMissingMainImageFields } from '../utils/mainImageFields'
 import { productExecutionInfo, productStageLabel } from '../utils/pipelineProgress'
+import PageHeader from '../components/PageHeader.vue'
+import StatusBadge from '../components/StatusBadge.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -1081,20 +1083,18 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="page workspace-page">
-    <header class="page-header compact">
-      <div class="title-row">
-        <el-button :icon="ArrowLeft" circle title="返回批次列表" @click="router.push('/')" />
-        <div><h1>{{ batch.data.value?.name ?? '批次' }}</h1><p>{{ products.length }} 个商品 · {{ batch.data.value?.sku_count ?? 0 }} 个 SKU 行 · {{ batch.data.value?.product_source === 'taobao' ? '淘宝源' : '亚马逊源' }} · 图片文案 {{ batch.data.value?.image_text_language === 'zh-CN' ? '中文' : 'English' }} · {{ templateLabel }}</p></div>
-      </div>
-      <div class="header-actions">
-        <el-button :icon="Upload" @click="uploadDialog = true">导入文件</el-button>
-        <el-button :icon="Plus" :disabled="editingLocked || !isMiaoshouForm" @click="processingDialog = true">商品处理</el-button>
-        <el-button :icon="Save" :loading="save.isPending.value" :disabled="!localDraft || editingLocked" @click="save.mutate()">保存草稿</el-button>
-        <el-tooltip :content="runDisabledReason" :disabled="!runDisabledReason" placement="bottom">
-          <span><el-button type="primary" :icon="Play" :loading="runPending" :disabled="!products.length || executionActive || assetPending || save.isPending.value || importsBlockRun" @click="confirmAndRun">确认并运行</el-button></span>
-        </el-tooltip>
-      </div>
-    </header>
+    <PageHeader :title="batch.data.value?.name ?? '批次'" compact>
+      <template #leading><el-button :icon="ArrowLeft" circle title="返回批次列表" aria-label="返回批次列表" @click="router.push('/')" /></template>
+      <template #description><p>{{ products.length }} 个商品 · {{ batch.data.value?.sku_count ?? 0 }} 个 SKU 行 · {{ batch.data.value?.product_source === 'taobao' ? '淘宝源' : '亚马逊源' }} · 图片文案 {{ batch.data.value?.image_text_language === 'zh-CN' ? '中文' : 'English' }} · {{ templateLabel }}</p></template>
+      <el-button :icon="Upload" @click="uploadDialog = true">导入文件</el-button>
+      <el-button :icon="Plus" :disabled="editingLocked || !isMiaoshouForm" @click="processingDialog = true">商品处理</el-button>
+      <el-button :icon="Save" :loading="save.isPending.value" :disabled="!localDraft || editingLocked" @click="save.mutate()">保存草稿</el-button>
+      <el-tooltip :content="runDisabledReason" :disabled="!runDisabledReason" placement="bottom">
+        <span><el-button type="primary" :icon="Play" :loading="runPending" :disabled="!products.length || executionActive || assetPending || save.isPending.value || importsBlockRun" @click="confirmAndRun">确认并运行</el-button></span>
+      </el-tooltip>
+    </PageHeader>
+
+    <el-alert v-if="batch.isError.value" title="批次加载失败" :description="batch.error.value?.message" type="error" show-icon :closable="false" />
 
     <el-tabs v-model="store.activeTab" class="workspace-tabs">
       <el-tab-pane label="批次审核" name="review" class="review-pane">
@@ -1136,7 +1136,8 @@ onBeforeUnmount(() => {
             <div class="list-title"><span>商品</span><el-tag size="small" effect="plain">{{ products.length }}</el-tag></div>
             <div class="product-list-scroll" tabindex="0" aria-label="滚动商品列表">
               <button v-for="(product, index) in products" :key="product.id" class="product-item" :class="{ active: product.id === store.selectedProductId }" :aria-current="product.id === store.selectedProductId ? 'true' : undefined" :title="String(product.spu.value || product.title.value || `未命名商品 ${index + 1}`)" :disabled="assetPending" @click="store.selectedProductId = product.id">
-                <span class="product-index">{{ index + 1 }}</span>
+                <img v-if="product.assets[0]" class="product-thumb" :src="`/api/v1/assets/${product.assets[0].id}/preview`" alt="" loading="lazy" />
+                <span v-else class="product-index">{{ index + 1 }}</span>
                 <span><strong>{{ product.spu.value || product.title.value || `未命名商品 ${index + 1}` }}</strong><small>{{ product.skus.length }} 个 SKU · {{ statusLabel[product.status] ?? product.status }}</small></span>
               </button>
             </div>
@@ -1272,12 +1273,12 @@ onBeforeUnmount(() => {
         <div class="progress-summary">
           <div><span>已完成商品</span><strong>{{ products.filter((p) => p.status.startsWith('completed')).length }} / {{ products.length }}</strong></div>
           <div><span>SKU 行数</span><strong>{{ batch.data.value?.sku_count ?? 0 }}</strong></div>
-          <div><span>批次状态</span><strong>{{ statusLabel[batch.data.value?.status ?? ''] ?? '-' }}</strong></div>
+          <div><span>批次状态</span><strong><StatusBadge :status="batch.data.value?.status ?? ''" :label="statusLabel[batch.data.value?.status ?? ''] ?? '-'" /></strong></div>
           <el-button type="danger" plain :disabled="batch.data.value?.status === 'cancelled' || !executionActive" @click="cancelBatch">取消批次</el-button>
         </div>
         <el-table :data="products" class="data-table">
           <el-table-column label="商品"><template #default="scope">{{ scope.row.spu.value || scope.row.title.value || `未命名商品 ${scope.$index + 1}` }}</template></el-table-column>
-          <el-table-column label="当前阶段" min-width="250"><template #default="scope"><el-tag effect="plain">{{ stageProgressLabel(scope.row) }}</el-tag></template></el-table-column>
+          <el-table-column label="当前阶段" min-width="250"><template #default="scope"><StatusBadge :status="scope.row.status" :label="stageProgressLabel(scope.row)" /></template></el-table-column>
           <el-table-column label="执行信息" min-width="300"><template #default="scope"><span :class="{ 'error-text': scope.row.last_error }">{{ executionInfo(scope.row) }}</span></template></el-table-column>
           <el-table-column label="SKU" width="100"><template #default="scope">{{ scope.row.skus.length }}</template></el-table-column>
           <el-table-column width="90" align="right"><template #default="scope"><el-button :icon="RotateCcw" circle title="重试商品" :loading="retryingProductId === scope.row.id" :disabled="batch.data.value?.status === 'cancelled' || !['failed','completed_with_blockers'].includes(scope.row.status)" @click="retryProduct(scope.row.id)" /></template></el-table-column>

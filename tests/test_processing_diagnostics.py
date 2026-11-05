@@ -10,11 +10,11 @@ from unittest.mock import MagicMock, patch
 
 from PIL import Image
 
-from app.diagnostics import diagnostic_context, diagnostic_event, diagnostic_phase
+from app.diagnostics import diagnostic_context, diagnostic_event, diagnostic_phase, diagnostic_request_url
 from app.generation.rate_limit import image_request_slot
 from app.generation.images import _image_progress_heartbeat
 from app.http_client import HttpRequestError, http_json, http_multipart_json
-from app.product_processing import _validated_extraction, prepare_product
+from app.product_processing import _validated_extraction, extract_product, prepare_product
 from tests.test_product_processing import extraction, semantic_extraction
 
 
@@ -32,9 +32,94 @@ class ProcessingDiagnosticsTests(TestCase):
                 _validated_extraction({"id": "recognition-test-id", "output_text": json.dumps(payload)}, 1)
             record = next(item for item in events(trace) if item["event"] == "recognition_validation_failed")
             self.assertEqual(record["response_id"], "recognition-test-id")
-            self.assertIn({"field": "dominant_color", "type": "string_type"}, record["errors"])
+            self.assertIn({"field": "dominant_color", "type": "string_type", "message": "Input should be a valid string"}, record["errors"])
             self.assertNotIn("private-response", trace.read_text())
             self.assertNotIn("private-value", trace.read_text())
+            artifact = json.loads((trace.parent / record["failure_artifact"]).read_text(encoding="utf-8"))
+            self.assertEqual(artifact["parsed_extraction"], payload)
+            self.assertEqual(json.loads(artifact["raw_output_text"]), payload)
+
+    def test_action_sequence_failure_records_rule_step_and_original_data(self):
+        for printed in (False, True):
+            with self.subTest(printed=printed), TemporaryDirectory() as directory:
+                trace = Path(directory) / "trace.jsonl"
+                payload = semantic_extraction()
+                step = payload["action_sequences"][0]["steps"][0]
+                if printed:
+                    step["evidence"][0].update(kind="printed", text="private-unsupported-quote")
+                else:
+                    step["caption"] = "private-unsupported-caption"
+                with diagnostic_context(trace_path=trace), self.assertRaises(ValueError):
+                    _validated_extraction({"id": "action-test", "output_text": json.dumps(payload)}, 1)
+                record = events(trace)[-1]
+                self.assertEqual(record["errors"][0]["field"], "action_sequences.0")
+                self.assertIn("step 0", record["errors"][0]["message"])
+                self.assertIn("exact excerpt", record["errors"][0]["message"])
+                self.assertNotIn("private-unsupported", trace.read_text())
+                artifact = json.loads((trace.parent / record["failure_artifact"]).read_text(encoding="utf-8"))
+                self.assertEqual(artifact["parsed_extraction"]["action_sequences"][0], payload["action_sequences"][0])
+                self.assertEqual(artifact["errors"], record["errors"])
+
+    def test_extraction_failure_preserves_action_rule_in_user_facing_error(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "source.jpg"
+            Image.new("RGB", (64, 64), "white").save(source)
+            payload = semantic_extraction()
+            payload["action_sequences"][0]["steps"][0]["caption"] = "unsupported"
+            with patch("app.product_processing.vision_request_slot"), patch(
+                "app.product_processing.http_json", return_value={"output_text": json.dumps(payload)},
+            ), self.assertRaisesRegex(ValueError, r"PRODUCT_EXTRACTION_FAILED: .*action_sequences\.0: .*step 0.*exact excerpt"):
+                extract_product([source], {"AIHUB_IMAGE_BASE_URL": "https://images.example/v1", "AIHUB_IMAGE_API_KEY": "test"})
+
+    def test_validation_artifact_failure_does_not_hide_validation_error(self):
+        with TemporaryDirectory() as directory:
+            trace = Path(directory) / "trace.jsonl"
+            payload = semantic_extraction()
+            payload["action_sequences"][0]["steps"][0]["caption"] = "unsupported"
+            with diagnostic_context(trace_path=trace), patch("app.diagnostics.save_json", side_effect=OSError), self.assertRaisesRegex(
+                ValueError, "exact excerpt",
+            ):
+                _validated_extraction({"output_text": json.dumps(payload)}, 1)
+            self.assertIsNone(events(trace)[-1]["failure_artifact"])
+
+    def test_request_url_preserves_port_and_path_without_credentials_or_query(self):
+        self.assertEqual(
+            diagnostic_request_url("https://user:private@images.example:8443/v1/images/edits?key=private#private"),
+            "https://images.example:8443/v1/images/edits",
+        )
+        self.assertEqual(diagnostic_request_url("https://[::1]:8443/v1/responses"), "https://[::1]:8443/v1/responses")
+
+    def test_image_full_endpoint_is_not_duplicated_and_logged_url_is_sanitized(self):
+        from app.generation.images import generate_product_main_image
+
+        for full_endpoint in (False, True):
+            with self.subTest(full_endpoint=full_endpoint), TemporaryDirectory() as directory:
+                root = Path(directory)
+                source = root / "source.jpg"
+                Image.new("RGB", (64, 64), "white").save(source)
+                route = "/v1/images/edits" if full_endpoint else "/v1/"
+                base = f"https://user:private-password@images.example:8443{route}?key=private-query"
+                trace = root / "trace.jsonl"
+                with diagnostic_context(trace_path=trace), patch(
+                    "app.generation.images.http_multipart_json", side_effect=HttpRequestError('HTTP 404: {"detail":"Not Found"}', status_code=404),
+                ) as request, patch("app.generation.images.time.sleep") as sleep, patch(
+                    "app.generation.images.record_image_service_failure",
+                ) as failure:
+                    result = generate_product_main_image({
+                        "AIHUB_IMAGE_BASE_URL": base, "AIHUB_IMAGE_API_KEY": "private-api-key",
+                        "AIHUB_TEXT_MODEL": "text", "AIHUB_IMAGE_MODEL": "image",
+                    }, "private-prompt", root / "main.jpg", source)
+                request.assert_called_once()
+                self.assertEqual(request.call_args.args[0], "https://user:private-password@images.example:8443/v1/images/edits?key=private-query")
+                self.assertEqual(result["request_url"], "https://images.example:8443/v1/images/edits")
+                sleep.assert_not_called()
+                failure.assert_not_called()
+                recorded = next(item for item in events(trace) if item["event"] == "image_attempt_finished")
+                self.assertEqual(recorded["request_url"], result["request_url"])
+                self.assertFalse(recorded["transient"])
+                self.assertFalse(recorded["will_retry"])
+                for secret in ("private-password", "private-query", "private-api-key", "private-prompt"):
+                    self.assertNotIn(secret, trace.read_text())
 
     def test_recognition_non_object_response_is_a_recorded_validation_failure(self):
         with TemporaryDirectory() as directory:
@@ -206,3 +291,23 @@ class ProcessingDiagnosticsTests(TestCase):
             self.assertEqual(extract.call_count, 1)
             self.assertIn("recognition_cache_hit", [item["event"] for item in events(trace)])
             self.assertEqual(events(trace)[-1]["outcome"], "succeeded")
+
+    def test_product_image_failure_surfaces_endpoint_diagnosis_and_keeps_cache(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "input.jpg"
+            Image.new("RGB", (80, 80), "white").save(source)
+            folder = root / "prepared"
+            result = {
+                "ok": False, "attempts": 1, "error_code": "IMAGE_ENDPOINT_NOT_FOUND",
+                "error": "HTTP 404: check AIHUB_IMAGE_BASE_URL",
+                "request_url": "https://images.example/v1/images/edits",
+            }
+            with patch("app.product_processing.extract_product", return_value={
+                "facts": extraction(), "model": "test-model",
+            }), patch("app.product_processing.generate_product_main_image", return_value=result):
+                with self.assertRaisesRegex(ValueError, "PRODUCT_MAIN_FAILED: .*IMAGE_ENDPOINT_NOT_FOUND.*HTTP 404.*request_url=https://images.example/v1/images/edits"):
+                    prepare_product([source], folder, {})
+            self.assertTrue((folder / "extraction.json").is_file())
+            self.assertTrue((folder / "draft.json").is_file())
+            self.assertEqual(json.loads((folder / "image-result.json").read_text(encoding="utf-8")), result)

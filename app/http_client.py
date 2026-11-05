@@ -70,10 +70,28 @@ def _request_json(request: Request, *, timeout: int, attempt: int, model: str, t
 class HttpRequestError(RuntimeError):
     """不包含凭证的结构化上游错误，供任务层判断是否可恢复。"""
 
-    def __init__(self, message: str, *, status_code: int | None = None, retry_after: float | None = None) -> None:
+    def __init__(
+        self, message: str, *, status_code: int | None = None, retry_after: float | None = None,
+        upstream_error_code: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.retry_after = retry_after
+        self.upstream_error_code = upstream_error_code
+
+
+def _upstream_error_code(body: str) -> str | None:
+    """Use explicit structured codes; generic 'Not Found' is not a model diagnosis."""
+
+    try:
+        payload = json.loads(body)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    code = error.get("code") if isinstance(error, dict) else payload.get("code")
+    return code[:100] if isinstance(code, str) else None
 
 
 def _retry_delay(value: str, fallback: float, *, maximum: float = 60.0) -> float:
@@ -147,7 +165,7 @@ def http_json(
             parsed_retry_after = _retry_delay(retry_after_value, 0) if retry_after_value else None
             raise HttpRequestError(
                 f"HTTP {error.code} after {attempt + 1} attempt(s): {excerpt}",
-                status_code=error.code, retry_after=parsed_retry_after,
+                status_code=error.code, retry_after=parsed_retry_after, upstream_error_code=_upstream_error_code(excerpt),
             ) from error
         except (URLError, TimeoutError, OSError, IncompleteRead, RemoteDisconnected) as error:
             if attempt < retries:
@@ -226,7 +244,7 @@ def http_multipart_json(
             parsed_retry_after = _retry_delay(retry_after_value, 0) if retry_after_value else None
             raise HttpRequestError(
                 f"HTTP {error.code} after {attempt + 1} attempt(s): {excerpt}",
-                status_code=error.code, retry_after=parsed_retry_after,
+                status_code=error.code, retry_after=parsed_retry_after, upstream_error_code=_upstream_error_code(excerpt),
             ) from error
         except (URLError, TimeoutError, OSError, IncompleteRead, RemoteDisconnected) as error:
             if attempt < retries:

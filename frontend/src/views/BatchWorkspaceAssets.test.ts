@@ -76,6 +76,7 @@ async function mountPage() {
     plugins: [createPinia(), router, [VueQueryPlugin, { queryClient }]],
     directives: { loading: {} },
     stubs: {
+      PageHeader: false, StatusBadge: false,
       ElTabs: passthrough, ElTabPane: passthrough, ElForm: passthrough, ElTooltip: passthrough,
       ElCollapse: passthrough,
       ElCollapseItem: { props: ['name'], template: '<section class="generated-product-results"><header><slot name="title" /></header><slot /></section>' },

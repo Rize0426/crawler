@@ -7,16 +7,20 @@ import {
   ElMessageBox,
   ElTable,
   ElTableColumn,
-  ElTag,
 } from 'element-plus'
-import { ArrowRight, ImagePlus, RefreshCw, Trash2 } from 'lucide-vue-next'
+import { ArrowRight, CheckCircle2, Clock3, Images, ImagePlus, RefreshCw, Trash2 } from 'lucide-vue-next'
 import { useRouter } from 'vue-router'
 import { api, type ManagedFile, type SingleImageJob } from '../api/client'
+import PageHeader from '../components/PageHeader.vue'
+import StatCard from '../components/StatCard.vue'
+import StatusBadge from '../components/StatusBadge.vue'
+import EmptyState from '../components/EmptyState.vue'
 
 const router = useRouter()
 const jobs = ref<SingleImageJob[]>([])
 const loading = ref(false)
 const loadError = ref(false)
+const loadErrorMessage = ref('')
 const deletingId = ref('')
 
 const statusLabel: Record<string, string> = {
@@ -37,13 +41,6 @@ function inputFile(job: SingleImageJob): ManagedFile | undefined {
   return job.files.find((file) => file.kind === 'input')
 }
 
-function statusType(status: string): 'success' | 'warning' | 'danger' | 'info' {
-  if (status === 'completed') return 'success'
-  if (status === 'failed') return 'danger'
-  if (status === 'partial') return 'warning'
-  return 'info'
-}
-
 function formatDate(value?: string | null) {
   if (!value) return '-'
   const date = new Date(value)
@@ -61,6 +58,7 @@ async function loadJobs() {
     jobs.value = await api.listSingleImageJobs()
   } catch (error) {
     loadError.value = true
+    loadErrorMessage.value = error instanceof Error ? error.message : '历史任务加载失败'
     ElMessage.error(error instanceof Error ? error.message : '历史任务加载失败')
   } finally {
     loading.value = false
@@ -103,22 +101,21 @@ onMounted(loadJobs)
 
 <template>
   <section class="page single-image-home-page">
-    <header class="page-header">
-      <div><h1>单图生图</h1><p>查看历史任务，或创建新的商品图生成任务</p></div>
-      <div class="header-actions">
-        <el-button :icon="RefreshCw" circle title="刷新历史任务" :loading="loading" @click="loadJobs" />
-        <el-button type="primary" :icon="ImagePlus" @click="createJob">新建任务</el-button>
-      </div>
-    </header>
+    <PageHeader title="单图生图" description="以一张商品图为起点，生产完整的商品视觉素材。" eyebrow="IMAGE PRODUCTION">
+      <el-button :icon="RefreshCw" title="刷新历史任务" :loading="loading" @click="loadJobs">刷新</el-button>
+      <el-button type="primary" :icon="ImagePlus" @click="createJob">新建任务</el-button>
+    </PageHeader>
 
     <div class="metric-strip single-image-metrics">
-      <div><span>历史任务</span><strong>{{ jobs.length }}</strong></div>
-      <div><span>已完成</span><strong>{{ completedCount }}</strong></div>
-      <div><span>进行中</span><strong>{{ runningCount }}</strong></div>
+      <StatCard label="历史任务" :value="jobs.length" :icon="Images" tone="blue" :loading="loading" />
+      <StatCard label="已完成" :value="completedCount" :icon="CheckCircle2" tone="green" :loading="loading" />
+      <StatCard label="进行中" :value="runningCount" :icon="Clock3" :loading="loading" />
     </div>
 
-    <el-alert v-if="loadError" title="历史任务加载失败，请检查 API 服务后重试" type="error" show-icon :closable="false" />
+    <el-alert v-if="loadError" title="历史任务加载失败，请检查 API 服务后重试" :description="loadErrorMessage" type="error" show-icon :closable="false" />
+    <div class="collection-heading"><h2>生成记录 <span class="count-label">{{ jobs.length }}</span></h2><span>商品主图与生成成果</span></div>
     <el-table v-loading="loading" :data="jobs" class="data-table single-image-history-table" empty-text="尚无历史生图任务" @row-click="openJob">
+      <template #empty><EmptyState :icon="Images" :title="loadError ? '暂时无法获取任务' : '还没有生图任务'" :description="loadError ? '请检查服务后重新加载。' : '上传商品主图，开始生产商品视觉素材。'"><el-button v-if="!loadError" type="primary" :icon="ImagePlus" @click="createJob">新建任务</el-button><el-button v-else :icon="RefreshCw" @click="loadJobs">重新加载</el-button></EmptyState></template>
       <el-table-column label="商品图" width="92">
         <template #default="scope">
           <img v-if="inputFile(asSingleImageJob(scope.row))" class="history-thumb" :src="inputFile(asSingleImageJob(scope.row))!.url" alt="商品主图" />
@@ -127,15 +124,15 @@ onMounted(loadJobs)
       </el-table-column>
       <el-table-column label="任务" min-width="250">
         <template #default="scope">
-          <strong class="history-title">{{ scope.row.product_name || scope.row.product_title || '未命名商品' }}</strong>
+          <router-link class="history-title table-name" :to="{ name: 'single-image-job', params: { jobId: scope.row.id } }" :title="scope.row.product_name || scope.row.product_title || '未命名商品'" @click.stop="openJob(asSingleImageJob(scope.row))">{{ scope.row.product_name || scope.row.product_title || '未命名商品' }}</router-link>
           <small class="history-id">{{ scope.row.id }}</small>
         </template>
       </el-table-column>
       <el-table-column label="来源" width="120">
-        <template #default="scope">{{ scope.row.product_source === 'taobao' ? '淘宝源' : '亚马逊源' }}</template>
+        <template #default="scope"><span class="source-label">{{ scope.row.product_source === 'taobao' ? '淘宝源' : '亚马逊源' }}</span></template>
       </el-table-column>
       <el-table-column label="状态" width="132">
-        <template #default="scope"><el-tag effect="plain" :type="statusType(scope.row.status)">{{ statusLabel[scope.row.status] ?? scope.row.status }}</el-tag></template>
+        <template #default="scope"><StatusBadge :status="scope.row.status" :label="statusLabel[scope.row.status] ?? scope.row.status" /></template>
       </el-table-column>
       <el-table-column label="结果" width="100">
         <template #default="scope">{{ resultCount(asSingleImageJob(scope.row)) }}</template>
@@ -143,12 +140,14 @@ onMounted(loadJobs)
       <el-table-column label="创建时间" width="180">
         <template #default="scope">{{ formatDate(scope.row.created_at) }}</template>
       </el-table-column>
-      <el-table-column width="112" align="right">
+      <el-table-column label="操作" width="112" align="right" fixed="right">
         <template #default="scope">
           <div class="table-actions">
-            <el-button :icon="ArrowRight" circle title="打开任务" @click.stop="openJob(asSingleImageJob(scope.row))" />
+            <el-button :icon="ArrowRight" circle title="打开任务" aria-label="打开任务" @click.stop="openJob(asSingleImageJob(scope.row))" />
             <el-button
               :icon="Trash2"
+              class="danger-action"
+              aria-label="删除任务"
               circle
               :title="terminalStatuses.has(scope.row.status) ? '删除任务' : '进行中的任务请先取消'"
               :disabled="!terminalStatuses.has(scope.row.status)"

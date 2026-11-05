@@ -13,8 +13,10 @@ import {
   type UploadFile,
 } from 'element-plus'
 import { useRoute, useRouter } from 'vue-router'
-import { ArrowLeft, Clipboard, Download, LoaderCircle, Play, RotateCcw, Square, Upload } from 'lucide-vue-next'
+import { ArrowLeft, Clipboard, Download, Images, LoaderCircle, Play, RotateCcw, SlidersHorizontal, Square, Upload } from 'lucide-vue-next'
 import { api, type ManagedFile, type SingleImageJob } from '../api/client'
+import PageHeader from '../components/PageHeader.vue'
+import StatusBadge from '../components/StatusBadge.vue'
 
 const selectedFile = ref<File | null>(null)
 const localPreview = ref('')
@@ -180,32 +182,34 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="page single-image-page">
-    <header class="page-header compact">
-      <div><h1>{{ job ? '单图生图任务' : '新建单图生图任务' }}</h1><p v-if="job">{{ statusLabel[job.status] ?? job.status }} · {{ job.product_source === 'taobao' ? '淘宝源' : '亚马逊源' }} · {{ job.image_text_language === 'zh-CN' ? '中文' : 'English' }}</p></div>
+    <PageHeader :title="job ? '单图生图任务' : '新建单图生图任务'" eyebrow="IMAGE STUDIO" :description="job ? `${statusLabel[job.status] ?? job.status} · ${job.product_source === 'taobao' ? '淘宝源' : '亚马逊源'} · ${job.image_text_language === 'zh-CN' ? '中文' : 'English'}` : '商品主图、场景与细节素材，在一个任务中完成。'">
       <el-button :icon="ArrowLeft" @click="router.push({ name: 'single-image' })">返回首页</el-button>
-    </header>
+    </PageHeader>
 
     <div v-if="!job" class="single-submit-layout">
       <section class="upload-surface">
+        <div class="studio-section-heading"><h2><Images :size="17" />商品原图</h2><span>{{ selectedFile ? '已选择图片' : '待上传' }}</span></div>
         <el-upload drag :auto-upload="false" :show-file-list="false" :limit="1" accept=".jpg,.jpeg,.png,.webp" :on-change="onFileChange">
           <img v-if="localPreview" :src="localPreview" alt="待生成商品图" />
-          <div v-else class="upload-placeholder"><Upload :size="30" /><strong>商品主图</strong><span>JPG · PNG · WebP</span></div>
+          <div v-else class="upload-placeholder"><span class="upload-icon"><Upload :size="28" :stroke-width="1.5" /></span><strong>拖入商品主图</strong><span>或点击选择本地图片</span><small>JPG · PNG · WebP</small></div>
         </el-upload>
+        <div class="upload-caption"><Images :size="14" /><span :title="selectedFile?.name">{{ selectedFile?.name ?? '商品主图' }}</span><span>{{ selectedFile ? `${(selectedFile.size / 1024).toFixed(0)} KB` : '原始素材' }}</span></div>
       </section>
       <aside class="generation-controls">
-        <div class="control-group"><label>商品来源</label><el-segmented v-model="productSource" :options="[{ label: '淘宝源', value: 'taobao' }, { label: '亚马逊源', value: 'amazon' }]" /></div>
-        <div class="control-group"><label>图片文案语言</label><el-segmented v-model="imageTextLanguage" :options="[{ label: '中文', value: 'zh-CN' }, { label: 'English', value: 'en' }]" /></div>
+        <div class="studio-section-heading"><h2><SlidersHorizontal :size="17" />生成设置</h2></div>
+        <div class="control-group"><label>商品来源</label><el-segmented v-model="productSource" aria-label="商品来源" :options="[{ label: '淘宝源', value: 'taobao' }, { label: '亚马逊源', value: 'amazon' }]" /></div>
+        <div class="control-group"><label>图片文案语言</label><el-segmented v-model="imageTextLanguage" aria-label="图片文案语言" :options="[{ label: '中文', value: 'zh-CN' }, { label: 'English', value: 'en' }]" /></div>
         <div class="control-group"><label for="single-product-title">商品标题</label><el-input id="single-product-title" v-model="productTitle" maxlength="200" /></div>
         <div class="control-group"><label for="single-product-name">商品名称</label><el-input id="single-product-name" v-model="productName" maxlength="200" /></div>
         <div class="control-group"><label for="single-product-info">商品信息</label><el-input id="single-product-info" v-model="productInfo" type="textarea" :rows="4" maxlength="2000" resize="vertical" /></div>
-        <div class="control-line"><span><strong>上传 OSS</strong><small>{{ uploadToOss ? '公网 HTTPS' : '本地鉴权地址' }}</small></span><el-switch v-model="uploadToOss" /></div>
+        <div class="control-line"><span><strong>上传 OSS</strong><small>{{ uploadToOss ? '公网 HTTPS' : '本地鉴权地址' }}</small></span><el-switch v-model="uploadToOss" aria-label="上传 OSS" /></div>
         <el-button type="primary" size="large" :icon="Play" :disabled="!selectedFile" :loading="submitting" @click="start">开始生成</el-button>
       </aside>
     </div>
 
     <template v-else>
       <section class="job-strip">
-        <div><span>当前阶段</span><strong>{{ statusLabel[job.status] ?? job.status }}</strong></div>
+        <div><span>当前阶段</span><strong><StatusBadge :status="job.status" :label="statusLabel[job.status] ?? job.status" /></strong></div>
         <div><span>生成结果</span><strong>{{ job.result.images_ok ?? 0 }} / {{ slots.length }}</strong></div>
         <div><span>参考商品</span><strong>{{ job.stage_snapshot.top1?.title || '-' }}</strong></div>
         <el-button v-if="!terminal" :icon="Square" type="danger" plain @click="cancel">取消</el-button>
@@ -221,12 +225,13 @@ onBeforeUnmount(() => {
         <article v-for="(file, index) in referenceFiles" :key="file.id"><span>参考图 {{ index + 1 }}</span><img :src="file.url" :alt="`参考图 ${index + 1}`" /></article>
       </section>
 
+      <div class="collection-heading"><h2>生成成果 <span class="count-label">{{ job.result.images_ok ?? 0 }} / {{ slots.length }}</span></h2><StatusBadge :status="job.status" :label="statusLabel[job.status] ?? job.status" /></div>
       <section class="single-results">
         <article v-for="slot in slots" :key="slot" class="result-item" :class="{ 'is-square': productMainSlots.has(slot) }">
           <header><strong>{{ slotLabels[slot] }}</strong><el-tag v-if="fileFor(slot)" size="small" :type="fileFor(slot)?.public_verified ? 'success' : 'info'">{{ fileFor(slot)?.public_verified ? '公网' : '本地' }}</el-tag></header>
           <div class="result-media">
             <img v-if="fileFor(slot)" :src="fileFor(slot)!.url" :alt="slotLabels[slot]" />
-            <div v-else-if="!terminal" class="result-pending"><LoaderCircle :size="24" class="spinning" /></div>
+            <div v-else-if="!terminal" class="result-pending" role="status"><LoaderCircle :size="24" class="spinning" /><span>{{ job.stage_snapshot.current_image_slot === slot ? '正在生成' : '等待生成' }}</span></div>
             <div v-else-if="resultFor(slot)?.error" class="result-error"><span>{{ resultFor(slot)?.error }}</span></div>
             <div v-else class="result-error"><span>{{ job.status === 'cancelled' ? '任务已取消' : '生成已停止' }}</span></div>
           </div>

@@ -1394,6 +1394,7 @@ def run_product(product_id: str, dispatch_token: str | None = None) -> None:
                     permanent_codes = {
                         "TOP10_INCOMPLETE", "INPUT_FILE_MISSING", "INVALID_IMAGE",
                         "IMAGE_GENERATION_FAILED", "IMAGE_MODEL_UNAVAILABLE", "IMAGE_GENERATION_REQUEST_FAILED",
+                        "IMAGE_ENDPOINT_NOT_FOUND",
                     }
                     error_type = PermanentPipelineError if any(issue.code in permanent_codes for issue in result.issues) else RuntimeError
                     raise error_type(messages)

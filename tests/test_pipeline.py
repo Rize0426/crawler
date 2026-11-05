@@ -739,12 +739,13 @@ class PipelineLogicTests(unittest.TestCase):
         self.assertEqual(edits.call_count, 1)
         json_request.assert_not_called()
 
-    def test_image_model_404_has_actionable_message_and_bounded_retries(self) -> None:
+    def test_generic_image_404_has_actionable_message_and_does_not_retry(self) -> None:
         config = {
             "AIHUB_IMAGE_BASE_URL": "https://images.example/v1",
             "AIHUB_IMAGE_API_KEY": "test-key",
             "AIHUB_TEXT_MODEL": "gpt-main",
             "AIHUB_IMAGE_MODEL": "gpt-image-test",
+            "AIHUB_IMAGE_FALLBACK_MODEL": "fallback-image",
         }
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -759,13 +760,14 @@ class PipelineLogicTests(unittest.TestCase):
                 )
 
         self.assertFalse(result["ok"])
-        self.assertEqual(result["attempts"], 3)
-        self.assertEqual(result["error_code"], "IMAGE_MODEL_UNAVAILABLE")
-        self.assertIn("模型 gpt-image-test 时返回 HTTP 404", result["error"])
-        self.assertIn("重试配置", result["error"])
-        self.assertEqual(edits.call_count, 3)
-        self.assertTrue(all(item["transient"] for item in result["model_attempts"]))
-        self.assertEqual(len({call.kwargs["idempotency_key"] for call in edits.call_args_list}), 3)
+        self.assertEqual(result["attempts"], 1)
+        self.assertEqual(result["error_code"], "IMAGE_ENDPOINT_NOT_FOUND")
+        self.assertIn("HTTP 404", result["error"])
+        self.assertIn("AIHUB_IMAGE_BASE_URL", result["error"])
+        self.assertEqual(result["request_url"], "https://images.example/v1/images/edits")
+        self.assertEqual(edits.call_count, 1)
+        self.assertFalse(result["model_attempts"][0]["transient"])
+        self.assertEqual(result["model_attempts"][0]["status_code"], 404)
 
     def test_image_404_switches_immediately_to_fallback_and_auth_errors_do_not_retry(self) -> None:
         buffer = BytesIO()
@@ -779,7 +781,7 @@ class PipelineLogicTests(unittest.TestCase):
         }
         for failures, models in (
             (1, ["gpt-image-2.5", "gpt-image-2"]),
-            (2, ["gpt-image-2.5", "gpt-image-2", "gpt-image-2"]),
+            (2, ["gpt-image-2.5", "gpt-image-2"]),
         ):
             with self.subTest(failures=failures), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -787,20 +789,25 @@ class PipelineLogicTests(unittest.TestCase):
                 Image.new("RGB", (64, 64), "white").save(source)
                 progress = []
                 with patch.object(image_generation, "http_multipart_json", side_effect=[
-                    *[HttpRequestError("channel unavailable", status_code=404) for _ in range(failures)], success,
-                ]) as request, patch.object(image_generation.time, "sleep"), patch.object(
+                    *[HttpRequestError("channel unavailable", status_code=404, upstream_error_code="channel_unavailable") for _ in range(failures)], success,
+                ]) as request, patch.object(image_generation.time, "sleep") as sleep, patch.object(
                     image_generation, "record_image_service_failure",
                 ) as record_failure:
                     result = image_generation.generate_product_main_image(
                         config, "prompt", root / "main.jpg", source,
                         request_idempotency_key="stable-task", progress_callback=progress.append,
                     )
-                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["ok"], failures == 1, result)
                 self.assertEqual([call.kwargs["fields"]["model"] for call in request.call_args_list], models)
-                self.assertEqual(result["image_model"], models[-1])
-                self.assertEqual(result["attempts"], failures + 1)
+                if result["ok"]:
+                    self.assertEqual(result["image_model"], models[-1])
+                else:
+                    self.assertEqual(result["error_code"], "IMAGE_MODEL_UNAVAILABLE")
+                self.assertEqual(result["attempts"], 2)
                 self.assertTrue(any(item.get("state") == "retrying" for item in progress))
-                self.assertEqual(record_failure.call_count, failures - 1)
+                record_failure.assert_not_called()
+                sleep.assert_not_called()
+                self.assertTrue(all(not item["transient"] for item in result["model_attempts"] if not item["ok"]))
                 self.assertNotEqual(request.call_args_list[0].kwargs["idempotency_key"],
                                     request.call_args_list[1].kwargs["idempotency_key"])
         for status in (400, 401, 403):
@@ -832,22 +839,23 @@ class PipelineLogicTests(unittest.TestCase):
                     Image.new("RGB", (64, 64), "white").save(source)
                     request_name = "http_multipart_json" if edits_route else "http_json"
                     with patch.object(image_generation, request_name, side_effect=HttpRequestError(
-                        "channel unavailable", status_code=404,
+                        "channel unavailable", status_code=404, upstream_error_code="channel_unavailable",
                     )) as request, patch.object(image_generation.time, "sleep"):
                         result = image_generation.generate_product_main_image(
                             config, "prompt", root / "main.jpg", source, retries=retries,
                         )
                     self.assertFalse(result["ok"])
-                    self.assertEqual(request.call_count, retries + 1)
-                    self.assertEqual(result["attempts"], retries + 1)
+                    count = min(retries + 1, 2)
+                    self.assertEqual(request.call_count, count)
+                    self.assertEqual(result["attempts"], count)
                     self.assertEqual([item["model"] for item in result["model_attempts"]],
-                                     ["gpt-image-2.5"] + ["gpt-image-2"] * retries)
+                                     ["gpt-image-2.5"] + ["gpt-image-2"] * (count - 1))
                     for call, item in zip(request.call_args_list, result["model_attempts"]):
                         payload = call.kwargs["fields"] if edits_route else call.kwargs["payload"]["tools"][0]
                         self.assertEqual(payload["model"], item["model"])
                         self.assertEqual(call.kwargs["retries"], 0)
 
-    def test_no_image_fallback_retries_only_primary_for_404_and_timeout(self) -> None:
+    def test_no_image_fallback_retries_timeouts_but_not_404(self) -> None:
         self.assertEqual(image_generation.image_generation_models({"AIHUB_IMAGE_MODEL": "gpt-image-2.5"}),
                          ("gpt-image-2.5",))
         self.assertEqual(image_generation.image_generation_models({
@@ -873,9 +881,10 @@ class PipelineLogicTests(unittest.TestCase):
                             config, "prompt", root / "main.jpg", source, request_idempotency_key="stable",
                         )
                     self.assertFalse(result["ok"])
-                    self.assertEqual(result["attempts"], 3)
-                    self.assertEqual([item["model"] for item in result["model_attempts"]], ["custom-image"] * 3)
-                    self.assertEqual(request.call_count, 3)
+                    count = 3 if isinstance(error, TimeoutError) else 1
+                    self.assertEqual(result["attempts"], count)
+                    self.assertEqual([item["model"] for item in result["model_attempts"]], ["custom-image"] * count)
+                    self.assertEqual(request.call_count, count)
                     for call in request.call_args_list:
                         payload = call.kwargs["fields"] if edits_route else call.kwargs["payload"]["tools"][0]
                         self.assertEqual(payload["model"], "custom-image")
@@ -1246,14 +1255,14 @@ class PipelineLogicTests(unittest.TestCase):
             success = ({"data": [{"b64_json": encoded}]} if edits_route else
                        {"output": [{"type": "image_generation_call", "result": encoded}]})
             scenarios = (
-                ([HttpRequestError("missing channel", status_code=404), TimeoutError("timed out")],
-                 ["gpt-image-2.5", "gpt-image-2", "gpt-image-2"]),
-                ([TimeoutError("timed out"), HttpRequestError("missing channel", status_code=404)],
-                 ["gpt-image-2.5", "gpt-image-2", "gpt-image-2.5"]),
+                ([HttpRequestError("missing channel", status_code=404, upstream_error_code="channel_unavailable"), TimeoutError("timed out")],
+                 ["gpt-image-2.5", "gpt-image-2", "gpt-image-2"], True),
+                ([TimeoutError("timed out"), HttpRequestError("missing channel", status_code=404, upstream_error_code="channel_unavailable")],
+                 ["gpt-image-2.5", "gpt-image-2"], False),
                 ([TimeoutError("timed out"), TimeoutError("timed out")],
-                 ["gpt-image-2.5", "gpt-image-2", "gpt-image-2.5"]),
+                 ["gpt-image-2.5", "gpt-image-2", "gpt-image-2.5"], True),
             )
-            for errors, models in scenarios:
+            for errors, models, ok in scenarios:
                 with self.subTest(edits_route=edits_route, models=models, errors=errors), tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
                     source = root / "source.jpg"
@@ -1266,13 +1275,15 @@ class PipelineLogicTests(unittest.TestCase):
                             config, "prompt", root / "main.jpg", source,
                             request_idempotency_key="stable-task",
                         )
-                    self.assertTrue(result["ok"], result)
-                    self.assertEqual(result["attempts"], 3)
+                    self.assertEqual(result["ok"], ok, result)
+                    self.assertEqual(result["attempts"], len(models))
                     for call, model in zip(request.call_args_list, models):
                         payload = call.kwargs["fields"] if edits_route else call.kwargs["payload"]["tools"][0]
                         self.assertEqual(payload["model"], model)
                     self.assertEqual([item["model"] for item in result["model_attempts"]], models)
-                    if models[-1] == "gpt-image-2.5":
+                    if not ok:
+                        self.assertEqual(result["error_code"], "IMAGE_MODEL_UNAVAILABLE")
+                    elif models[-1] == "gpt-image-2.5":
                         self.assertEqual(request.call_args_list[0].kwargs["idempotency_key"],
                                          request.call_args_list[2].kwargs["idempotency_key"])
                     else:

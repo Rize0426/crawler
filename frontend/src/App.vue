@@ -1,21 +1,36 @@
 <script setup lang="ts">
-import { ElAside, ElContainer, ElMain } from 'element-plus'
-import { Boxes, ImagePlus, PackageSearch } from 'lucide-vue-next'
+import { computed, ref } from 'vue'
+import { useRoute } from 'vue-router'
+import { ElAside, ElContainer, ElMain, ElTooltip } from 'element-plus'
+import { Boxes, ChevronRight, ImagePlus, Layers3, PanelLeftClose, PanelLeftOpen } from 'lucide-vue-next'
+
+const route = useRoute()
+const collapsed = ref(false)
+const imageSection = computed(() => route.path.startsWith('/single-image'))
+const sectionTitle = computed(() => imageSection.value ? '单图生图' : '批次管理')
+const detailTitle = computed(() => route.name === 'batch-workspace' ? '批次工作区' : route.name === 'single-image-new' ? '新建任务' : route.name === 'single-image-job' ? '任务详情' : '')
 </script>
 
 <template>
-  <el-container class="app-shell">
-    <el-aside width="220px" class="sidebar">
-      <router-link to="/" class="brand">
-        <span class="brand-mark"><PackageSearch :size="22" /></span>
-        <span><strong>商品工作台</strong><small>Listing Pipeline</small></span>
+  <el-container class="app-shell" :class="{ 'sidebar-collapsed': collapsed }">
+    <el-aside :width="collapsed ? '64px' : '216px'" class="sidebar">
+      <router-link to="/" class="brand" aria-label="商品物料工作台首页">
+        <span class="brand-mark"><Layers3 :size="21" :stroke-width="1.8" /></span>
+        <span class="brand-copy"><strong>商品物料工作台</strong><small>ASSET WORKSPACE</small></span>
       </router-link>
-      <nav class="main-nav">
-        <router-link to="/" class="nav-link"><Boxes :size="18" />批次管理</router-link>
-        <router-link to="/single-image" class="nav-link"><ImagePlus :size="18" />单图生图</router-link>
+      <div class="nav-section-label">生产空间</div>
+      <nav id="workspace-navigation" class="main-nav" aria-label="主导航">
+        <el-tooltip content="批次管理" placement="right" :disabled="!collapsed"><router-link to="/" class="nav-link" aria-label="批次管理" title="批次管理" :class="{ 'is-active': !imageSection }" :aria-current="!imageSection ? 'page' : undefined"><Boxes :size="18" /><span>批次管理</span></router-link></el-tooltip>
+        <el-tooltip content="单图生图" placement="right" :disabled="!collapsed"><router-link to="/single-image" class="nav-link" aria-label="单图生图" title="单图生图" :class="{ 'is-active': imageSection }" :aria-current="imageSection ? 'page' : undefined"><ImagePlus :size="18" /><span>单图生图</span></router-link></el-tooltip>
       </nav>
-      <div class="sidebar-foot">API v1 · PostgreSQL</div>
+      <div class="sidebar-foot">
+        <span>商品物料 · 批量生产</span>
+        <button class="sidebar-toggle" type="button" :title="collapsed ? '展开导航' : '收起导航'" :aria-label="collapsed ? '展开导航' : '收起导航'" :aria-expanded="!collapsed" aria-controls="workspace-navigation" @click="collapsed = !collapsed"><component :is="collapsed ? PanelLeftOpen : PanelLeftClose" :size="17" /></button>
+      </div>
     </el-aside>
-    <el-main class="main-content"><router-view v-slot="{ Component, route }"><component :is="Component" :key="route.fullPath" /></router-view></el-main>
+    <el-main class="main-content">
+      <div class="workspace-bar"><nav class="breadcrumbs" aria-label="当前位置"><span>生产空间</span><ChevronRight :size="13" /><router-link :to="imageSection ? '/single-image' : '/'">{{ sectionTitle }}</router-link><template v-if="detailTitle"><ChevronRight :size="13" /><span class="breadcrumb-current">{{ detailTitle }}</span></template></nav><span class="workspace-label"><Layers3 :size="14" />商品物料生产</span></div>
+      <router-view v-slot="{ Component, route: currentRoute }"><component :is="Component" :key="currentRoute.fullPath" /></router-view>
+    </el-main>
   </el-container>
 </template>

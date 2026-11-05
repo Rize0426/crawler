@@ -158,6 +158,31 @@ class TransferRetryTests(unittest.TestCase):
                     ["stable-key", "stable-key"],
                 )
 
+    def test_http_404_preserves_only_explicit_upstream_model_error_code(self) -> None:
+        for multipart in (False, True):
+            for body, code in (
+                (b'{"detail":"Not Found"}', None),
+                (b'{"error":{"code":"model_not_found","message":"missing"}}', "model_not_found"),
+                (b'{"code":"channel_unavailable"}', "channel_unavailable"),
+                (b'{"error":{"code":404}}', None),
+                (b'<html>Not Found</html>', None),
+            ):
+                with self.subTest(multipart=multipart, body=body), patch.object(
+                    http_client, "urlopen", side_effect=HTTPError(
+                        "https://example.test/v1/images/edits", 404, "Not Found", {}, BytesIO(body),
+                    ),
+                ) as request:
+                    with self.assertRaises(http_client.HttpRequestError) as caught:
+                        if multipart:
+                            http_client.http_multipart_json(
+                                "https://example.test/v1/images/edits", fields={}, files=[], api_key="test", retries=0,
+                            )
+                        else:
+                            http_client.http_json("https://example.test/v1/responses", retries=0)
+                    self.assertEqual(caught.exception.status_code, 404)
+                    self.assertEqual(caught.exception.upstream_error_code, code)
+                    request.assert_called_once()
+
     def test_html_response_reports_endpoint_without_leaking_body_or_retrying(self) -> None:
         for multipart in (False, True):
             with self.subTest(multipart=multipart):

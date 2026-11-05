@@ -19,7 +19,7 @@ from PIL import Image, ImageDraw, ImageOps
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from app.config import image_api_connection
-from app.diagnostics import diagnostic_context, diagnostic_event, diagnostic_phase
+from app.diagnostics import diagnostic_context, diagnostic_event, diagnostic_phase, save_diagnostic_artifact
 from app.domain.contracts import AssetRole, FieldSource, InputAsset, ProductDraft, SourceField
 from app.generation.images import generate_product_main_image
 from app.generation.rate_limit import ImageGenerationCancelled
@@ -232,7 +232,10 @@ class FeatureDecision(BaseModel):
 
 
 class SemanticActionStep(SupportedFact):
-    caption: str = Field(default="", max_length=400)
+    caption: str = Field(
+        default="", max_length=400,
+        description="Exact contiguous excerpt of the enclosing sequence text, or empty for visual-only steps.",
+    )
     trigger: str = Field(default="", max_length=200)
     affected_part: str = Field(default="", max_length=200)
     movement: str = Field(default="", max_length=200)
@@ -242,16 +245,22 @@ class SemanticActionStep(SupportedFact):
 
 class ActionSequence(ImageRegion):
     heading: str = Field(default="", max_length=200)
-    text: str = Field(default="", max_length=2000)
+    text: str = Field(
+        default="", max_length=2000,
+        description="Source transcription containing every nonempty step caption and printed evidence quote verbatim.",
+    )
     steps: list[SemanticActionStep] = Field(min_length=1, max_length=8)
 
     @model_validator(mode="after")
     def require_caption_sources(self) -> "ActionSequence":
-        for step in self.steps:
+        for index, step in enumerate(self.steps):
             if step.caption.strip() and step.caption.strip() not in self.text:
-                raise ValueError("Action captions must be excerpts of the sequence text")
-            if not all(item.kind == "visual" or item.text in self.text for item in step.evidence):
-                raise ValueError("Printed action evidence must come from the sequence")
+                raise ValueError(f"Action step {index}: caption must be an exact excerpt of the sequence text")
+            for evidence_index, item in enumerate(step.evidence):
+                if item.kind == "printed" and item.text not in self.text:
+                    raise ValueError(
+                        f"Action step {index}, evidence {evidence_index}: printed quote must be an exact excerpt of the sequence text"
+                    )
         return self
 
 
@@ -588,7 +597,8 @@ def _encoded_image(path: Path, bbox=None, *, coordinate_guide=False) -> tuple[di
 
 
 def _validated_extraction(response: dict, image_count: int) -> SemanticProductExtraction:
-    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", _response_text(response).strip())
+    raw_text = _response_text(response)
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text.strip())
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError:
@@ -602,12 +612,18 @@ def _validated_extraction(response: dict, image_count: int) -> SemanticProductEx
     try:
         facts = SemanticProductExtraction.model_validate(parsed)
     except ValidationError as error:
+        errors = [
+            {"field": ".".join(str(part) for part in item["loc"]), "type": item["type"], "message": item["msg"]}
+            for item in error.errors(include_input=False, include_context=False, include_url=False)
+        ]
+        artifact = save_diagnostic_artifact("recognition-validation-failure", {
+            "response_id": response.get("id"), "extraction_version": EXTRACTION_VERSION,
+            "raw_output_text": raw_text, "parsed_extraction": parsed, "errors": errors,
+            "schema": SemanticProductExtraction.model_json_schema(),
+        })
         diagnostic_event(
             logger, "recognition_validation_failed", reason="schema_validation", response_id=response.get("id"),
-            errors=[
-                {"field": ".".join(str(part) for part in item["loc"]), "type": item["type"]}
-                for item in error.errors(include_input=False, include_context=False, include_url=False)[:20]
-            ],
+            errors=errors, failure_artifact=artifact,
         )
         raise
     regions: list[ImageRegion | Subject] = [facts.subject, *facts.regions, *facts.refinement_requests]
@@ -768,7 +784,13 @@ def extract_product(paths: list[Path], config: dict[str, str], progress=None, ca
         except ValueError as error:
             if str(error).startswith("MULTIPLE_PRODUCTS"):
                 raise
-            failures.append({"model": model, "error": "Invalid structured extraction"})
+            detail = "Invalid structured extraction"
+            if isinstance(error, ValidationError):
+                detail += ": " + "; ".join(
+                    f"{'.'.join(str(part) for part in item['loc'])}: {item['msg']}"
+                    for item in error.errors(include_input=False, include_context=False, include_url=False)[:3]
+                )[:700]
+            failures.append({"model": model, "error": detail})
     summary = "; ".join(f"{failure['model']}: {failure['error']}" for failure in failures)
     raise ValueError("PRODUCT_EXTRACTION_FAILED: " + summary)
 
@@ -902,11 +924,17 @@ def _prepare_product(paths: list[Path], folder: Path, config: dict[str, str], pr
                 progress_callback=(lambda snapshot: progress("生成白底主图", snapshot)) if progress else None,
                 cancel_check=cancel_check,
             )
-            image_audit.update({"ok": result.get("ok"), "attempts": result.get("attempts")})
+            image_audit.update({
+                "ok": result.get("ok"), "attempts": result.get("attempts"),
+                "error_code": result.get("error_code"), "request_url": result.get("request_url"),
+            })
         save_json(folder / "image-result.json", result)
         check_cancelled()
         if not result.get("ok"):
-            raise ValueError("PRODUCT_MAIN_FAILED: 白底主图生成失败，可重试并复用已提取字段")
+            detail = str(result.get("error") or "可重试并复用已提取字段")[:1200]
+            code = str(result.get("error_code") or "IMAGE_GENERATION_FAILED")
+            address = f" request_url={result['request_url']}" if result.get("request_url") else ""
+            raise ValueError(f"PRODUCT_MAIN_FAILED: 白底主图生成失败，已保留识别字段；{code}: {detail}{address}")
     else:
         diagnostic_event(logger, "white_main_cache_hit")
     check_cancelled()
