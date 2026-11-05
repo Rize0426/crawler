@@ -5,17 +5,25 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import logging
 import re
+import time
 import unicodedata
 from typing import Any
+from urllib.parse import urlsplit
+from uuid import uuid4
 
 from app.config import text_api_endpoint
 from app.domain.contracts import FieldSource, IssueLevel, ProductDraft, SourceField, ValidationIssue
-from app.http_client import http_json
+from app.diagnostics import diagnostic_context, diagnostic_event, diagnostic_request_url, save_diagnostic_artifact
+from app.http_client import HttpRequestError, http_json
 from app.importers.translation import _translation_response, _translation_routes
+from app.settings import get_settings
 
 KEY = "miaoshou-crossborder-v1"
 COPY_VERSION = "crossborder-en-v2"
+TRANSLATION_MAX_ATTEMPTS = 3
+logger = logging.getLogger(__name__)
 # This is an application screening policy, not an exhaustive marketplace dictionary.
 RISK_PATTERNS = (
     r"\b(?:best\s*seller|best\s*selling|number\s*one|no[.\s]*1|world'?s?\s*best)\b",
@@ -116,7 +124,33 @@ def publication_issues(draft: ProductDraft) -> list[ValidationIssue]:
     return issues
 
 
-def adapt_crossborder_copy(draft: ProductDraft, config: dict[str, str] | None = None) -> tuple[ProductDraft, dict]:
+def adapt_crossborder_copy(
+    draft: ProductDraft, config: dict[str, str] | None = None, *, force: bool = False,
+) -> tuple[ProductDraft, dict]:
+    """Persist per-product translation traces for imports, saves and manual retries."""
+
+    trace = None
+    if draft.batch_id is not None:
+        trace = (get_settings().storage_root / "batches" / str(draft.batch_id)
+                 / "translations" / str(draft.id) / "translation-diagnostics.jsonl")
+    run_id = uuid4().hex
+    with diagnostic_context(
+        trace_path=trace, service="crossborder_translation", batch_id=str(draft.batch_id),
+        product_id=str(draft.id), translation_run_id=run_id,
+    ):
+        result, audit = _adapt_crossborder_copy(draft, config, force=force)
+        audit["run_id"] = run_id
+        if trace is not None:
+            audit["diagnostics_path"] = str(trace)
+        result.form_data["_publication_copy_audit"] = audit
+        diagnostic_event(logger, "translation_finished", ok=audit["ok"], reused=audit.get("reused", False),
+                         attempts=len(audit["attempts"]), remaining_fields=audit["remaining_fields"])
+        return result, audit
+
+
+def _adapt_crossborder_copy(
+    draft: ProductDraft, config: dict[str, str] | None = None, *, force: bool = False,
+) -> tuple[ProductDraft, dict]:
     """Translate only populated fields and commit a response only when complete."""
     draft.form_data["publication_template"] = KEY
     settings = dict(draft.form_data.get("pricing_settings") or {})
@@ -128,10 +162,14 @@ def adapt_crossborder_copy(draft: ProductDraft, config: dict[str, str] | None = 
     if not fields["title"]:
         fields["title"] = str(draft.form_data.get("title_zh") or draft.listing.english_title.value or "")
     source = {key: value for key, value in fields.items() if value.strip()}
+    draft.form_data.setdefault("_crossborder_source_copy", dict(source))
     fingerprint = hashlib.sha256(json.dumps(source, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-    audit = {"adapter": KEY, "version": COPY_VERSION, "ok": False, "attempts": [], "remaining_fields": []}
+    audit = {
+        "adapter": KEY, "version": COPY_VERSION, "ok": False, "attempts": [], "remaining_fields": [],
+        "max_attempts": TRANSLATION_MAX_ATTEMPTS, "model_risk_screening": True, "local_risk_screening": True,
+    }
     previous = draft.form_data.get("_crossborder_copy") or {}
-    if previous.get("version") == COPY_VERSION and previous.get("output_sha256") == fingerprint and not publication_issues(draft):
+    if not force and previous.get("version") == COPY_VERSION and previous.get("output_sha256") == fingerprint and not publication_issues(draft):
         return draft, {**audit, "ok": True, "reused": True}
     prompt = (
         "Translate the populated product data into natural English for a cross-border marketplace. "
@@ -149,21 +187,49 @@ def adapt_crossborder_copy(draft: ProductDraft, config: dict[str, str] | None = 
         "Screen for these application rules: " + json.dumps(RISK_PATTERNS) +
         "\nProduct data:\n" + json.dumps(source, ensure_ascii=False)
     )
-    for route in _translation_routes(config or {}):
-        attempt = {"channel": route["channel"], "model": route["model"]}
+    routes = _translation_routes(config or {})
+    feedback: list[str] = []
+    retryable = True
+    for index in range(TRANSLATION_MAX_ATTEMPTS if routes else 0):
+        route = routes[min(index, len(routes) - 1)]
+        attempt = {"attempt": index + 1, "channel": route["channel"], "model": route["model"]}
+        started = time.monotonic()
+        request_log: dict[str, Any] = {"source": source, "copy_version": COPY_VERSION}
         try:
             style = route.get("api_style", "chat_completions")
+            endpoint = text_api_endpoint(route["base_url"], style)
+            attempt.update(api_host=urlsplit(endpoint).hostname, request_url=diagnostic_request_url(endpoint))
             messages = [{"role": "system", "content": "Return JSON only."}, {"role": "user", "content": prompt}]
+            if feedback:
+                messages.append({"role": "user", "content": "The prior attempt failed local validation. Return the FULL corrected JSON; preserve supported facts and all required keys. Fix: " + "; ".join(feedback)})
             payload = {"model": route["model"]}
             payload.update({"input": messages} if style == "responses" else {"messages": messages, "temperature": 0, "max_tokens": 6000})
-            response = http_json(text_api_endpoint(route["base_url"], style), payload=payload, api_key=route["api_key"], timeout=90, retries=0)
+            request_log["request"] = payload
+            diagnostic_event(logger, "translation_attempt_started", **attempt)
+            with diagnostic_context(model=route["model"], translation_attempt=index + 1,
+                                    api_host=attempt["api_host"], request_url=attempt["request_url"]):
+                response = http_json(endpoint, payload=payload, api_key=route["api_key"], timeout=90, retries=0)
+            request_log["response"] = response
+            attempt["response_id"] = response.get("id")
             parsed = _translation_response(response)
-            invalid = [key for key in source if key not in parsed or not isinstance(parsed[key], str) or copy_problems(parsed[key])]
+            problems = {}
+            for key in source:
+                if key not in parsed:
+                    problems[key] = ["missing field"]
+                elif not isinstance(parsed[key], str):
+                    problems[key] = ["expected string"]
+                elif copy_problems(parsed[key]):
+                    problems[key] = copy_problems(parsed[key])
+                elif not parsed[key].strip() and not any(
+                    reason != "仍含非英文文字" for reason in copy_problems(source[key])
+                ):
+                    problems[key] = ["supported source field must not be empty"]
             if not re.search(r"[A-Za-z]", str(parsed.get("title") or "")) or len(str(parsed.get("title") or "")) > 150:
-                invalid.append("title")
-            if invalid:
-                raise ValueError("英文文案未通过检查：" + ", ".join(dict.fromkeys(invalid)))
-            draft.form_data.setdefault("_crossborder_source_copy", source)
+                problems.setdefault("title", []).append("title requires English letters and at most 150 characters")
+            if problems:
+                attempt["validation_errors"] = problems
+                feedback = [f"{key}: {', '.join(reasons)}" for key, reasons in problems.items()]
+                raise ValueError("英文文案未通过检查：" + ", ".join(problems))
             for key, value in parsed.items():
                 if key not in source:
                     continue
@@ -187,11 +253,41 @@ def adapt_crossborder_copy(draft: ProductDraft, config: dict[str, str] | None = 
             draft.form_data["_crossborder_copy"] = {"version": COPY_VERSION, "output_sha256": output_sha}
             draft.form_data.pop("_crossborder_copy_error", None)
             audit.update(ok=True)
-            audit["attempts"].append({**attempt, "ok": True})
+            attempt["ok"] = True
             return draft, audit
         except Exception as error:
-            audit["attempts"].append({**attempt, "ok": False, "error": str(error)[:300]})
-    audit["remaining_fields"] = [key for key, value in source.items() if copy_problems(value)]
+            status = getattr(error, "status_code", None)
+            retryable = "request" in request_log and (
+                not isinstance(error, HttpRequestError) or status is None or status == 429 or status >= 500
+            )
+            if isinstance(error, HttpRequestError):
+                message = f"翻译接口 HTTP {status}" if status else "翻译接口连接失败"
+            elif isinstance(error, ValueError):
+                message = str(error)[:300] if "validation_errors" in attempt else "翻译返回格式无效"
+            else:
+                message = f"翻译请求失败：{type(error).__name__}"
+            attempt.update(ok=False, error=message, status_code=status, retryable=retryable)
+            request_log["error"] = message
+            request_log["error_detail"] = str(error).replace(
+                route["base_url"], "[gateway]",
+            ).replace(route["api_key"], "[redacted]")[:1200]
+            attempt["upstream_error_code"] = getattr(error, "upstream_error_code", None)
+        finally:
+            attempt["elapsed_seconds"] = round(time.monotonic() - started, 3)
+            attempt["artifact"] = save_diagnostic_artifact("translation-attempt", {**request_log, "audit": dict(attempt)})
+            audit["attempts"].append(attempt)
+            diagnostic_event(logger, "translation_attempt_finished", **{
+                key: value for key, value in attempt.items() if key != "validation_errors"
+            }, invalid_fields=list(attempt.get("validation_errors", {})))
+        if not retryable and index >= len(routes) - 1:
+            break
+        if retryable and index < TRANSLATION_MAX_ATTEMPTS - 1:
+            delay = 2 ** index
+            diagnostic_event(logger, "translation_retry_scheduled", delay_seconds=delay, next_attempt=index + 2)
+            time.sleep(delay)
+    audit["remaining_fields"] = (
+        list(audit["attempts"][-1].get("validation_errors", source)) if audit["attempts"] else list(source)
+    )
     audit["error"] = audit["attempts"][-1]["error"] if audit["attempts"] else "跨境英文翻译服务尚未配置"
     draft.form_data["_crossborder_copy_error"] = audit["error"]
     return draft, audit

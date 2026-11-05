@@ -19,7 +19,7 @@ vi.mock('element-plus', async (importOriginal) => {
 })
 vi.mock('../api/client', () => ({ api: {
   getBatch: vi.fn(), listPlatformTemplates: vi.fn(), listImports: vi.fn(), saveProduct: vi.fn(), previewProductPricing: vi.fn(),
-  uploadProductAssets: vi.fn(), deleteProductAsset: vi.fn(),
+  uploadProductAssets: vi.fn(), deleteProductAsset: vi.fn(), retranslateProduct: vi.fn(),
   listArtifacts: vi.fn(), listBlockers: vi.fn(), listGeneratedImages: vi.fn(),
   retryGeneratedImage: vi.fn(), refreshBatchExport: vi.fn(),
   getXiaohongshuExport: vi.fn(), saveXiaohongshuSettings: vi.fn(),
@@ -152,6 +152,54 @@ const importRecord = (id: string, status = 'completed', summary: ImportRecord['s
 })
 
 describe('workspace navigation and import monitor', () => {
+  it('retranslates the current edited Chinese draft and preserves it on translation failure', async () => {
+    server.template_key = 'miaoshou-crossborder-v1'
+    server.products[0].title.value = '中文商品标题'
+    server.products[0].form_data.attributes = '中文属性'
+    server.products[0].form_data._crossborder_copy_error = '首次翻译失败'
+    let finish!: (draft: ProductDraft) => void
+    vi.mocked(api.retranslateProduct).mockImplementation(() => new Promise((resolve) => { finish = resolve }))
+    await mountPage()
+    await wrapper.find('[data-label="商品属性"] input').setValue('修改后的中文属性')
+    const button = wrapper.findAll('button').find((item) => item.text() === '重新翻译')!
+    await button.trigger('click')
+    await flushPromises()
+    expect(api.retranslateProduct).toHaveBeenCalledWith(expect.objectContaining({
+      id: 'product-1', version: 1, form_data: expect.objectContaining({ attributes: '修改后的中文属性' }),
+    }))
+    expect(button.attributes('disabled')).toBeDefined()
+    expect(wrapper.findAll('button').find((item) => item.text() === '保存草稿')!.attributes('disabled')).toBeDefined()
+    const failed = copy(vi.mocked(api.retranslateProduct).mock.calls[0][0])
+    failed.version = 2
+    failed.form_data._crossborder_copy_error = '英文文案未通过检查'
+    server.products[0] = failed
+    finish(copy(failed))
+    await flushPromises()
+    expect(wrapper.find<HTMLInputElement>('[data-label="英文商品标题"] input').element.value).toBe('中文商品标题')
+    expect(wrapper.find<HTMLInputElement>('[data-label="商品属性"] input').element.value).toBe('修改后的中文属性')
+    expect(button.attributes('disabled')).toBeUndefined()
+    const english = copy(failed)
+    english.version = 3
+    english.title.value = 'English Product'
+    english.form_data.attributes = 'English attributes'
+    delete english.form_data._crossborder_copy_error
+    vi.mocked(api.retranslateProduct).mockImplementation(async () => {
+      server.products[0] = english
+      return copy(english)
+    })
+    await button.trigger('click')
+    await flushPromises()
+    expect(wrapper.find<HTMLInputElement>('[data-label="英文商品标题"] input').element.value).toBe('English Product')
+    expect(wrapper.find<HTMLInputElement>('[data-label="商品属性"] input').element.value).toBe('English attributes')
+    expect(api.saveProduct).not.toHaveBeenCalled()
+  })
+
+  it('hides English retranslation on domestic templates', async () => {
+    server.template_key = 'douyin-miaoshou-v1'
+    await mountPage()
+    expect(wrapper.findAll('button').some((button) => button.text() === '重新翻译')).toBe(false)
+  })
+
   it('offers combined re-export for historical Miaoshou batches without a package', async () => {
     server.template_key = 'douyin-miaoshou-v1'
     server.status = 'completed'

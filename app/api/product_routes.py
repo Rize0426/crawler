@@ -145,8 +145,29 @@ def upload_product_assets(
 def patch_product(product_id: UUID, payload: ProductPatch, db: Db, user_id: User) -> ProductDraft:
     """保存前按批次、商品顺序加锁，运行开始后不再接受新表单版本。"""
 
+    return _save_product_patch(product_id, payload, db, user_id)
+
+
+@router.post("/products/{product_id}/retranslate", response_model=ProductDraft)
+def retranslate_product(product_id: UUID, payload: ProductPatch, db: Db, user_id: User) -> ProductDraft:
+    """Retry cross-border English copy only, preserving Chinese fields on failure."""
+
+    return _save_product_patch(product_id, payload, db, user_id, force_translation=True)
+
+
+def _save_product_patch(
+    product_id: UUID, payload: ProductPatch, db: Session, user_id: str, *, force_translation: bool = False,
+) -> ProductDraft:
     record = _editable_product(db, product_id, user_id, payload.version)
+    if payload.draft.id != product_id or payload.draft.batch_id not in (None, record.batch_id):
+        raise HTTPException(status_code=422, detail="草稿与当前商品不匹配")
     draft = payload.draft.model_copy(deep=True)
+    draft.id, draft.batch_id = record.id, record.batch_id
+    if force_translation:
+        batch = _owned_batch(db, record.batch_id, user_id)
+        if batch.template_key != "miaoshou-crossborder-v1":
+            raise HTTPException(status_code=422, detail="当前模板不支持跨境英文重译")
+        draft.form_data["publication_template"] = batch.template_key
     # Source provenance and action evidence are server-owned, never form-editable.
     action_reference = record.draft.get("form_data", {}).get("_processing_action_reference")
     draft.form_data.pop("_processing_action_reference", None)
@@ -157,14 +178,18 @@ def patch_product(product_id: UUID, payload: ProductPatch, db: Db, user_id: User
         draft.form_data["product_processing_profile"] = "miaoshou-v1"
     if record.draft.get("form_data", {}).get("publication_template") == "miaoshou-crossborder-v1":
         draft.form_data["publication_template"] = "miaoshou-crossborder-v1"
+    for name in ("_crossborder_source_copy", "_crossborder_copy", "_publication_copy_audit", "_crossborder_copy_error"):
+        draft.form_data.pop(name, None)
+        if name in record.draft.get("form_data", {}):
+            draft.form_data[name] = record.draft["form_data"][name]
     try:
         draft.refresh_processing_price()
         if draft.form_data.get("publication_template") == "miaoshou-crossborder-v1":
             from app.config import load_dotenv
-            from app.export.copy_adapter import adapt_listing_for_template
+            from app.export.crossborder import adapt_crossborder_copy
             from app.paths import ROOT
 
-            draft, audit = adapt_listing_for_template(draft, "miaoshou-crossborder-v1", load_dotenv(ROOT / ".env"))
+            draft, audit = adapt_crossborder_copy(draft, load_dotenv(ROOT / ".env"), force=force_translation)
             draft.form_data["_publication_copy_audit"] = audit
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error

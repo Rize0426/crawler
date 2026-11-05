@@ -236,6 +236,9 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  retranslateProduct: (draft: ProductDraft) => request<ProductDraft>(`/api/v1/products/${draft.id}/retranslate`, {
+    method: 'POST', headers, body: JSON.stringify({ version: draft.version, draft }),
+  }),
   previewProductPricing: (dimensions: [number, number, number], settings?: Record<string, unknown>) => request<ProductPricing>('/api/v1/product-pricing', {
     method: 'POST', headers, body: JSON.stringify({ dimensions_mm: dimensions, settings }),
   }),

@@ -75,6 +75,7 @@ const expandedResultProducts = ref<string[]>([])
 const initializedResultBatchId = ref('')
 const runPending = ref(false)
 const assetPending = ref(false)
+const translationPending = ref(false)
 const deletingAssetId = ref('')
 const assetInput = ref<HTMLInputElement | null>(null)
 const assetUploadTarget = ref<{ productId: string; role: string } | null>(null)
@@ -423,7 +424,7 @@ const executionActive = computed(() => (
   || products.value.some((product) => activeProductStatuses.has(product.status))
   || imageExecutionActive.value
 ))
-const editingLocked = computed(() => runPending.value || executionActive.value || assetPending.value)
+const editingLocked = computed(() => runPending.value || executionActive.value || assetPending.value || translationPending.value)
 const incompleteImports = computed(() => (importJobs.data.value ?? []).filter((item) => !['completed', 'cancelled'].includes(item.status)))
 const finishedImports = computed(() => (importJobs.data.value ?? []).filter((item) => (
   ['completed', 'cancelled'].includes(item.status)
@@ -506,7 +507,7 @@ watch([batchId, () => store.activeTab], () => {
 watch(selected, (product) => {
   // 同版本轮询以及图片操作后的刷新不能覆盖尚未保存的表单修改。
   if (product && localDraft.value?.id === product.id
-    && (assetPending.value || (product.version <= localDraft.value.version && product.status === localDraft.value.status))) return
+    && (assetPending.value || translationPending.value || (product.version <= localDraft.value.version && product.status === localDraft.value.status))) return
   localDraft.value = product ? cloneDraft(product) : null
   conflictMessage.value = ''
 }, { immediate: true })
@@ -531,6 +532,34 @@ const save = useMutation({
     conflictMessage.value = error.status === 409 ? '服务器版本已更新，请刷新后对照差异再保存。' : error.message
   },
 })
+
+async function retranslateCopy() {
+  if (!localDraft.value || editingLocked.value || save.isPending.value) return
+  translationPending.value = true
+  const draft = JSON.parse(JSON.stringify(localDraft.value)) as ProductDraft
+  const requestedBatchId = batchId.value
+  try {
+    const product = await api.retranslateProduct(draft)
+    if (batchId.value === requestedBatchId && localDraft.value?.id === draft.id) {
+      localDraft.value = cloneDraft(product)
+      conflictMessage.value = ''
+    }
+    await Promise.all(['batch', 'artifacts', 'blockers'].map((key) => (
+      queryClient.invalidateQueries({ queryKey: [key, requestedBatchId] })
+    )))
+    if (product.form_data._crossborder_copy_error) {
+      ElMessage.warning('翻译未通过，已保留当前文案，可再次重试')
+    } else {
+      ElMessage.success('英文文案已更新')
+    }
+  } catch (error) {
+    const failure = error as Error & { status?: number }
+    conflictMessage.value = failure.status === 409 ? '服务器版本已更新，请刷新后对照差异再重译。' : failure.message
+    ElMessage.error(failure.message || '重新翻译失败，当前文案未更改')
+  } finally {
+    translationPending.value = false
+  }
+}
 
 watch([generatedProducts, () => blockers.data.value], ([sections]) => {
   if (!sections.length || initializedResultBatchId.value === batchId.value) return
@@ -1090,7 +1119,7 @@ onBeforeUnmount(() => {
       <el-button :icon="Plus" :disabled="editingLocked || !isMiaoshouForm" @click="processingDialog = true">商品处理</el-button>
       <el-button :icon="Save" :loading="save.isPending.value" :disabled="!localDraft || editingLocked" @click="save.mutate()">保存草稿</el-button>
       <el-tooltip :content="runDisabledReason" :disabled="!runDisabledReason" placement="bottom">
-        <span><el-button type="primary" :icon="Play" :loading="runPending" :disabled="!products.length || executionActive || assetPending || save.isPending.value || importsBlockRun" @click="confirmAndRun">确认并运行</el-button></span>
+        <span><el-button type="primary" :icon="Play" :loading="runPending" :disabled="!products.length || executionActive || assetPending || translationPending || save.isPending.value || importsBlockRun" @click="confirmAndRun">确认并运行</el-button></span>
       </el-tooltip>
     </PageHeader>
 
@@ -1135,7 +1164,7 @@ onBeforeUnmount(() => {
           <aside class="product-list" aria-label="商品列表">
             <div class="list-title"><span>商品</span><el-tag size="small" effect="plain">{{ products.length }}</el-tag></div>
             <div class="product-list-scroll" tabindex="0" aria-label="滚动商品列表">
-              <button v-for="(product, index) in products" :key="product.id" class="product-item" :class="{ active: product.id === store.selectedProductId }" :aria-current="product.id === store.selectedProductId ? 'true' : undefined" :title="String(product.spu.value || product.title.value || `未命名商品 ${index + 1}`)" :disabled="assetPending" @click="store.selectedProductId = product.id">
+              <button v-for="(product, index) in products" :key="product.id" class="product-item" :class="{ active: product.id === store.selectedProductId }" :aria-current="product.id === store.selectedProductId ? 'true' : undefined" :title="String(product.spu.value || product.title.value || `未命名商品 ${index + 1}`)" :disabled="assetPending || translationPending" @click="store.selectedProductId = product.id">
                 <img v-if="product.assets[0]" class="product-thumb" :src="`/api/v1/assets/${product.assets[0].id}/preview`" alt="" loading="lazy" />
                 <span v-else class="product-index">{{ index + 1 }}</span>
                 <span><strong>{{ product.spu.value || product.title.value || `未命名商品 ${index + 1}` }}</strong><small>{{ product.skus.length }} 个 SKU · {{ statusLabel[product.status] ?? product.status }}</small></span>
@@ -1146,7 +1175,7 @@ onBeforeUnmount(() => {
           <main v-if="localDraft" ref="editorRef" class="editor" tabindex="0" aria-label="商品表单">
             <el-alert v-if="conflictMessage" :title="conflictMessage" type="warning" show-icon :closable="false" />
             <section v-if="isMiaoshouForm" class="form-section">
-              <div class="section-heading"><h2>{{ isCrossborder ? '妙手跨境商品信息' : '妙手商品信息' }}</h2><el-tag effect="plain">{{ isCrossborder ? '22 列模板' : '17 列模板' }}</el-tag></div>
+              <div class="section-heading"><h2>{{ isCrossborder ? '妙手跨境商品信息' : '妙手商品信息' }}</h2><el-button v-if="isCrossborder" :icon="RotateCcw" :loading="translationPending" :disabled="editingLocked || save.isPending.value" @click="retranslateCopy">重新翻译</el-button><el-tag effect="plain">{{ isCrossborder ? '22 列模板' : '17 列模板' }}</el-tag></div>
               <el-alert v-if="isCrossborder && crossborderCopyError" :title="crossborderCopyError" type="error" show-icon :closable="false" />
               <el-form label-position="top" class="form-grid" :disabled="editingLocked">
                 <el-form-item label="商品ID" required><el-input v-model="localDraft.spu.value" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.spu)" /><small class="field-source">同一商品的多个 SKU 共用该商品ID</small></el-form-item>

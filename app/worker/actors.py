@@ -323,6 +323,8 @@ def _prepare_uploaded_product_impl(db, record: ImportRecord, source: Path, conte
     paths = sorted(path for path in source.iterdir() if path.is_file())
     draft = prepare_product(paths, source / "prepared", load_dotenv(ROOT / ".env"), progress, cancelled)
     if batch.template_key == "miaoshou-crossborder-v1":
+        draft.batch_id = record.batch_id
+        progress("翻译并校验跨境英文文案")
         draft, copy_audit = adapt_listing_for_template(draft, batch.template_key, load_dotenv(ROOT / ".env"))
         draft.form_data["_publication_copy_audit"] = copy_audit
     batch = db.scalar(select(BatchRecord).where(BatchRecord.id == record.batch_id)
@@ -338,6 +340,7 @@ def _prepare_uploaded_product_impl(db, record: ImportRecord, source: Path, conte
     required = _import_summary_required_fields(draft, batch.template_key)
     record.summary = {
         **(record.summary or {}), "product_ids": [str(product.id)],
+        "publication_copy_adapter": draft.form_data.get("_publication_copy_audit", {}),
         "image_count": len(draft.assets), "processing_stage": "已回填商品草稿",
         "detected_fields": [name for name, value in required.items() if value not in (None, "")],
         "missing_fields": [name for name, value in required.items() if value in (None, "")],
@@ -490,6 +493,7 @@ def parse_import(import_id: str) -> None:
                 source_file=txt_path_for_vision.name if txt_path_for_vision else "vision_api",
             )
             phase_started = time.monotonic()
+            draft.batch_id = record.batch_id
             draft, publication_copy_adapter = adapt_listing_for_template(
                 draft, template_key, vision_config,
                 source_file=txt_path_for_vision.name if txt_path_for_vision else "publication_copy_adapter",
