@@ -101,7 +101,7 @@ onMounted(loadJobs)
 
 <template>
   <section class="page single-image-home-page">
-    <PageHeader title="单图生图" description="以一张商品图为起点，生产完整的商品视觉素材。" eyebrow="IMAGE PRODUCTION">
+    <PageHeader title="单图生图">
       <el-button :icon="RefreshCw" title="刷新历史任务" :loading="loading" @click="loadJobs">刷新</el-button>
       <el-button type="primary" :icon="ImagePlus" @click="createJob">新建任务</el-button>
     </PageHeader>
@@ -113,7 +113,7 @@ onMounted(loadJobs)
     </div>
 
     <el-alert v-if="loadError" title="历史任务加载失败，请检查 API 服务后重试" :description="loadErrorMessage" type="error" show-icon :closable="false" />
-    <div class="collection-heading"><h2>生成记录 <span class="count-label">{{ jobs.length }}</span></h2><span>商品主图与生成成果</span></div>
+    <div class="collection-heading"><h2>生成记录 <span class="count-label">{{ jobs.length }}</span></h2></div>
     <el-table v-loading="loading" :data="jobs" class="data-table single-image-history-table" empty-text="尚无历史生图任务" @row-click="openJob">
       <template #empty><EmptyState :icon="Images" :title="loadError ? '暂时无法获取任务' : '还没有生图任务'" :description="loadError ? '请检查服务后重新加载。' : '上传商品主图，开始生产商品视觉素材。'"><el-button v-if="!loadError" type="primary" :icon="ImagePlus" @click="createJob">新建任务</el-button><el-button v-else :icon="RefreshCw" @click="loadJobs">重新加载</el-button></EmptyState></template>
       <el-table-column label="商品图" width="92">

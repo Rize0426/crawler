@@ -1114,7 +1114,7 @@ onBeforeUnmount(() => {
   <section class="page workspace-page">
     <PageHeader :title="batch.data.value?.name ?? '批次'" compact>
       <template #leading><el-button :icon="ArrowLeft" circle title="返回批次列表" aria-label="返回批次列表" @click="router.push('/')" /></template>
-      <template #description><p>{{ products.length }} 个商品 · {{ batch.data.value?.sku_count ?? 0 }} 个 SKU 行 · {{ batch.data.value?.product_source === 'taobao' ? '淘宝源' : '亚马逊源' }} · 图片文案 {{ batch.data.value?.image_text_language === 'zh-CN' ? '中文' : 'English' }} · {{ templateLabel }}</p></template>
+      <template #description><p class="batch-metadata"><span>{{ products.length }} 个商品 / {{ batch.data.value?.sku_count ?? 0 }} 个 SKU</span><span>{{ batch.data.value?.product_source === 'taobao' ? '淘宝源' : '亚马逊源' }}</span><span>图片文案 {{ batch.data.value?.image_text_language === 'zh-CN' ? '中文' : 'English' }}</span><span>{{ templateLabel }}</span></p></template>
       <el-button :icon="Upload" @click="uploadDialog = true">导入文件</el-button>
       <el-button :icon="Plus" :disabled="editingLocked || !isMiaoshouForm" @click="processingDialog = true">商品处理</el-button>
       <el-button :icon="Save" :loading="save.isPending.value" :disabled="!localDraft || editingLocked" @click="save.mutate()">保存草稿</el-button>
@@ -1127,15 +1127,14 @@ onBeforeUnmount(() => {
 
     <el-tabs v-model="store.activeTab" class="workspace-tabs">
       <el-tab-pane label="批次审核" name="review" class="review-pane">
-        <div class="review-overview">
+        <div v-if="validationIssues.length || importJobs.data.value?.length" class="review-overview">
           <el-alert v-if="validationIssues.length" :title="`还有 ${validationIssues.length} 个运行阻塞项`" type="warning" show-icon @close="validationIssues = []">
             <template #default><div class="validation-list"><span v-for="issue in validationIssues" :key="`${issue.field}-${issue.message}`">{{ issue.message }}</span></div></template>
           </el-alert>
-          <section v-if="importJobs.data.value?.length" class="import-monitor">
+          <section v-if="importJobs.data.value?.length" class="import-monitor" :class="{ 'is-collapsed': !visibleImports.length }">
             <div class="section-heading import-monitor-heading">
               <div class="import-monitor-summary"><h2>文件解析</h2><p role="status">{{ importSummary }}</p></div>
               <div class="import-monitor-actions">
-                <el-tag effect="plain">{{ importJobs.data.value.length }} 项</el-tag>
                 <el-button v-if="finishedImports.length" text size="small" :icon="showFinishedImports ? ChevronUp : ChevronDown" :aria-expanded="showFinishedImports" aria-controls="finished-import-jobs" @click="showFinishedImports = !showFinishedImports">{{ showFinishedImports ? '收起已结束' : `展开已结束 ${finishedImports.length} 项` }}</el-button>
               </div>
             </div>
@@ -1175,7 +1174,7 @@ onBeforeUnmount(() => {
           <main v-if="localDraft" ref="editorRef" class="editor" tabindex="0" aria-label="商品表单">
             <el-alert v-if="conflictMessage" :title="conflictMessage" type="warning" show-icon :closable="false" />
             <section v-if="isMiaoshouForm" class="form-section">
-              <div class="section-heading"><h2>{{ isCrossborder ? '妙手跨境商品信息' : '妙手商品信息' }}</h2><el-button v-if="isCrossborder" :icon="RotateCcw" :loading="translationPending" :disabled="editingLocked || save.isPending.value" @click="retranslateCopy">重新翻译</el-button><el-tag effect="plain">{{ isCrossborder ? '22 列模板' : '17 列模板' }}</el-tag></div>
+              <div class="section-heading product-form-heading"><div class="section-title-group"><h2>{{ isCrossborder ? '妙手跨境商品信息' : '妙手商品信息' }}</h2><el-tag effect="plain">{{ isCrossborder ? '22 列模板' : '17 列模板' }}</el-tag></div><el-button v-if="isCrossborder" :icon="RotateCcw" :loading="translationPending" :disabled="editingLocked || save.isPending.value" @click="retranslateCopy">重新翻译</el-button></div>
               <el-alert v-if="isCrossborder && crossborderCopyError" :title="crossborderCopyError" type="error" show-icon :closable="false" />
               <el-form label-position="top" class="form-grid" :disabled="editingLocked">
                 <el-form-item label="商品ID" required><el-input v-model="localDraft.spu.value" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.spu)" /><small class="field-source">同一商品的多个 SKU 共用该商品ID</small></el-form-item>

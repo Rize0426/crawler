@@ -107,7 +107,7 @@ const templateWidth = computed(() => textColumnWidth(
 
 <template>
   <section class="page">
-    <PageHeader title="批次管理" description="从商品信息到可交付物料，集中管理每一批生产任务。" eyebrow="BATCH PRODUCTION">
+    <PageHeader title="批次管理">
       <el-button :icon="RefreshCw" :loading="batches.isFetching.value" @click="batches.refetch()">刷新</el-button>
       <el-button type="primary" :icon="Plus" @click="dialogVisible = true">新建批次</el-button>
     </PageHeader>
@@ -119,7 +119,7 @@ const templateWidth = computed(() => textColumnWidth(
     </div>
 
     <el-alert v-if="batches.isError.value" title="批次加载失败，请检查 API 服务后重试" :description="batches.error.value?.message" type="error" show-icon :closable="false" />
-    <div class="collection-heading"><h2>全部批次 <span class="count-label">{{ batches.data.value?.length ?? 0 }}</span></h2><span>商品信息 · 图片素材 · Excel 数据包</span></div>
+    <div class="collection-heading"><h2>全部批次 <span class="count-label">{{ batches.data.value?.length ?? 0 }}</span></h2></div>
     <el-table v-loading="batches.isLoading.value" :data="batches.data.value ?? []" class="data-table batch-table" :fit="true" empty-text="尚无批次" @row-click="(row: BatchSummary) => router.push(`/batches/${row.id}`)">
       <template #empty><EmptyState :icon="Boxes" :title="batches.isError.value ? '暂时无法获取批次' : '创建你的第一个生产批次'" :description="batches.isError.value ? '请检查服务后重新加载。' : '集中整理商品、SKU 与图片，完成物料生产与数据包交付。'"><el-button v-if="!batches.isError.value" type="primary" :icon="Plus" @click="dialogVisible = true">新建批次</el-button><el-button v-else :icon="RefreshCw" @click="batches.refetch()">重新加载</el-button></EmptyState></template>
       <el-table-column prop="name" label="批次" :min-width="batchNameWidth" show-overflow-tooltip><template #default="scope"><div class="batch-name-cell"><span class="batch-glyph"><Boxes :size="16" /></span><router-link class="table-name" :to="`/batches/${scope.row.id}`" @click.stop>{{ scope.row.name }}</router-link></div></template></el-table-column>

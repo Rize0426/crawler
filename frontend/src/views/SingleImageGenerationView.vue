@@ -182,7 +182,7 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="page single-image-page">
-    <PageHeader :title="job ? '单图生图任务' : '新建单图生图任务'" eyebrow="IMAGE STUDIO" :description="job ? `${statusLabel[job.status] ?? job.status} · ${job.product_source === 'taobao' ? '淘宝源' : '亚马逊源'} · ${job.image_text_language === 'zh-CN' ? '中文' : 'English'}` : '商品主图、场景与细节素材，在一个任务中完成。'">
+    <PageHeader :title="job ? '单图生图任务' : '新建单图生图任务'" :description="job ? `${statusLabel[job.status] ?? job.status} · ${job.product_source === 'taobao' ? '淘宝源' : '亚马逊源'} · ${job.image_text_language === 'zh-CN' ? '中文' : 'English'}` : undefined">
       <el-button :icon="ArrowLeft" @click="router.push({ name: 'single-image' })">返回首页</el-button>
     </PageHeader>
 

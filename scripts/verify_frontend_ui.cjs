@@ -7,7 +7,7 @@ const { pathToFileURL } = require('node:url')
 
 const root = path.resolve(__dirname, '..')
 const frontend = path.join(root, 'frontend')
-const output = path.join(root, '.review-artifacts', 'ui-upgrade')
+const output = path.join(root, '.review-artifacts', 'ui-refinement')
 const modules = process.env.CODEX_NODE_MODULES || 'C:/Users/Lei Lab/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules'
 const { chromium } = require(path.join(modules, 'playwright'))
 const copy = (value) => JSON.parse(JSON.stringify(value))
@@ -45,6 +45,11 @@ const jobs = ['completed', 'generating', 'partial', 'failed', 'cancelled'].map((
 async function attachFixtures(page, options = {}) {
   let list = copy(batches)
   let currentJobs = copy(jobs)
+  const currentBatch = copy(batch)
+  if (options.crossborder) {
+    currentBatch.template_key = 'miaoshou-crossborder-v1'
+    currentBatch.image_text_language = 'en'
+  }
   await page.route('**/api/v1/**', async (route) => {
     const request = route.request()
     const url = new URL(request.url())
@@ -53,6 +58,18 @@ async function attachFixtures(page, options = {}) {
       return route.fulfill({ contentType: 'image/jpeg', body: fs.readFileSync(path.join(root, 'resources', 'initial-samples', '图片1.jpg')) })
     }
     if (p.endsWith('/events')) return route.fulfill({ contentType: 'text/event-stream', body: ': ready\n\n' })
+    if (p.endsWith('/retranslate')) {
+      if (options.translationGate) await options.translationGate()
+      if (options.translationFailure) return route.fulfill({ status: 503, json: { detail: '翻译服务暂不可用' } })
+      const translated = { ...request.postDataJSON().draft, version: 2, title: field('Creative Desktop Ornament') }
+      currentBatch.products[0] = translated
+      return route.fulfill({ json: translated })
+    }
+    if (p === '/api/v1/product-pricing') return route.fulfill({ json: {
+      currency: 'CNY', mode: 'crossborder', target_margin: '84.00', exchange_rate: '6.6644',
+      volume_cm3: '390.00', production_cost: '2.06', production_cost_display: '2.06',
+      raw_price: '12.88', rounded_price: '12.88', final_price: '12.99', usd_price: '1.95', actual_margin: '84.13',
+    } })
     if (options.error && p === '/api/v1/batches') return route.fulfill({ status: 503, json: { detail: 'UI test: API temporarily unavailable' } })
     if (options.empty && p === '/api/v1/batches') return route.fulfill({ json: [] })
     if (p === '/api/v1/batches') {
@@ -80,13 +97,13 @@ async function attachFixtures(page, options = {}) {
       return route.fulfill({ json: currentJobs.find((item) => p.endsWith(item.id)) || jobs[1] })
     }
     if (p.endsWith('/imports')) return route.fulfill({ json: [
-      { id: 'import-1', status: 'completed', kind: 'product_processing', filename: '商品参考素材.jpg', summary: { image_count: 3, detected_fields: ['title', 'material'], missing_fields: ['商品重量'] }, created_at: '2026-11-05T02:30:00Z', updated_at: '2026-11-05T03:00:00Z' },
+      { id: 'import-1', status: 'completed', kind: 'product_processing', filename: '商品参考素材.jpg', summary: { image_count: 3, detected_fields: ['title', 'material'], missing_fields: options.cleanImports ? [] : ['商品重量'] }, created_at: '2026-11-05T02:30:00Z', updated_at: '2026-11-05T03:00:00Z' },
     ] })
     if (p.endsWith('/generated-images')) return route.fulfill({ json: { products: [{ product_id: 'product-1', expected_count: 6, strategy_version: 'miaoshou-six-v1', slots: slots.map((slot, n) => ({ slot, order: n, label: slotLabels[n], usage: slotLabels[n], width: 1024, height: 1024, task_status: 'succeeded' })), images: slots.map((slot, n) => ({ id: `result-${n}`, product_id: 'product-1', slot, filename: `${slot}.jpg`, preview_url: file(slot).url, download_url: file(slot).url, copy_url: file(slot).url, address_type: 'local', status: 'generated', order: n })) }] } })
     if (p.endsWith('/blockers')) return route.fulfill({ json: [{ id: 'blocker-1', product_id: 'product-2', code: 'MISSING_REQUIRED', message: '商品重量尚未填写，请返回批次审核补充。' }] })
     if (p.endsWith('/artifacts')) return route.fulfill({ json: [{ id: 'artifact-1', product_id: null, filename: '商品物料数据包.xlsx', kind: 'batch_full_draft' }] })
     if (p.endsWith('/xiaohongshu-export')) return route.fulfill({ json: { status: 'pending', ready_count: 0, packages: [], issues: [], settings: { brand: '奇思', category: '家居饰品 > 摆件类', freight_template: '运费模板', logistics_plan: '物流方案', size: 'XL', return_policy: '支持', weight_grams: 1000 } } })
-    if (p.includes('/batches/')) return route.fulfill({ json: p.endsWith('created-batch') ? { ...batch, id: 'created-batch', products: [], sku_count: 0 } : batch })
+    if (p.includes('/batches/')) return route.fulfill({ json: p.endsWith('created-batch') ? { ...currentBatch, id: 'created-batch', products: [], sku_count: 0 } : currentBatch })
     if (request.method() === 'PATCH' && p.includes('/products/')) return route.fulfill({ json: request.postDataJSON().draft })
     throw new Error(`Unhandled test fixture: ${request.method()} ${p}`)
   })
@@ -125,7 +142,7 @@ async function main() {
   fs.mkdirSync(baseline, { recursive: true })
   fs.cpSync(path.join(frontend, 'src'), path.join(baseline, 'src'), { recursive: true })
   for (const name of ['package.json', 'index.html', 'vite.config.ts', 'tsconfig.json']) fs.copyFileSync(path.join(frontend, name), path.join(baseline, name))
-  for (const name of ['App.vue', 'main.ts', 'styles.css', ...['BatchListView', 'BatchWorkspaceView', 'SingleImageHomeView', 'SingleImageGenerationView'].map((name) => `views/${name}.vue`)]) {
+  for (const name of ['App.vue', 'main.ts', 'styles.css', 'components/PageHeader.vue', 'components/StatCard.vue', ...['BatchListView', 'BatchWorkspaceView', 'SingleImageHomeView', 'SingleImageGenerationView'].map((name) => `views/${name}.vue`)]) {
     fs.writeFileSync(path.join(baseline, 'src', name), execFileSync('git', ['show', `HEAD:frontend/src/${name}`], { cwd: root }))
   }
   if (!fs.existsSync(path.join(baseline, 'node_modules'))) fs.symlinkSync(path.join(frontend, 'node_modules'), path.join(baseline, 'node_modules'), 'junction')
@@ -135,6 +152,7 @@ async function main() {
   const results = []
   const errors = []
   const warnings = []
+  const workspaceComparison = {}
   try {
     for (const [name, directory, port] of [['before', baseline, 5187], ['after', frontend, 5188]]) {
       const server = await createServer({ root: directory, configFile: path.join(directory, 'vite.config.ts'), server: { host: '127.0.0.1', port, strictPort: true } })
@@ -142,6 +160,7 @@ async function main() {
       servers.push(server)
       const context = await browser.newContext()
       const page = await context.newPage()
+      page.setDefaultNavigationTimeout(90000)
       page.on('pageerror', (error) => errors.push(`${name}: ${error.message}`))
       page.on('console', (message) => { if (message.type() === 'warning') warnings.push(`${name}: ${message.text()}`) })
       await attachFixtures(page)
@@ -170,7 +189,74 @@ async function main() {
           }
         }
       }
+      const cleanPage = await context.newPage()
+      cleanPage.setDefaultNavigationTimeout(90000)
+      await attachFixtures(cleanPage, { cleanImports: true })
+      workspaceComparison[name] = []
+      for (const [width, height] of [[1600, 900], [1366, 768]]) {
+        await cleanPage.setViewportSize({ width, height })
+        await cleanPage.goto(base + '/batches/ui-preview')
+        await cleanPage.locator('.product-item').first().waitFor()
+        await cleanPage.locator('.import-monitor-summary').waitFor()
+        const layout = await layoutCheck(cleanPage, 'clean-workspace', width, height)
+        const typography = await cleanPage.evaluate(() => ({
+          label: parseFloat(getComputedStyle(document.querySelector('.el-form-item__label')).fontSize),
+          input: parseFloat(getComputedStyle(document.querySelector('.el-input__inner')).fontSize),
+          body: parseFloat(getComputedStyle(document.body).fontSize),
+          importHeight: document.querySelector('.import-monitor').getBoundingClientRect().height,
+        }))
+        workspaceComparison[name].push({ width, height, ...layout, ...typography })
+        if (name === 'after') {
+          assert.ok(typography.label >= 14 && typography.input >= 14, 'Form text must be at least 14px')
+          assert.ok(typography.importHeight <= 40, 'Finished imports must remain compact')
+          assert.ok(layout.editor.height >= height * .65, 'Desktop form must occupy at least 65% of viewport')
+          assert.ok(layout.editor.height >= workspaceComparison.before.find((item) => item.width === width).editor.height + 60, 'Form must gain at least 60px')
+        }
+        await cleanPage.screenshot({ path: path.join(output, `${name}-workspace-clean-${width}.png`), fullPage: true })
+      }
       if (name === 'after') {
+        await cleanPage.getByRole('button', { name: '展开已结束 1 项' }).click()
+        await cleanPage.locator('.import-job').waitFor()
+        await cleanPage.getByRole('button', { name: '收起已结束' }).click()
+        assert.equal(await cleanPage.locator('.import-job').isVisible(), false)
+      }
+      await cleanPage.close()
+      if (name === 'after') {
+        const translationPage = await context.newPage()
+        let releaseTranslation
+        const translationOptions = { crossborder: true, cleanImports: true, translationGate: () => new Promise((resolve) => { releaseTranslation = resolve }) }
+        await attachFixtures(translationPage, translationOptions)
+        for (const [width, height] of [[1600, 900], [1366, 768], [390, 844], [320, 568]]) {
+          await translationPage.setViewportSize({ width, height })
+          await translationPage.goto(base + '/batches/ui-preview')
+          const translate = translationPage.getByRole('button', { name: '重新翻译', exact: true })
+          await translate.waitFor()
+          await layoutCheck(translationPage, 'crossborder-workspace', width, height)
+          const headerLayout = await translationPage.locator('.product-form-heading').evaluate((header) => {
+            const title = header.querySelector('h2').getBoundingClientRect()
+            const button = header.querySelector('button').getBoundingClientRect()
+            return { overlap: title.left < button.right && title.right > button.left && title.top < button.bottom && title.bottom > button.top }
+          })
+          assert.equal(headerLayout.overlap, false, 'Retranslation button overlaps the form title')
+          await translationPage.screenshot({ path: path.join(output, `after-crossborder-${width}.png`), fullPage: true })
+        }
+        const translate = translationPage.getByRole('button', { name: '重新翻译', exact: true })
+        const titleInput = translationPage.locator('.el-form-item').filter({ has: translationPage.getByText('英文商品标题', { exact: true }) }).locator('input').first()
+        await titleInput.fill('修改后的中文标题')
+        await translate.click()
+        await translationPage.locator('.product-form-heading button.is-loading').waitFor()
+        assert.equal(await titleInput.isDisabled(), true)
+        assert.equal(await translationPage.getByRole('button', { name: '保存草稿', exact: true }).isDisabled(), true)
+        releaseTranslation()
+        await translationPage.getByText('英文文案已更新', { exact: true }).waitFor()
+        assert.equal(await titleInput.inputValue(), 'Creative Desktop Ornament')
+        translationOptions.translationGate = null
+        translationOptions.translationFailure = true
+        await translate.click()
+        await translationPage.getByText('翻译服务暂不可用', { exact: true }).first().waitFor()
+        assert.equal(await titleInput.inputValue(), 'Creative Desktop Ornament')
+        assert.equal(await translate.isEnabled(), true)
+        await translationPage.close()
         await page.setViewportSize({ width: 1366, height: 768 })
         await page.goto(base)
         await page.locator('.batch-table .el-table__row').first().waitFor()
@@ -205,15 +291,15 @@ async function main() {
           await statePage.screenshot({ path: path.join(output, `after-${state}.png`), fullPage: true })
           await statePage.close()
         }
-        results.push({ interactions: ['collapse/expand navigation', 'cancel deletion', 'confirm deletion', 'create batch', 'upload preview', 'submit image job', 'six result slots', 'empty state', 'API error detail'] })
+        results.push({ interactions: ['collapse/expand navigation', 'cancel deletion', 'confirm deletion', 'create batch', 'upload preview', 'submit image job', 'six result slots', 'empty state', 'API error detail', 'finished import expansion', 'retranslation loading locks', 'retranslation success', 'retranslation failure preserves text'] })
       }
       await context.close()
     }
     assert.deepEqual(errors, [], 'Browser JavaScript errors')
     const afterWarnings = [...new Set(warnings.filter((message) => message.startsWith('after:')))]
     assert.deepEqual(afterWarnings, [], 'New frontend console warnings')
-    fs.writeFileSync(path.join(output, 'results.json'), JSON.stringify({ testedWith: 'isolated Playwright route fixtures; no live backend writes', results, errors, warnings: [...new Set(warnings)] }, null, 2))
-    console.log(JSON.stringify({ success: true, layoutChecks: results.length - 1, interactions: results.at(-1), errors, afterWarnings, output }, null, 2))
+    fs.writeFileSync(path.join(output, 'results.json'), JSON.stringify({ testedWith: 'isolated Playwright route fixtures; no live backend writes', results, workspaceComparison, errors, warnings: [...new Set(warnings)] }, null, 2))
+    console.log(JSON.stringify({ success: true, layoutChecks: results.length - 1, workspaceComparison, interactions: results.at(-1), errors, afterWarnings, output }, null, 2))
   } finally {
     await browser.close()
     await Promise.all(servers.map((server) => server.close()))
