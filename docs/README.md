@@ -6,6 +6,7 @@
 
 ## 阅读入口
 
+- [商品工作台使用指南](operations/user-guide.md)：批次与单图任务、商品导入、批量修改、定价、草稿保存和小红书导出。
 - [项目建设历程](development/project-history.md)：依据 Git 提交整理的阶段节点与回顾命令。
 - [版本管理范围与忽略规则](development/version-control.md)：说明哪些内容归档、哪些内容保留在运行环境。
 - [当前架构基线](architecture/architecture-current.md)与[迁移映射](architecture/migration-map.md)：查看架构整理时的模块边界。

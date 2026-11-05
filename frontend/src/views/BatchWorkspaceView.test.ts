@@ -68,7 +68,7 @@ describe('批次 SKU 与规格图片交互', () => {
   })
 
   it('妙手结果提供六图和独立命名的抖音与小红书下载入口', () => {
-    expect(source).toContain("isMiaoshouForm ? '下载抖音妙手 XLSX' : '下载 Amazon 批量导入 XLSX'")
+    expect(source).toContain("isMiaoshouForm ? '下载妙手抖店 XLSX' : '下载 Amazon 批量导入 XLSX'")
     expect(source).toContain('下载小红书妙手 ZIP')
     expect(source).toContain("isDomesticMiaoshou ? '重新导出抖音与小红书' : '重新生成最新 XLSX'")
     expect(source).toContain('v-if="isMiaoshouForm || isAmazonForm"')

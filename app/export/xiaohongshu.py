@@ -31,7 +31,7 @@ SLOTS = (
 )
 MAX_PRODUCTS = 100
 MAX_BYTES = 300_000_000
-CONTRACT_VERSION = "xiaohongshu-zip-v3"
+CONTRACT_VERSION = "xiaohongshu-zip-v4"
 DEFAULT_STOCK = 100
 
 
@@ -126,8 +126,13 @@ def local_generated_assets(records: list[Any]) -> dict[str, Path]:
 def _rows(product: ProductDraft, settings: XiaohongshuSettings) -> tuple[list[dict[int, Any]], list[str]]:
     form = product.form_data
     overrides = form.get("xiaohongshu") if isinstance(form.get("xiaohongshu"), dict) else {}
-    effective = {**settings.model_dump(), **overrides}
-    # An omitted key inherits; an explicit empty value remains a missing field.
+    # Empty product-level shared fields inherit batch defaults. Size and weight
+    # belong to the product, never to the shared batch configuration.
+    effective = settings.model_dump()
+    effective.update({key: value for key, value in overrides.items()
+                      if value is not None and (not isinstance(value, str) or value.strip())})
+    effective["size"] = _text(overrides.get("size")) or "XL"
+    effective["weight_grams"] = overrides.get("weight_grams") if overrides.get("weight_grams") is not None else 1000
     errors = []
     try:
         effective = XiaohongshuSettings.model_validate(effective).model_dump()
@@ -164,11 +169,6 @@ def _rows(product: ProductDraft, settings: XiaohongshuSettings) -> tuple[list[di
         if isinstance(stock, bool) or not isinstance(stock, int) or stock < 0:
             errors.append("库存必须是非负整数")
         size = _text(effective.get("size"))
-        if "size" not in overrides:
-            for spec in (sku.spec_2, sku.spec_3):
-                text = _text(_value(spec))
-                if re.match(r"^(尺码|size)\s*[:：]", text, re.I):
-                    size = re.split(r"[:：]", text, maxsplit=1)[1].strip()
         if not size:
             errors.append("缺少尺码")
         rows.append({
@@ -192,7 +192,7 @@ def _workbook_bytes(rows: list[dict[int, Any]], settings: XiaohongshuSettings) -
         sheet.cell(3, 1, "批量值：")
         sheet.cell(4, 1, "信息录入区域：")
         defaults = {3: settings.brand, 4: settings.category, 6: settings.freight_template,
-                    7: settings.weight_grams, 10: settings.return_policy, 14: settings.size,
+                    10: settings.return_policy,
                     16: settings.logistics_plan}
         for col, value in defaults.items():
             cell = sheet.cell(3, col, value)
@@ -261,8 +261,8 @@ def export_xiaohongshu(
                 errors.append(issue.message)
         overrides = product.form_data.get("xiaohongshu") or {}
         inherited_errors = {f"缺少{label}" for key, label in {
-            "brand": "品牌", "category": "类目", "freight_template": "运费模板", "logistics_plan": "物流方案", "size": "尺码",
-        }.items() if key not in overrides and not _text(getattr(settings, key))}
+            "brand": "品牌", "category": "类目", "freight_template": "运费模板", "logistics_plan": "物流方案",
+        }.items() if not _text(overrides.get(key)) and not _text(getattr(settings, key))}
         if errors:
             batch_errors.update(message for message in errors if message in inherited_errors)
             product_errors = list(dict.fromkeys(message for message in errors if message not in inherited_errors))

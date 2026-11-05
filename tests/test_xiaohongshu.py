@@ -15,12 +15,35 @@ from PIL import Image
 
 from app.api import artifact_routes
 from app.domain.contracts import IssueLevel, ValidationIssue
-from app.export.xiaohongshu import SLOTS, XiaohongshuSettings, export_xiaohongshu, export_fingerprint, settings_for_batch, _path_component
+from app.export.xiaohongshu import SLOTS, XiaohongshuSettings, export_xiaohongshu, export_fingerprint, settings_for_batch, _path_component, _rows
 from app.export.batch_excel import VerifiedAssetUrls
 from tests.test_douyin_miaoshou import make_product, source
 
 
 class XiaohongshuExportTests(unittest.TestCase):
+    def test_blank_product_shared_fields_inherit_and_size_weight_are_independent(self):
+        product = make_product()
+        product.skus = product.skus[:1]
+        product.form_data["xiaohongshu"] = {
+            "brand": "", "category": " ", "freight_template": None,
+            "logistics_plan": "", "return_policy": "", "size": "", "weight_grams": None,
+        }
+        settings = XiaohongshuSettings(size="旧批次尺码", weight_grams=9000)
+        rows, issues = _rows(product, settings)
+        self.assertFalse(issues)
+        self.assertEqual(rows[0][3], settings.brand)
+        self.assertEqual(rows[0][4], settings.category)
+        self.assertEqual(rows[0][6], settings.freight_template)
+        self.assertEqual(rows[0][16], settings.logistics_plan)
+        self.assertEqual(rows[0][10], settings.return_policy)
+        self.assertEqual(rows[0][14], "XL")
+        self.assertEqual(rows[0][7], 1000)
+        product.form_data["xiaohongshu"].update(size="L", weight_grams=250)
+        rows, issues = _rows(product, settings)
+        self.assertFalse(issues)
+        self.assertEqual(rows[0][14], "L")
+        self.assertEqual(rows[0][7], 250)
+
     def inputs(self, root, count=1):
         products, assets = [], {}
         for index in range(count):
@@ -61,7 +84,8 @@ class XiaohongshuExportTests(unittest.TestCase):
                 book = load_workbook(io.BytesIO(archive.read("商品数据包/Excel发布商品模板.xlsx")))
                 sheet = book.active
                 self.assertEqual(sheet.cell(3, 3).value, "奇思")
-                self.assertEqual(sheet.cell(3, 14).value, "XL")
+                self.assertIsNone(sheet.cell(3, 14).value)
+                self.assertIsNone(sheet.cell(3, 7).value)
                 self.assertIsNone(sheet.cell(3, 15).value)
                 self.assertEqual(sheet.cell(4, 2).value, "商品0")
                 self.assertEqual(sheet.cell(4, 12).value, 12.5)
@@ -84,7 +108,7 @@ class XiaohongshuExportTests(unittest.TestCase):
             report = export_xiaohongshu(products, assets, root / "out", XiaohongshuSettings())
             with zipfile.ZipFile(report["packages"][0]["path"]) as archive:
                 book = load_workbook(io.BytesIO(archive.read("商品数据包/Excel发布商品模板.xlsx")))
-                self.assertEqual(book.active.cell(4, 14).value, "均码")
+                self.assertEqual(book.active.cell(4, 14).value, "XL")
                 self.assertEqual(book.active.cell(4, 15).value, 100)
                 self.assertIsNone(book.active.cell(3, 15).value)
                 book.close()

@@ -22,7 +22,7 @@ User = Annotated[str, Depends(current_user_id)]
 def create_batch(payload: BatchCreate, db: Db, user_id: User) -> BatchSummary:
     template = get_platform_template(payload.template_key)
     if template.copy_language == ImageTextLanguage.ZH_CN and payload.image_text_language != ImageTextLanguage.ZH_CN:
-        raise HTTPException(status_code=422, detail="抖音妙手模板 v1 固定使用中文图片文案")
+        raise HTTPException(status_code=422, detail="妙手模板（支持抖音抖店、小红书千帆）固定使用中文图片文案")
     if template.required_image_language and payload.image_text_language != template.required_image_language:
         raise HTTPException(status_code=422, detail="当前模板固定使用英文图片文案")
     record = BatchRecord(

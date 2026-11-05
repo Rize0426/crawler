@@ -24,6 +24,37 @@ def processing_draft():
 
 
 class ProductPricingTests(TestCase):
+    def test_custom_processing_prices_survive_reload_dimension_edits_and_export(self):
+        draft = processing_draft()
+        draft.form_data["price_mode"] = "custom"
+        draft.skus[0].price.value = 25.5
+        draft.skus[1].price.value = 29
+        draft.product_width.value = None
+        restored = ProductDraft.model_validate(draft.model_dump(mode="json"))
+        rows, _ = miaoshou_product_rows(restored, VerifiedAssetUrls(), first_excel_row=2)
+        self.assertEqual([row["price"] for row in rows], [25.5, 29])
+        self.assertNotIn("pricing", restored.form_data)
+
+    def test_explicit_formula_can_be_enabled_for_amazon_then_disabled(self):
+        draft = ProductDraft(
+            form_data={"publication_template": "amazon-us-v1", "price_mode": "formula",
+                       "pricing_settings": {"mode": "overseas", "currency": "USD"}},
+            product_length={"value": 74}, product_width={"value": 65}, product_height={"value": 75},
+        )
+        expected = calculate_product_pricing((74, 65, 75), {"mode": "overseas", "currency": "USD"})
+        self.assertEqual(draft.skus[0].price.value, float(expected.final_price))
+        draft.form_data["price_mode"] = "custom"
+        draft.skus[0].price.value = 55
+        draft.refresh_processing_price()
+        self.assertEqual(draft.skus[0].price.value, 55)
+        self.assertNotIn("pricing", draft.form_data)
+
+    def test_crossborder_import_does_not_replace_supplied_prices(self):
+        draft = ProductDraft(form_data={"publication_template": "miaoshou-crossborder-v1"},
+                             skus=[SkuDraft(price={"value": 28}), SkuDraft(price={"value": 32})])
+        self.assertEqual([sku.price.value for sku in draft.skus], [28, 32])
+        self.assertNotIn("pricing", draft.form_data)
+
     def test_sample_preserves_cost_precision(self):
         pricing = calculate_product_pricing((74, 65, 75))
         self.assertEqual(Decimal(pricing.volume_cm3), Decimal("360.75"))

@@ -473,7 +473,7 @@
     "/api/v1/products/{product_id}/retranslate": {
       "post": {
         "summary": "Retranslate Product",
-        "description": "Retry cross-border English copy only, preserving Chinese fields on failure.",
+        "description": "Retry template English copy, preserving source fields on failure.",
         "operationId": "retranslate_product_api_v1_products__product_id__retranslate_post",
         "parameters": [
           {
@@ -3259,7 +3259,7 @@
           "mode": {
             "type": "string",
             "title": "Mode",
-            "default": "single_product"
+            "default": "per_image"
           }
         },
         "type": "object",

@@ -15,8 +15,10 @@ import {
 import { useRoute, useRouter } from 'vue-router'
 import { ArrowLeft, Clipboard, Download, Images, LoaderCircle, Play, RotateCcw, SlidersHorizontal, Square, Upload } from 'lucide-vue-next'
 import { api, type ManagedFile, type SingleImageJob } from '../api/client'
+import { copyText } from '../utils/clipboard'
 import PageHeader from '../components/PageHeader.vue'
 import StatusBadge from '../components/StatusBadge.vue'
+import WorkspaceHelp from '../components/WorkspaceHelp.vue'
 
 const selectedFile = ref<File | null>(null)
 const localPreview = ref('')
@@ -149,10 +151,11 @@ async function cancel() {
 }
 
 async function copyUrl(file: ManagedFile) {
-  const value = file.public_verified && file.public_url ? file.public_url : new URL(file.url, window.location.origin).href
   try {
-    await navigator.clipboard.writeText(value)
-    ElMessage.success(file.public_verified ? '公网 URL 已复制' : '本地鉴权地址已复制')
+    const isPublic = file.public_verified && file.public_url
+    const value = isPublic ? file.public_url! : new URL(file.url, window.location.origin).href
+    await copyText(value)
+    ElMessage.success(isPublic ? '公网 URL 已复制' : '本地鉴权地址已复制')
   } catch {
     ElMessage.error('复制失败')
   }
@@ -183,6 +186,7 @@ onBeforeUnmount(() => {
 <template>
   <section class="page single-image-page">
     <PageHeader :title="job ? '单图生图任务' : '新建单图生图任务'" :description="job ? `${statusLabel[job.status] ?? job.status} · ${job.product_source === 'taobao' ? '淘宝源' : '亚马逊源'} · ${job.image_text_language === 'zh-CN' ? '中文' : 'English'}` : undefined">
+      <WorkspaceHelp :context="job ? 'single-job' : 'single-create'" />
       <el-button :icon="ArrowLeft" @click="router.push({ name: 'single-image' })">返回首页</el-button>
     </PageHeader>
 

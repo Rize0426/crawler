@@ -15,6 +15,7 @@ import PageHeader from '../components/PageHeader.vue'
 import StatCard from '../components/StatCard.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import EmptyState from '../components/EmptyState.vue'
+import WorkspaceHelp from '../components/WorkspaceHelp.vue'
 
 const router = useRouter()
 const jobs = ref<SingleImageJob[]>([])
@@ -102,8 +103,9 @@ onMounted(loadJobs)
 <template>
   <section class="page single-image-home-page">
     <PageHeader title="单图生图">
+      <WorkspaceHelp context="single-home" />
       <el-button :icon="RefreshCw" title="刷新历史任务" :loading="loading" @click="loadJobs">刷新</el-button>
-      <el-button type="primary" :icon="ImagePlus" @click="createJob">新建任务</el-button>
+      <el-button id="single-create" type="primary" :icon="ImagePlus" @click="createJob">新建任务</el-button>
     </PageHeader>
 
     <div class="metric-strip single-image-metrics">

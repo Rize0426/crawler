@@ -14,6 +14,20 @@ CENT = Decimal("0.01")
 MAX_PRICE = Decimal("90071992547409.91")
 
 
+def uses_formula_pricing(form: dict, skus: list) -> bool:
+    """Explicit choice wins; ordinary imports keep their supplied SKU prices."""
+    choice = form.get("price_mode")
+    if choice in {"custom", "formula"}:
+        return choice == "formula"
+    if form.get("publication_template") == "amazon-us-v1" or form.get("product_processing_profile") == "amazon-us-v1":
+        return False
+    if form.get("product_processing_profile") == "miaoshou-v1":
+        return True
+    if form.get("publication_template") == "miaoshou-crossborder-v1":
+        return "pricing" in form or all(sku.price.value is None for sku in skus)
+    return False
+
+
 class PricingSettings(BaseModel):
     mode: Literal["domestic", "overseas"] = "domestic"
     currency: Literal["CNY", "USD"] = "CNY"

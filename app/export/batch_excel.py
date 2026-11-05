@@ -100,6 +100,7 @@ def product_rows(
 ) -> tuple[list[dict[str, Any]], list[ValidationIssue]]:
     """将一个商品展开成 SKU 行，并返回可定位到 Excel 行的阻塞项。"""
 
+    product.refresh_processing_price()
     # form_data 是视觉解析的通用字段；已映射到 ListingDraft 的值优先，空字段才使用它兜底。
     form_data = product.form_data if isinstance(product.form_data, dict) else {}
     bullet_values = [str(_field_value(item) or "") for item in product.listing.bullet_points]

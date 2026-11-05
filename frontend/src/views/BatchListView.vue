@@ -23,6 +23,7 @@ import PageHeader from '../components/PageHeader.vue'
 import StatCard from '../components/StatCard.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import EmptyState from '../components/EmptyState.vue'
+import WorkspaceHelp from '../components/WorkspaceHelp.vue'
 
 const router = useRouter()
 const queryClient = useQueryClient()
@@ -79,7 +80,7 @@ const statusLabel: Record<string, string> = {
 }
 const templateLabel: Record<string, string> = {
   'amazon-us-v1': 'Amazon 美国站 · 当前模板',
-  'douyin-miaoshou-v1': '抖音 · 妙手模板 v1',
+  'douyin-miaoshou-v1': '妙手模板（支持抖音抖店、小红书千帆）',
   'miaoshou-crossborder-v1': '跨境电商 · 妙手英文模板',
 }
 const productSourceLabel: Record<string, string> = { amazon: '亚马逊源', taobao: '淘宝源' }
@@ -108,8 +109,9 @@ const templateWidth = computed(() => textColumnWidth(
 <template>
   <section class="page">
     <PageHeader title="批次管理">
+      <WorkspaceHelp context="batch-home" />
       <el-button :icon="RefreshCw" :loading="batches.isFetching.value" @click="batches.refetch()">刷新</el-button>
-      <el-button type="primary" :icon="Plus" @click="dialogVisible = true">新建批次</el-button>
+      <el-button id="batch-create" type="primary" :icon="Plus" @click="dialogVisible = true">新建批次</el-button>
     </PageHeader>
 
     <div class="metric-strip">
@@ -137,6 +139,7 @@ const templateWidth = computed(() => textColumnWidth(
     </el-table>
 
     <el-dialog v-model="dialogVisible" title="新建批次" width="420px" class="batch-create-dialog">
+      <WorkspaceHelp context="batch-create" />
       <el-form label-position="top" @submit.prevent="createBatch.mutate()">
         <el-alert v-if="createBatch.isError.value" :title="createBatch.error.value?.message ?? '批次创建失败'" type="error" show-icon :closable="false" />
         <el-form-item label="批次名称" required><el-input v-model="batchName" autofocus maxlength="120" placeholder="例如：秋冬家居 · 第一期" /></el-form-item>

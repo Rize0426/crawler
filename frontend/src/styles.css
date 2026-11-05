@@ -200,10 +200,27 @@ button:disabled { cursor: not-allowed; }
 .fixed-product-source { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 36px; padding: 6px 12px; color: var(--text-primary); border: 1px solid var(--border); border-radius: 5px; background: var(--surface-subtle); }
 .workspace-help { display: flex; flex-wrap: wrap; gap: 8px; }
 .workspace-help .el-button + .el-button { margin-left: 0; }
-.workspace-help-content { max-height: 60vh; overflow-y: auto; }
-.workspace-help-content section { padding: 12px 0; border-bottom: 1px solid var(--border-subtle); }
-.workspace-help-content h3 { margin: 0 0 6px; font-size: 15px; }
-.workspace-help-content p, .processing-template-note { margin: 0 0 10px; color: var(--text-secondary); line-height: 1.7; }
+.workspace-help-dialog { font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif; }
+.help-reading-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 14px; border-bottom: 1px solid var(--border); }
+.workspace-help-content { max-height: 58vh; overflow-y: auto; padding: 0 20px 0 4px; font-size: 15px; line-height: 1.85; color: var(--text-primary); scrollbar-gutter: stable; }
+.workspace-help-content.help-large-text { font-size: 18px; }
+.help-introduction { padding: 22px 0 18px; border-bottom: 1px solid var(--border); }
+.help-introduction h2 { margin: 0 0 8px; font-size: 22px; line-height: 1.5; font-weight: 700; }
+.workspace-help-content p { margin: 0 0 12px; color: #414b5c; font-size: inherit; line-height: inherit; overflow-wrap: anywhere; }
+.help-step-list { list-style: none; margin: 0; padding: 0; }
+.help-step-list > li { display: grid; grid-template-columns: 34px minmax(0, 1fr); gap: 16px; padding: 22px 0; border-bottom: 1px solid var(--border-subtle); }
+.help-step-number { color: var(--brand); font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.5; }
+.workspace-help-content h3 { margin: 0 0 10px; font-size: 1.12em; line-height: 1.5; font-weight: 700; color: var(--text-primary); }
+.workspace-help-content .help-step-result { margin-bottom: 0; color: #28644e; font-size: 0.94em; }
+.help-step-result strong { margin-right: 10px; font-weight: 600; }
+.help-faq section { padding: 22px 0; border-bottom: 1px solid var(--border-subtle); }
+.processing-template-note { margin: 0 0 14px; color: var(--text-secondary); line-height: 1.8; }
+.batch-create-dialog > .el-dialog__body > .workspace-help { justify-content: flex-end; margin-bottom: 12px; }
+@media (max-width: 600px) {
+  .workspace-help-content { padding-right: 8px; max-height: 55vh; }
+  .help-step-list > li { grid-template-columns: 26px minmax(0, 1fr); gap: 10px; padding: 18px 0; }
+  .help-introduction h2 { font-size: 20px; }
+}
 .workspace-actions { display: grid; flex-shrink: 0; grid-template-columns: 1.2fr 1fr 1.2fr; margin-bottom: 8px; padding: 10px 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); background: var(--surface); }
 .workspace-action-group { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 0 16px; border-right: 1px solid var(--border); }
 .workspace-action-group > .workspace-step-label { flex: 1; }
@@ -212,6 +229,7 @@ button:disabled { cursor: not-allowed; }
 .workspace-step-label > span { display: grid; grid-row: span 2; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--brand-soft); color: var(--brand); font-size: 12px; }
 .workspace-step-label strong { font-size: 13px; font-weight: 600; white-space: nowrap; }
 .workspace-step-label small { color: var(--text-secondary); font-size: 12px; overflow-wrap: anywhere; }
+.workspace-step-label small.has-pending-edits { display: block; color: #98630c; }
 .workspace-action-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
 .workspace-action-buttons .el-button + .el-button { margin-left: 0; }
 .workspace-actions .el-button { height: 32px; padding: 6px 12px; }
@@ -263,6 +281,7 @@ button:disabled { cursor: not-allowed; }
 .product-form-heading > .el-button { margin-left: auto; }
 .form-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 16px; }
 .form-grid .el-input-number { width: 100%; }
+.bulk-product-select { width: 100%; margin-top: 8px; }
 .form-field-wide { grid-column: 1 / -1; }
 .field-source { display: block; width: 100%; margin-top: 4px; color: var(--text-muted); font-size: 13px; line-height: 1.5; }
 .sku-table { border: 1px solid #e0e6e8; }

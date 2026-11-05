@@ -72,6 +72,16 @@ DEFAULT_OUTPUT_ROOT = ROOT / "output" / "single-image"
 REVIEW_SHORTLIST_COUNT = TOP_PRODUCT_COUNT
 
 
+def single_main_template_fields(title: str, name: str, language: ImageTextLanguage | str) -> dict[str, Any]:
+    """Use the shared renderer without inventing material, colors or dimensions."""
+    return {
+        "language": ImageTextLanguage(language).value,
+        "main_image_title": title,
+        "main_image_subtitle": name if name != title else "",
+        "material": "", "component_colors": [], "dimensions_mm": [],
+    }
+
+
 def _source_display_name(source: ProductSourceKind | str) -> str:
     """把内部数据源枚举转换为用户可理解的商店名称。"""
 
@@ -630,12 +640,12 @@ def run_single_image_generation(
     })
     try:
         selection = select_generation_references(candidates, config, count=REFERENCE_COUNT)
-        selection["selection_mode"] = "llm_role_coverage"
+        selection.setdefault("selection_mode", "local_role_classification")
     except Exception as error:
         selection = {
             "selected_indices": _select_diverse_reference_indices(candidates, REFERENCE_COUNT),
             "selection_mode": "local_visual_diversity_fallback",
-            "warnings": [f"参考图 LLM 筛选不可用，已按清晰度和视觉差异降级：{str(error)[:300]}"],
+            "warnings": [f"参考图角色筛选不可用，已按清晰度和视觉差异降级：{str(error)[:300]}"],
         }
     selected = [candidates[index - 1] for index in selection["selected_indices"]]
     selection["selected_files"] = [str(path.resolve()) for path in selected]
@@ -717,6 +727,8 @@ def run_single_image_generation(
                 generate_local_product_main_image(
                     destination / "images" / f"{slot}.jpg", input_image,
                     slot=slot, product_title=resolved_title, product_name=resolved_name,
+                    **({"template_fields": single_main_template_fields(resolved_title, resolved_name, language)}
+                       if slot == PRODUCT_MAIN_TEXT_SLOT else {}),
                 )
                 if is_product_main
                 else generate_detail_image(

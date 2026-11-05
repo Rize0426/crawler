@@ -47,7 +47,7 @@
 .venv/Scripts/python.exe scripts/render_curved_main_template.py --reference-480 resources/main-image-templates/orange-frame-v1/curve-tests/uploaded-reference-480.png --sample-product output/product-processing-check/white-main.jpg
 ```
 
-生产入口为 `app/generation/main_template.py`，从 `layout.json` 读取安全区，使用随附字体。主标题最大字号 186、逐字旋转 ±11°，副标题 ±3°。当前渲染版本为 `orange-frame-arc-v2`，模板、字体和渲染版本均参与流水线缓存。旧直排样张与 `curve-tests/` 保留用于历史对比。
+生产入口为 `app/generation/main_template.py`，从 `layout.json` 读取安全区，使用随附字体。主标题最大字号 186、逐字旋转 ±11°，副标题 ±3°。当前中文渲染版本为 `orange-frame-arc-v3`，英文渲染版本为 `orange-frame-en-v2`，模板、字体和渲染版本均参与流水线缓存。批次与单图网页、命令行入口均传入模板字段；单图没有已确认的材质、组成色和尺寸时保持留空。旧直排样张与 `curve-tests/` 保留用于历史对比。
 
 生产图文主图替换 XLSX K 列“主图位置1”，也作为 P 列“商品详情图”首张。纯白主图作为第二张，保留四张详情图。没有图文主图时导出报错，不以旧图或白底图代替。
 

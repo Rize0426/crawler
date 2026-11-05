@@ -44,9 +44,10 @@ from app.single_image_generation.workflow import (
     _select_diverse_reference_indices,
     collect_top_product,
     download_reference_candidates,
+    single_main_template_fields,
 )
 from app.vision.contracts import ExternalReferenceUnavailable, VisionRateLimited
-from app.vision.reference_service import optional_generation_references
+from app.vision.reference_service import optional_generation_references, reference_supplement_reviewer
 
 
 def _utc_now() -> datetime:
@@ -281,11 +282,14 @@ def execute_single_image_job(job_id: UUID) -> None:
                     _set_stage(db, job, "selecting_references", progress=50, description=description, source=source)
                     candidates = download_reference_candidates(
                         raw_top, output_dir / "reference_candidates", source=route.source, input_images=[input_path],
+                        supplement_reviewer=reference_supplement_reviewer(
+                            raw_top, [input_path], config, output_dir / "reference_gallery_review",
+                        ),
                     )
                     _check_cancelled(db, job, for_update=True)
                     try:
                         selection = select_generation_references(candidates, config, count=REFERENCE_COUNT)
-                        selection["selection_mode"] = "llm_role_coverage"
+                        selection.setdefault("selection_mode", "local_role_classification")
                     except Exception as error:
                         selection = {
                             "selected_indices": _select_diverse_reference_indices(candidates, REFERENCE_COUNT),
@@ -417,6 +421,9 @@ def execute_single_image_job(job_id: UUID) -> None:
                     generate_local_product_main_image(
                         output_dir / "images" / f"{slot}.jpg", input_path,
                         slot=slot, product_title=product_title, product_name=product_name,
+                        **({"template_fields": single_main_template_fields(product_title, product_name, job.image_text_language)}
+                           if slot == PRODUCT_MAIN_TEXT_SLOT else {}),
+                        cancel_check=lambda: _check_cancelled(db, job),
                     )
                     if is_product_main
                     else generate_detail_image(
@@ -436,6 +443,7 @@ def execute_single_image_job(job_id: UUID) -> None:
                     response = {
                         "ok": True, "slot": slot, "file_id": str(file_record.id),
                         "url": f"/api/v1/files/{file_record.id}",
+                        **{key: response[key] for key in ("generation_method", "template") if key in response},
                     }
                 else:
                     response = {

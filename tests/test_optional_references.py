@@ -194,6 +194,13 @@ def test_web_service_fallback_generates_six_slots_and_retry_reuses_mode(tmp_path
         assert job.status == "completed", (job.error_code, job.error_message)
         assert job.result["images_ok"] == 6
         assert generate_main.call_count == 2
+        text_main_call = next(call for call in generate_main.call_args_list
+                              if call.kwargs["slot"] == "00_product_main_text")
+        assert text_main_call.kwargs["template_fields"]["language"] == "en"
+        assert text_main_call.kwargs["template_fields"]["main_image_title"] == "Windmill House Model"
+        assert text_main_call.kwargs["template_fields"]["dimensions_mm"] == []
+        if failure_stage == "download":
+            assert "supplement_reviewer" in download.call_args.kwargs
         assert generate_detail.call_count == 4
         for call in generate_detail.call_args_list:
             assert call.args[3] == [main]

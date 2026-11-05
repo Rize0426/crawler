@@ -259,9 +259,11 @@ class ProductDraft(BaseModel):
         overseas = self.form_data.get("publication_template") == "miaoshou-crossborder-v1"
         if overseas and self.weight.value is None and self.weight.source != FieldSource.MANUAL:
             self.weight = SourceField[float](value=1.0, source=FieldSource.DEFAULT)
-        if self.form_data.get("product_processing_profile") != "miaoshou-v1" and not overseas:
+        from app.domain.pricing import calculate_product_pricing, uses_formula_pricing
+
+        if not uses_formula_pricing(self.form_data, self.skus):
+            self.form_data.pop("pricing", None)
             return self
-        from app.domain.pricing import calculate_product_pricing
 
         settings = dict(self.form_data.get("pricing_settings") or {})
         if overseas:

@@ -13,7 +13,7 @@ router = APIRouter(prefix="/api/v1")
 def upload_product_processing(
     batch_id: UUID, db: Db, user_id: User,
     files: list[UploadFile] = File(...),
-    mode: str = Form(default="single_product"),
+    mode: str = Form(default="per_image"),
 ) -> dict[str, object]:
     from app.product_processing import PROCESSING_PROFILES
 

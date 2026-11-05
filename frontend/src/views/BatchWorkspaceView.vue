@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query'
-import { useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import {
   ElAlert,
   ElButton,
@@ -18,8 +18,6 @@ import {
   ElMessage,
   ElMessageBox,
   ElOption,
-  ElRadioGroup,
-  ElRadioButton,
   ElSelect,
   ElSegmented,
   ElTabPane,
@@ -36,7 +34,9 @@ import { AlertCircle, ArrowLeft, Check, CheckCircle2, ChevronDown, ChevronLeft, 
 import { api, type ArtifactPreview, type GeneratedImage, type GeneratedImageProduct, type ImportRecord, type ProductDraft, type XiaohongshuSettings } from '../api/client'
 import { useWorkspaceStore } from '../stores/workspace'
 import { confirmMissingMainImageFields } from '../utils/mainImageFields'
+import { copyText } from '../utils/clipboard'
 import { productExecutionInfo, productStageLabel } from '../utils/pipelineProgress'
+import { applyBulkField, defaultCustomPricing, draftFingerprint, type BulkField } from '../utils/productEditing'
 import PageHeader from '../components/PageHeader.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import WorkspaceHelp from '../components/WorkspaceHelp.vue'
@@ -47,13 +47,25 @@ const store = useWorkspaceStore()
 const queryClient = useQueryClient()
 const batchId = computed(() => String(route.params.batchId ?? ''))
 const localDraft = ref<ProductDraft | null>(null)
+const draftCache = ref<Record<string, ProductDraft>>({})
+const draftBaselines = ref<Record<string, string>>({})
+const savingDrafts = ref(false)
+const bulkDialog = ref(false)
+const bulkProductIds = ref<string[]>([])
+const bulkField = ref<BulkField>('title_prefix')
+const bulkValue = ref('')
+const bulkNumber = ref<number | null>(100)
+const bulkClear = ref(false)
+const dirtyProductIds = computed(() => Object.keys(draftCache.value).filter((id) => (
+  draftFingerprint(draftCache.value[id]) !== draftBaselines.value[id]
+)))
+const hasUnsavedChanges = computed(() => dirtyProductIds.value.length > 0 || xiaohongshuDirty.value)
 const uploadFiles = ref<File[]>([])
 const uploadDialog = ref(false)
 const showFinishedImports = ref(false)
 const importDetailsOpen = ref(false)
 const editorRef = ref<HTMLElement | null>(null)
 const processingDialog = ref(false)
-const processingMode = ref<'single_product' | 'per_image'>('single_product')
 const processingFiles = ref<File[]>([])
 const processingUploadRef = ref<UploadInstance | null>(null)
 const uploadRef = ref<UploadInstance | null>(null)
@@ -99,6 +111,11 @@ function cloneDraft(product: ProductDraft): ProductDraft {
   draft.material ??= defaultField('PLA')
   draft.component_colors ??= []
   draft.component_colors_source ??= 'default'
+  draft.form_data.price_mode ??= defaultCustomPricing(draft, batch.data.value?.template_key ?? '') ? 'custom' : 'formula'
+  if (batch.data.value?.template_key === 'douyin-miaoshou-v1') {
+    draft.form_data.xiaohongshu = { size: 'XL', weight_grams: 1000,
+      ...(draft.form_data.xiaohongshu as Record<string, unknown> ?? {}) }
+  }
   if (batch.data.value?.template_key === 'miaoshou-crossborder-v1') {
     if (!Object.prototype.hasOwnProperty.call(draft.form_data, 'attributes')) {
       draft.form_data.attributes = draft.listing.description.value
@@ -162,10 +179,11 @@ const isCrossborder = computed(() => templateKey.value === 'miaoshou-crossborder
 const isDomesticMiaoshou = computed(() => templateKey.value === 'douyin-miaoshou-v1')
 const isMiaoshouForm = computed(() => isDomesticMiaoshou.value || isCrossborder.value)
 const isAmazonForm = computed(() => templateKey.value === 'amazon-us-v1')
+const isOverseasPricing = computed(() => isCrossborder.value || isAmazonForm.value)
 const xiaohongshuExport = useQuery({
   queryKey: computed(() => ['xiaohongshu-export', batchId.value]),
   queryFn: () => api.getXiaohongshuExport(batchId.value),
-  enabled: computed(() => hasBatchId.value && isDomesticMiaoshou.value && store.activeTab === 'results'),
+  enabled: computed(() => hasBatchId.value && isDomesticMiaoshou.value),
 })
 const xiaohongshuSettings = ref<XiaohongshuSettings | null>(null)
 const xiaohongshuDirty = ref(false)
@@ -197,11 +215,32 @@ function xiaohongshuOverride(key: string) {
 const xiaohongshuCategory = xiaohongshuOverride('category')
 const xiaohongshuSize = xiaohongshuOverride('size')
 const xiaohongshuBrand = xiaohongshuOverride('brand')
-const automaticPricing = computed(() => isCrossborder.value || localDraft.value?.form_data.product_processing_profile === 'miaoshou-v1')
+const xiaohongshuFreight = xiaohongshuOverride('freight_template')
+const xiaohongshuLogistics = xiaohongshuOverride('logistics_plan')
+const xiaohongshuReturnPolicy = xiaohongshuOverride('return_policy')
+const xiaohongshuWeight = computed({
+  get: () => Number((localDraft.value?.form_data.xiaohongshu as Record<string, unknown> | undefined)?.weight_grams ?? 1000),
+  set: (value: number | undefined) => {
+    if (!localDraft.value) return
+    localDraft.value.form_data.xiaohongshu = {
+      ...(localDraft.value.form_data.xiaohongshu as Record<string, unknown> ?? {}), weight_grams: value ?? 1000,
+    }
+  },
+})
+const customPricing = computed({
+  get: () => !localDraft.value || defaultCustomPricing(localDraft.value, templateKey.value),
+  set: (value: boolean) => {
+    if (!localDraft.value) return
+    localDraft.value.form_data.price_mode = value ? 'custom' : 'formula'
+    if (value) delete localDraft.value.form_data.pricing
+    else localDraft.value.form_data.pricing_settings = { ...pricingSettings.value }
+  },
+})
+const automaticPricing = computed(() => Boolean(localDraft.value) && !customPricing.value)
 const pricingSettings = computed(() => ({
-  mode: isCrossborder.value ? 'overseas' : 'domestic',
+  mode: isOverseasPricing.value ? 'overseas' : 'domestic',
   currency: 'CNY',
-  exchange_rate: 6.6644, target_margin: isCrossborder.value ? 0.9656 : 0.84, discount: 1,
+  exchange_rate: 6.6644, target_margin: isOverseasPricing.value ? 0.9656 : 0.84, discount: 1,
   ...(localDraft.value?.form_data.pricing_settings as Record<string, unknown> ?? {}),
 }))
 function setPricingSetting(key: string, value: unknown) {
@@ -427,7 +466,7 @@ const executionActive = computed(() => (
   || products.value.some((product) => activeProductStatuses.has(product.status))
   || imageExecutionActive.value
 ))
-const editingLocked = computed(() => runPending.value || executionActive.value || assetPending.value || translationPending.value)
+const editingLocked = computed(() => runPending.value || savingDrafts.value || executionActive.value || assetPending.value || translationPending.value)
 const incompleteImports = computed(() => (importJobs.data.value ?? []).filter((item) => !['completed', 'cancelled'].includes(item.status)))
 const finishedImports = computed(() => (importJobs.data.value ?? []).filter((item) => (
   ['completed', 'cancelled'].includes(item.status)
@@ -479,6 +518,10 @@ const imageSections = computed(() => {
 })
 
 watch(batchId, () => {
+  draftCache.value = {}
+  draftBaselines.value = {}
+  bulkProductIds.value = []
+  localDraft.value = null
   store.selectedProductId = ''
   store.activeTab = 'review'
   showFinishedImports.value = false
@@ -509,10 +552,21 @@ watch([batchId, () => store.activeTab], () => {
 })
 
 watch(selected, (product) => {
+  if (product && draftCache.value[product.id]
+    && draftFingerprint(draftCache.value[product.id]) !== draftBaselines.value[product.id]) {
+    localDraft.value = draftCache.value[product.id]
+    conflictMessage.value = product.version > localDraft.value.version
+      ? '服务器版本已更新，当前修改已保留；请核对后重新保存。' : ''
+    return
+  }
   // 同版本轮询以及图片操作后的刷新不能覆盖尚未保存的表单修改。
   if (product && localDraft.value?.id === product.id
     && (assetPending.value || translationPending.value || (product.version <= localDraft.value.version && product.status === localDraft.value.status))) return
   localDraft.value = product ? cloneDraft(product) : null
+  if (localDraft.value) {
+    draftCache.value[localDraft.value.id] = localDraft.value
+    draftBaselines.value[localDraft.value.id] = draftFingerprint(localDraft.value)
+  }
   conflictMessage.value = ''
 }, { immediate: true })
 
@@ -521,21 +575,135 @@ watch(() => selected.value?.id, () => {
 }, { flush: 'post' })
 
 const save = useMutation({
-  mutationFn: () => {
+  mutationFn: async () => {
     if (executionActive.value) throw new Error('批次执行期间不能修改输入')
-    return api.saveProduct(localDraft.value!)
+    if (!localDraft.value) throw new Error('请选择商品')
+    savingDrafts.value = true
+    const currentId = localDraft.value.id
+    let current = localDraft.value
+    try {
+      for (const id of new Set([...dirtyProductIds.value, currentId])) {
+        const product = await api.saveProduct(JSON.parse(JSON.stringify(draftCache.value[id])) as ProductDraft)
+        const saved = cloneDraft(product)
+        draftCache.value[id] = saved
+        draftBaselines.value[id] = draftFingerprint(saved)
+        if (localDraft.value?.id === id) localDraft.value = saved
+        if (id === currentId) current = saved
+      }
+      if (xiaohongshuDirty.value) await saveXiaohongshuSettings()
+      return current
+    } finally {
+      savingDrafts.value = false
+    }
   },
-  onSuccess: async (product) => {
-    localDraft.value = cloneDraft(product)
+  onSuccess: async () => {
     await Promise.all(['batch', 'xiaohongshu-export', 'artifacts', 'blockers'].map((key) => (
       queryClient.invalidateQueries({ queryKey: [key, batchId.value] })
     )))
-    ElMessage.success('草稿已保存')
+    conflictMessage.value = ''
+    ElMessage.success('全部修改已保存')
   },
   onError: (error: Error & { status?: number }) => {
     conflictMessage.value = error.status === 409 ? '服务器版本已更新，请刷新后对照差异再保存。' : error.message
   },
 })
+
+async function confirmUnsavedAction(): Promise<boolean> {
+  if (!hasUnsavedChanges.value) return true
+  try {
+    await ElMessageBox.confirm(`还有 ${dirtyProductIds.value.length} 个商品或公共信息未保存。是否保存后继续？`, '存在未保存的修改', {
+      confirmButtonText: '保存并继续', cancelButtonText: '留在当前页面', type: 'warning',
+    })
+    await save.mutateAsync()
+    return true
+  } catch {
+    return false
+  }
+}
+async function loadServerDraft() {
+  if (!selected.value || !localDraft.value) return
+  try {
+    await ElMessageBox.confirm('将放弃当前商品尚未保存的修改，载入服务器最新版本。其他商品的修改会保留。', '载入服务器版本', {
+      confirmButtonText: '放弃当前修改并载入', cancelButtonText: '保留当前修改', type: 'warning',
+    })
+    const refreshed = await batch.refetch()
+    const latest = refreshed.data?.products.find((product) => product.id === localDraft.value?.id)
+    if (!latest) throw new Error('无法载入服务器商品')
+    const draft = cloneDraft(latest)
+    draftCache.value[draft.id] = draft
+    draftBaselines.value[draft.id] = draftFingerprint(draft)
+    localDraft.value = draft
+    conflictMessage.value = ''
+  } catch (error) {
+    if (error instanceof Error) ElMessage.error(error.message)
+  }
+}
+onBeforeRouteLeave(confirmUnsavedAction)
+onBeforeRouteUpdate(confirmUnsavedAction)
+function beforeUnload(event: BeforeUnloadEvent) {
+  if (!hasUnsavedChanges.value) return
+  event.preventDefault()
+  event.returnValue = ''
+}
+window.addEventListener('beforeunload', beforeUnload)
+async function beforeTabLeave(next: string | number) {
+  return next === 'review' || await confirmUnsavedAction()
+}
+
+const bulkFields = computed(() => [
+  { value: 'title_prefix', label: '商品标题前缀' }, { value: 'title_suffix', label: '商品标题后缀' },
+  { value: 'stock', label: '全部 SKU 库存' },
+  ...(isMiaoshouForm.value ? [{ value: 'material', label: '材质' }] : []),
+  ...(isAmazonForm.value ? [
+    { value: 'category_id', label: '平台类目 ID' }, { value: 'brand_id', label: '品牌 ID' },
+    { value: 'size_template_id', label: '尺码模板 ID' },
+  ] : []),
+  ...(isDomesticMiaoshou.value ? [
+    { value: 'xiaohongshu.brand', label: '小红书品牌' }, { value: 'xiaohongshu.category', label: '小红书类目' },
+    { value: 'xiaohongshu.freight_template', label: '小红书运费模板' },
+    { value: 'xiaohongshu.logistics_plan', label: '小红书物流方案' },
+    { value: 'xiaohongshu.return_policy', label: '小红书七天无理由退货' },
+    { value: 'xiaohongshu.size', label: '小红书模板尺码' },
+    { value: 'xiaohongshu.weight_grams', label: '小红书重量（g）' },
+  ] : []),
+])
+function applyBulkEdit() {
+  if (editingLocked.value || !bulkProductIds.value.length) return
+  const numeric = ['stock', 'xiaohongshu.weight_grams'].includes(bulkField.value)
+  const value = bulkClear.value ? null : numeric ? bulkNumber.value
+    : ['title_prefix', 'title_suffix'].includes(bulkField.value) ? bulkValue.value : bulkValue.value.trim()
+  if (!bulkClear.value && numeric && (value === null || !Number.isFinite(value) || Number(value) < (bulkField.value === 'stock' ? 0 : 1)
+    || (bulkField.value === 'stock' && !Number.isInteger(value)))) {
+    ElMessage.error('请填写有效数值，库存必须为非负整数')
+    return
+  }
+  if (['category_id', 'brand_id', 'size_template_id'].includes(bulkField.value) && value !== null
+    && (!/^\d{1,6}$/.test(String(value))
+      || (bulkField.value === 'category_id' && (Number(value) < 1 || Number(value) > 99999)))) {
+    ElMessage.error('类目 ID 为 1-99999；品牌和尺码模板 ID 为 0-999999')
+    return
+  }
+  const changes: ProductDraft[] = []
+  for (const id of bulkProductIds.value) {
+    const source = draftCache.value[id] ?? products.value.find((product) => product.id === id)
+    if (!source) continue
+    const draft = cloneDraft(source)
+    applyBulkField(draft, bulkField.value, value)
+    if (String(draft.title.value ?? '').length > (selectedTemplate.value?.title_max_length ?? 150)
+      || String(draft.listing.english_title.value ?? '').length > (selectedTemplate.value?.title_max_length ?? 150)) {
+      ElMessage.error('添加前后缀后标题超过模板长度限制，未应用任何修改')
+      return
+    }
+    changes.push(draft)
+  }
+  for (const draft of changes) {
+    if (!draftBaselines.value[draft.id]) draftBaselines.value[draft.id] = draftFingerprint(cloneDraft(productById.value.get(draft.id)!))
+    draftCache.value[draft.id] = draft
+    if (localDraft.value?.id === draft.id) localDraft.value = draft
+  }
+  bulkDialog.value = false
+  ElMessage.success(`已修改 ${changes.length} 个商品，点击保存草稿统一保存`)
+}
 
 async function retranslateCopy() {
   if (!localDraft.value || editingLocked.value || save.isPending.value) return
@@ -546,6 +714,8 @@ async function retranslateCopy() {
     const product = await api.retranslateProduct(draft)
     if (batchId.value === requestedBatchId && localDraft.value?.id === draft.id) {
       localDraft.value = cloneDraft(product)
+      draftCache.value[product.id] = localDraft.value
+      draftBaselines.value[product.id] = draftFingerprint(localDraft.value)
       conflictMessage.value = ''
     }
     await Promise.all(['batch', 'artifacts', 'blockers'].map((key) => (
@@ -589,7 +759,7 @@ const upload = useMutation({
 })
 
 const processProducts = useMutation({
-  mutationFn: () => api.processProducts(batchId.value, processingFiles.value, processingMode.value),
+  mutationFn: () => api.processProducts(batchId.value, processingFiles.value, 'per_image'),
   onSuccess: async () => {
     processingDialog.value = false
     clearProcessingSelection()
@@ -1057,6 +1227,7 @@ async function approveGeneratedSubjectReview(productId: string) {
 }
 
 async function refreshLatestExport() {
+  if (!await confirmUnsavedAction()) return
   refreshingExport.value = true
   try {
     if (isDomesticMiaoshou.value && xiaohongshuDirty.value) await saveXiaohongshuSettings()
@@ -1079,7 +1250,7 @@ async function saveXiaohongshuSettings() {
   if (!xiaohongshuSettings.value) return
   savingXiaohongshu.value = true
   try {
-    await api.saveXiaohongshuSettings(batchId.value, xiaohongshuSettings.value)
+    await api.saveXiaohongshuSettings(batchId.value, { ...xiaohongshuSettings.value, size: 'XL', weight_grams: 1000 })
     xiaohongshuDirty.value = false
     await xiaohongshuExport.refetch()
   } finally {
@@ -1097,9 +1268,9 @@ async function saveXiaohongshuOnly() {
 }
 
 async function copyGeneratedUrl(image: GeneratedImage) {
-  const value = image.copy_url.startsWith('http') ? image.copy_url : new URL(image.copy_url, window.location.origin).href
   try {
-    await navigator.clipboard.writeText(value)
+    const value = new URL(image.copy_url, window.location.origin).href
+    await copyText(value)
     ElMessage.success(image.address_type === 'public' ? '公网 URL 已复制' : '本地鉴权地址已复制')
   } catch {
     ElMessage.error('复制失败')
@@ -1107,6 +1278,7 @@ async function copyGeneratedUrl(image: GeneratedImage) {
 }
 
 onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', beforeUnload)
   disposed = true
   eventSource?.close()
   clearTimeout(eventReconnectTimer)
@@ -1128,8 +1300,8 @@ onBeforeUnmount(() => {
         <div class="workspace-action-buttons"><el-button id="workspace-import" :icon="Upload" :disabled="editingLocked" @click="uploadDialog = true">导入文件</el-button><el-button id="workspace-process" :icon="Plus" :disabled="editingLocked || !(isMiaoshouForm || isAmazonForm)" @click="processingDialog = true">商品处理</el-button></div>
       </section>
       <section class="workspace-action-group" aria-labelledby="review-heading">
-        <div class="workspace-step-label"><span>2</span><strong id="review-heading">核对并保存</strong><small>保存当前商品，不启动任务</small></div>
-        <div class="workspace-action-buttons"><el-button id="workspace-save" :icon="Save" :loading="save.isPending.value" :disabled="!localDraft || editingLocked" @click="save.mutate()">保存草稿</el-button></div>
+        <div class="workspace-step-label"><span>2</span><strong id="review-heading">核对并保存</strong><small :class="{ 'has-pending-edits': dirtyProductIds.length }">{{ dirtyProductIds.length ? `${dirtyProductIds.length} 个商品未保存` : '修改已保留，统一保存' }}</small></div>
+        <div class="workspace-action-buttons"><el-button id="workspace-save" :icon="Save" :loading="save.isPending.value" :disabled="!localDraft || editingLocked" @click="save.mutate()">保存草稿</el-button><el-button id="workspace-bulk-edit" :icon="Clipboard" :disabled="!products.length || editingLocked" @click="bulkDialog = true">批量修改</el-button></div>
       </section>
       <section class="workspace-action-group" aria-labelledby="run-heading">
         <div class="workspace-step-label"><span>3</span><strong id="run-heading">运行与交付</strong><small>{{ runDisabledReason || '整批校验后启动，结果中心下载' }}</small></div>
@@ -1139,7 +1311,7 @@ onBeforeUnmount(() => {
 
     <el-alert v-if="batch.isError.value" title="批次加载失败" :description="batch.error.value?.message" type="error" show-icon :closable="false" />
 
-    <el-tabs v-model="store.activeTab" class="workspace-tabs">
+    <el-tabs v-model="store.activeTab" class="workspace-tabs" :before-leave="beforeTabLeave">
       <el-tab-pane label="批次审核" name="review" class="review-pane">
         <div v-if="validationIssues.length || importJobs.data.value?.length" class="review-overview">
           <el-alert v-if="validationIssues.length" :title="`还有 ${validationIssues.length} 个运行阻塞项`" type="warning" show-icon @close="validationIssues = []">
@@ -1178,16 +1350,17 @@ onBeforeUnmount(() => {
           <aside class="product-list" aria-label="商品列表">
             <div class="list-title"><span>商品</span><el-tag size="small" effect="plain">{{ products.length }}</el-tag></div>
             <div class="product-list-scroll" tabindex="0" aria-label="滚动商品列表">
-              <button v-for="(product, index) in products" :key="product.id" class="product-item" :class="{ active: product.id === store.selectedProductId }" :aria-current="product.id === store.selectedProductId ? 'true' : undefined" :title="String(product.spu.value || product.title.value || `未命名商品 ${index + 1}`)" :disabled="assetPending || translationPending" @click="store.selectedProductId = product.id">
+              <button v-for="(product, index) in products" :key="product.id" class="product-item" :class="{ active: product.id === store.selectedProductId }" :aria-current="product.id === store.selectedProductId ? 'true' : undefined" :title="String(product.spu.value || product.title.value || `未命名商品 ${index + 1}`)" :disabled="assetPending || translationPending || savingDrafts" @click="store.selectedProductId = product.id">
                 <img v-if="product.assets[0]" class="product-thumb" :src="`/api/v1/assets/${product.assets[0].id}/preview`" alt="" loading="lazy" />
                 <span v-else class="product-index">{{ index + 1 }}</span>
-                <span><strong>{{ product.spu.value || product.title.value || `未命名商品 ${index + 1}` }}</strong><small>{{ product.skus.length }} 个 SKU · {{ statusLabel[product.status] ?? product.status }}</small></span>
+                <span><strong>{{ draftCache[product.id]?.title.value || product.spu.value || product.title.value || `未命名商品 ${index + 1}` }}</strong><small>{{ product.skus.length }} 个 SKU · {{ dirtyProductIds.includes(product.id) ? '未保存' : statusLabel[product.status] ?? product.status }}</small></span>
               </button>
             </div>
           </aside>
 
           <main v-if="localDraft" ref="editorRef" class="editor" tabindex="0" aria-label="商品表单">
             <el-alert v-if="conflictMessage" :title="conflictMessage" type="warning" show-icon :closable="false" />
+            <el-button v-if="selected && selected.version > localDraft.version" :icon="RotateCcw" :disabled="editingLocked" @click="loadServerDraft">载入服务器版本</el-button>
             <section v-if="isMiaoshouForm" class="form-section">
               <div class="section-heading product-form-heading"><div class="section-title-group"><h2>{{ isCrossborder ? '妙手跨境商品信息' : '妙手商品信息' }}</h2><el-tag effect="plain">{{ isCrossborder ? '22 列模板' : '17 列模板' }}</el-tag></div><el-button v-if="isCrossborder" :icon="RotateCcw" :loading="translationPending" :disabled="editingLocked || save.isPending.value" @click="retranslateCopy">重新翻译</el-button></div>
               <el-alert v-if="isCrossborder && crossborderCopyError" :title="crossborderCopyError" type="error" show-icon :closable="false" />
@@ -1205,9 +1378,13 @@ onBeforeUnmount(() => {
                 <el-form-item label="商品高度（mm）"><el-input-number v-model="localDraft.product_height.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.product_height)" /></el-form-item>
                 <el-form-item label="尺寸明细（04 图）" class="form-field-wide"><el-input v-model="dimensionDetails" type="textarea" :rows="5" /></el-form-item>
                 <el-form-item label="商品属性" class="form-field-wide"><el-input v-model="miaoshouAttributes" type="textarea" :rows="3" maxlength="1000" show-word-limit placeholder="可填写材质、功能、适用场景等已确认事实；选填" /><small v-if="!isCrossborder" class="field-source">写入模板 Q 列；请勿填写未经确认的品牌、材质或认证</small></el-form-item>
-                <el-form-item v-if="isDomesticMiaoshou" label="小红书类目"><el-input v-model="xiaohongshuCategory" placeholder="留空继承批次小红书类目" clearable /></el-form-item>
-                <el-form-item v-if="isDomesticMiaoshou" label="小红书品牌"><el-input v-model="xiaohongshuBrand" placeholder="留空继承批次品牌" clearable /></el-form-item>
-                <el-form-item v-if="isDomesticMiaoshou" label="小红书尺码"><el-input v-model="xiaohongshuSize" placeholder="留空继承批次尺码" clearable /></el-form-item>
+                <el-form-item v-if="isDomesticMiaoshou" label="小红书类目"><el-input v-model="xiaohongshuCategory" :placeholder="xiaohongshuSettings?.category || '留空继承公共信息'" maxlength="500" clearable /></el-form-item>
+                <el-form-item v-if="isDomesticMiaoshou" label="小红书品牌"><el-input v-model="xiaohongshuBrand" :placeholder="xiaohongshuSettings?.brand || '留空继承公共信息'" maxlength="200" clearable /></el-form-item>
+                <el-form-item v-if="isDomesticMiaoshou" label="小红书模板尺码"><el-input v-model="xiaohongshuSize" placeholder="XL" maxlength="80" clearable /></el-form-item>
+                <el-form-item v-if="isDomesticMiaoshou" label="小红书重量（g）"><el-input-number v-model="xiaohongshuWeight" :min="1" controls-position="right" /></el-form-item>
+                <el-form-item v-if="isDomesticMiaoshou" label="小红书运费模板"><el-input v-model="xiaohongshuFreight" :placeholder="xiaohongshuSettings?.freight_template || '留空继承公共信息'" maxlength="200" clearable /></el-form-item>
+                <el-form-item v-if="isDomesticMiaoshou" label="小红书物流方案"><el-input v-model="xiaohongshuLogistics" :placeholder="xiaohongshuSettings?.logistics_plan || '留空继承公共信息'" maxlength="200" clearable /></el-form-item>
+                <el-form-item v-if="isDomesticMiaoshou" label="小红书七天无理由退货"><el-select v-model="xiaohongshuReturnPolicy" clearable :placeholder="xiaohongshuSettings?.return_policy || '留空继承公共信息'"><el-option label="支持" value="支持" /><el-option label="不支持" value="不支持" /></el-select></el-form-item>
               </el-form>
             </section>
 
@@ -1229,13 +1406,16 @@ onBeforeUnmount(() => {
               </el-form>
             </section>
 
+            <section class="form-section" aria-label="价格设置">
+              <div class="section-heading"><h2>价格设置</h2><el-checkbox v-model="customPricing" :disabled="editingLocked">自定义价格</el-checkbox></div>
+            </section>
             <section v-if="automaticPricing" class="form-section" aria-label="商品定价">
-              <div class="section-heading"><h2>{{ isCrossborder ? '国外定价' : '国内定价' }}（{{ pricingCurrency }}）</h2><span v-if="pricingPreview.isFetching.value">计算中...</span></div>
+              <div class="section-heading"><h2>{{ isOverseasPricing ? '国外定价' : '国内定价' }}（{{ pricingCurrency }}）</h2><span v-if="pricingPreview.isFetching.value">计算中...</span></div>
               <el-form label-position="top" class="form-grid" :disabled="editingLocked">
                 <el-form-item label="目标毛利率（%）"><el-input-number v-model="pricingMargin" :min="0" :max="99.99" :precision="2" :step="0.01" controls-position="right" /></el-form-item>
                 <el-form-item label="折扣"><el-input-number v-model="pricingDiscount" :min="0.1" :max="10" :precision="1" controls-position="right" /></el-form-item>
-                <el-form-item v-if="isCrossborder" label="导出货币"><el-segmented v-model="pricingCurrency" class="pricing-currency" block :options="['USD', 'CNY']" /></el-form-item>
-                <el-form-item v-if="isCrossborder" label="汇率（1 USD = CNY）"><el-input-number v-model="pricingExchangeRate" :min="0.0001" :precision="4" :step="0.01" controls-position="right" /></el-form-item>
+                <el-form-item v-if="isOverseasPricing" label="导出货币"><el-segmented v-model="pricingCurrency" class="pricing-currency" block :options="['USD', 'CNY']" /></el-form-item>
+                <el-form-item v-if="isOverseasPricing" label="汇率（1 USD = CNY）"><el-input-number v-model="pricingExchangeRate" :min="0.0001" :precision="4" :step="0.01" controls-position="right" /></el-form-item>
               </el-form>
               <el-alert v-if="pricingError" :title="pricingError" type="warning" show-icon :closable="false" />
               <dl class="pricing-summary">
@@ -1243,7 +1423,7 @@ onBeforeUnmount(() => {
                 <div><dt>生产成本（元）</dt><dd>{{ pricingPreview.data.value?.production_cost_display ?? '-' }}</dd></div>
                 <div><dt>理论售价（{{ pricingCurrency }}）</dt><dd>{{ pricingPreview.data.value?.rounded_price ?? '-' }}</dd></div>
                 <div><dt>最终售价（{{ pricingCurrency }}）</dt><dd>{{ pricingPreview.data.value?.final_price ?? '-' }}</dd></div>
-                <div v-if="isCrossborder"><dt>美元售价（USD）</dt><dd>{{ pricingPreview.data.value?.usd_price ?? '-' }}</dd></div>
+                <div v-if="isOverseasPricing"><dt>美元售价（USD）</dt><dd>{{ pricingPreview.data.value?.usd_price ?? '-' }}</dd></div>
                 <div><dt>实际毛利率</dt><dd>{{ pricingPreview.data.value ? `${pricingPreview.data.value.actual_margin}%` : '-' }}</dd></div>
               </dl>
             </section>
@@ -1336,21 +1516,19 @@ onBeforeUnmount(() => {
           <div><span>有问题的商品/批次</span><strong>{{ blockers.data.value?.length ?? 0 }}</strong></div>
         </div>
         <section class="result-actions">
-          <a v-if="isMiaoshouForm || isAmazonForm" class="el-button el-button--primary" :href="`/api/v1/batches/${batchId}/result.xlsx`"><Download :size="16" />{{ isCrossborder ? '下载妙手跨境 XLSX' : isMiaoshouForm ? '下载抖音妙手 XLSX' : '下载 Amazon 批量导入 XLSX' }}</a>
+          <a v-if="isMiaoshouForm || isAmazonForm" class="el-button el-button--primary" :href="`/api/v1/batches/${batchId}/result.xlsx`"><Download :size="16" />{{ isCrossborder ? '下载妙手跨境 XLSX' : isMiaoshouForm ? '下载妙手抖店 XLSX' : '下载 Amazon 批量导入 XLSX' }}</a>
           <a v-if="isMiaoshouForm || isAmazonForm" class="el-button" :href="`/api/v1/batches/${batchId}/validated-result.xlsx`"><FileCheck2 :size="16" />下载仅通过校验的数据</a>
           <el-button v-if="isMiaoshouForm || isAmazonForm" :icon="FileCheck2" :loading="refreshingExport" :disabled="!canRefreshExport" @click="refreshLatestExport">{{ isDomesticMiaoshou ? '重新导出抖音与小红书' : '重新生成最新 XLSX' }}</el-button>
           <template v-if="isDomesticMiaoshou"><a v-for="(item, index) in xiaohongshuPackages" :key="item.id" class="el-button el-button--primary" :href="`/api/v1/artifacts/${item.id}/download`"><Download :size="16" />下载小红书妙手 ZIP{{ xiaohongshuPackages.length > 1 ? `（${index + 1}）` : '' }}</a></template>
         </section>
         <section v-if="isDomesticMiaoshou" class="form-section">
-          <div class="section-heading xiaohongshu-heading"><h2>小红书妙手导出</h2><el-tag effect="plain">{{ xiaohongshuStatus }} · {{ xiaohongshuExport.data.value?.ready_count ?? 0 }} 个商品</el-tag></div>
+          <div class="section-heading xiaohongshu-heading"><h2>小红书千帆公共信息</h2><el-tag effect="plain">{{ xiaohongshuStatus }} · {{ xiaohongshuExport.data.value?.ready_count ?? 0 }} 个商品</el-tag></div>
           <el-form v-if="xiaohongshuSettings" label-position="top" class="form-grid" @input="xiaohongshuDirty = true" @change="xiaohongshuDirty = true">
-            <el-form-item label="品牌"><el-input v-model="xiaohongshuSettings.brand" maxlength="200" /></el-form-item>
+            <el-form-item label="小红书品牌"><el-input v-model="xiaohongshuSettings.brand" maxlength="200" /></el-form-item>
             <el-form-item label="小红书类目"><el-input v-model="xiaohongshuSettings.category" maxlength="500" /></el-form-item>
-            <el-form-item label="尺码"><el-input v-model="xiaohongshuSettings.size" maxlength="80" /></el-form-item>
-            <el-form-item label="运费模板"><el-input v-model="xiaohongshuSettings.freight_template" maxlength="200" /></el-form-item>
-            <el-form-item label="物流方案"><el-input v-model="xiaohongshuSettings.logistics_plan" maxlength="200" /></el-form-item>
-            <el-form-item label="重量（g）"><el-input-number v-model="xiaohongshuSettings.weight_grams" :min="1" controls-position="right" @change="xiaohongshuDirty = true" /></el-form-item>
-            <el-form-item label="七天无理由退货"><el-select v-model="xiaohongshuSettings.return_policy" @change="xiaohongshuDirty = true"><el-option label="支持" value="支持" /><el-option label="不支持" value="不支持" /></el-select></el-form-item>
+            <el-form-item label="小红书运费模板"><el-input v-model="xiaohongshuSettings.freight_template" maxlength="200" /></el-form-item>
+            <el-form-item label="小红书物流方案"><el-input v-model="xiaohongshuSettings.logistics_plan" maxlength="200" /></el-form-item>
+            <el-form-item label="小红书七天无理由退货"><el-select v-model="xiaohongshuSettings.return_policy" clearable @change="xiaohongshuDirty = true"><el-option label="支持" value="支持" /><el-option label="不支持" value="不支持" /></el-select></el-form-item>
           </el-form>
           <div class="table-actions"><el-button :icon="Save" :loading="savingXiaohongshu" :disabled="!xiaohongshuSettings || !xiaohongshuDirty" @click="saveXiaohongshuOnly">保存公共信息</el-button></div>
         </section>
@@ -1404,15 +1582,27 @@ onBeforeUnmount(() => {
       </el-tab-pane>
     </el-tabs>
 
+    <el-dialog v-model="bulkDialog" title="批量修改商品" width="640px" :close-on-click-modal="false">
+      <el-form label-position="top">
+        <el-form-item label="选择商品">
+          <el-checkbox :model-value="bulkProductIds.length === products.length" :indeterminate="bulkProductIds.length > 0 && bulkProductIds.length < products.length" @update:model-value="bulkProductIds = $event ? products.map(product => product.id) : []">全选</el-checkbox>
+          <el-select v-model="bulkProductIds" multiple filterable placeholder="选择要修改的商品" class="bulk-product-select"><el-option v-for="product in products" :key="product.id" :value="product.id" :label="String(draftCache[product.id]?.title.value || product.title.value || product.spu.value || '未命名商品')" /></el-select>
+        </el-form-item>
+        <el-form-item label="修改字段"><el-select v-model="bulkField" @change="bulkValue = ''; bulkClear = false"><el-option v-for="field in bulkFields" :key="field.value" :value="field.value" :label="field.label" /></el-select></el-form-item>
+        <el-form-item v-if="!['title_prefix', 'title_suffix'].includes(bulkField)" label="清空字段"><el-checkbox v-model="bulkClear">清空所选字段</el-checkbox></el-form-item>
+        <el-form-item v-if="!bulkClear" label="批量修改值">
+          <el-input-number v-if="['stock', 'xiaohongshu.weight_grams'].includes(bulkField)" v-model="bulkNumber" :min="bulkField === 'stock' ? 0 : 1" :precision="bulkField === 'stock' ? 0 : 2" controls-position="right" />
+          <el-select v-else-if="bulkField === 'xiaohongshu.return_policy'" v-model="bulkValue" clearable><el-option label="支持" value="支持" /><el-option label="不支持" value="不支持" /></el-select>
+          <el-input v-else v-model="bulkValue" :maxlength="bulkField === 'xiaohongshu.category' ? 500 : 200" clearable />
+        </el-form-item>
+      </el-form>
+      <template #footer><el-button @click="bulkDialog = false">取消</el-button><el-button type="primary" :icon="Check" :disabled="!bulkProductIds.length || editingLocked" @click="applyBulkEdit">应用到所选商品</el-button></template>
+    </el-dialog>
+
     <el-dialog v-model="processingDialog" title="商品处理" width="620px" :close-on-click-modal="!processProducts.isPending.value" :close-on-press-escape="!processProducts.isPending.value" :show-close="!processProducts.isPending.value" @close="clearProcessingSelection">
       <p class="processing-template-note">{{ isAmazonForm ? '识别商品图片，生成白底主图并回填 Amazon 英文 Listing、尺寸与 SKU 规格。类目 ID、品牌 ID、重量、售价和库存请核对后补充；无法确认的信息不自动编造。' : '从图片识别商品事实，生成白底主图并回填当前妙手模板；处理完成后请核对表单再运行。' }}</p>
       <el-form label-position="top">
-        <el-form-item label="图片分组">
-          <el-radio-group v-model="processingMode">
-            <el-radio-button value="single_product">一个商品，多张参考图</el-radio-button>
-            <el-radio-button value="per_image">每张图片一个商品</el-radio-button>
-          </el-radio-group>
-        </el-form-item>
+        <el-alert title="每张图片创建一个商品" description="同一商品有多张参考图时，此处只上传一张主图。处理完成后，在下方商品表单的图片区自行添加补充参考图。" type="info" show-icon :closable="false" />
         <el-upload ref="processingUploadRef" drag multiple :auto-upload="false" accept=".jpg,.jpeg,.png,.webp" :disabled="processProducts.isPending.value" :on-change="onProcessingChange" :on-remove="onProcessingRemove">
           <el-icon class="el-icon--upload"><Upload /></el-icon>
           <div class="el-upload__text">上传商品参考图片</div>

@@ -128,7 +128,7 @@ export interface paths {
         put?: never;
         /**
          * Retranslate Product
-         * @description Retry cross-border English copy only, preserving Chinese fields on failure.
+         * @description Retry template English copy, preserving source fields on failure.
          */
         post: operations["retranslate_product_api_v1_products__product_id__retranslate_post"];
         delete?: never;
@@ -968,7 +968,7 @@ export interface components {
             files: string[];
             /**
              * Mode
-             * @default single_product
+             * @default per_image
              */
             mode: string;
         };
