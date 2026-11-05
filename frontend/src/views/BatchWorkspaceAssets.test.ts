@@ -19,7 +19,7 @@ vi.mock('element-plus', async (importOriginal) => {
 })
 vi.mock('../api/client', () => ({ api: {
   getBatch: vi.fn(), listPlatformTemplates: vi.fn(), listImports: vi.fn(), saveProduct: vi.fn(), previewProductPricing: vi.fn(),
-  uploadProductAssets: vi.fn(), deleteProductAsset: vi.fn(), retranslateProduct: vi.fn(),
+  uploadProductAssets: vi.fn(), deleteProductAsset: vi.fn(), retranslateProduct: vi.fn(), processProducts: vi.fn(),
   listArtifacts: vi.fn(), listBlockers: vi.fn(), listGeneratedImages: vi.fn(),
   retryGeneratedImage: vi.fn(), refreshBatchExport: vi.fn(),
   getXiaohongshuExport: vi.fn(), saveXiaohongshuSettings: vi.fn(),
@@ -152,6 +152,35 @@ const importRecord = (id: string, status = 'completed', summary: ImportRecord['s
 })
 
 describe('workspace navigation and import monitor', () => {
+  it('enables Amazon product processing without submitting during navigation', async () => {
+    await mountPage()
+    const processing = wrapper.find('#workspace-process')
+    expect(processing.attributes('disabled')).toBeUndefined()
+    await processing.trigger('click')
+    expect(wrapper.find('.processing-template-note').text()).toContain('Amazon 英文 Listing')
+    expect(api.processProducts).not.toHaveBeenCalled()
+    expect(api.runBatch).not.toHaveBeenCalled()
+  })
+
+  it('allows Amazon English completion with current edits and preserves manual fields', async () => {
+    server.products[0].form_data.product_processing_profile = 'amazon-us-v1'
+    server.products[0].form_data._amazon_copy_error = 'Amazon 英文文案待核对'
+    vi.mocked(api.retranslateProduct).mockImplementation(async (draft) => {
+      const translated = copy(draft)
+      translated.version++
+      translated.listing.english_title.value = 'Faithful English Product Title For Amazon'
+      delete translated.form_data._amazon_copy_error
+      return translated
+    })
+    await mountPage()
+    await wrapper.find('[data-label="平台类目 ID"] input').setValue('12345')
+    await wrapper.findAll('button').find((button) => button.text() === '补全英文文案')!.trigger('click')
+    await flushPromises()
+    expect(api.retranslateProduct).toHaveBeenCalledWith(expect.objectContaining({ category_id: expect.objectContaining({ value: '12345' }) }))
+    expect(wrapper.find<HTMLInputElement>('[data-label="平台类目 ID"] input').element.value).toBe('12345')
+    expect(api.runBatch).not.toHaveBeenCalled()
+  })
+
   it('retranslates the current edited Chinese draft and preserves it on translation failure', async () => {
     server.template_key = 'miaoshou-crossborder-v1'
     server.products[0].title.value = '中文商品标题'
@@ -286,6 +315,7 @@ describe('workspace navigation and import monitor', () => {
     expect(toggle.attributes('aria-expanded')).toBe('false')
     await toggle.trigger('click')
     expect(toggle.attributes('aria-expanded')).toBe('true')
+    await wrapper.findAll('.import-monitor-actions button').find((button) => button.text().includes('展开已结束'))!.trigger('click')
     expect(wrapper.findAll('.import-job')).toHaveLength(2)
     expect(wrapper.findAll('.import-job button[title="删除导入文件"]')).toHaveLength(2)
     await toggle.trigger('click')
@@ -301,6 +331,8 @@ describe('workspace navigation and import monitor', () => {
       importRecord('mismatch', 'completed', { vision: { same_subject: false } }),
     ])
     await mountPage()
+    expect(wrapper.findAll('.import-job')).toHaveLength(0)
+    await wrapper.find('.import-monitor-actions button').trigger('click')
     expect(wrapper.findAll('.import-job-title strong').map((node) => node.text())).toEqual([
       'working.png', 'failed.png', 'missing.png', 'mismatch.png',
     ])
@@ -316,6 +348,8 @@ describe('workspace navigation and import monitor', () => {
       importRecord('warning', 'completed', { vision: { warnings: ['主图分类置信度较低'] } }),
     ])
     await mountPage()
+    expect(wrapper.findAll('.import-job')).toHaveLength(0)
+    await wrapper.find('.import-monitor-actions button').trigger('click')
     expect(wrapper.findAll('.import-job-title strong').map((node) => node.text())).toEqual(['review.png', 'warning.png'])
     expect(wrapper.find('.import-monitor-summary').text()).toContain('2 项待核对 · 1 项已结束')
   })
@@ -324,11 +358,12 @@ describe('workspace navigation and import monitor', () => {
     vi.mocked(api.listImports).mockResolvedValue([importRecord('finished'), importRecord('working', 'parsing')])
     await mountPage()
     await wrapper.find('.import-monitor-actions button').trigger('click')
+    await wrapper.findAll('.import-monitor-actions button').find((button) => button.text().includes('展开已结束'))!.trigger('click')
     expect(wrapper.findAll('.import-job')).toHaveLength(2)
     queryClient.setQueryData(['imports', 'batch-1'], [importRecord('finished'), importRecord('working')])
     await flushPromises()
     expect(wrapper.findAll('.import-job')).toHaveLength(0)
-    expect(wrapper.find('.import-monitor-actions button').attributes('aria-expanded')).toBe('false')
+    expect(wrapper.findAll('.import-monitor-actions button')[1].attributes('aria-expanded')).toBe('false')
     expect(wrapper.findAll('button').find((button) => button.text() === '确认并运行')!.attributes('disabled')).toBeUndefined()
   })
 
@@ -336,13 +371,14 @@ describe('workspace navigation and import monitor', () => {
     vi.mocked(api.listImports).mockResolvedValue([importRecord('finished')])
     await mountPage()
     await wrapper.find('.import-monitor-actions button').trigger('click')
+    await wrapper.findAll('.import-monitor-actions button').find((button) => button.text().includes('展开已结束'))!.trigger('click')
     queryClient.setQueryData(['imports', 'batch-1'], [importRecord('finished')])
     await flushPromises()
     expect(wrapper.find('.import-job-title strong').text()).toBe('finished.png')
     queryClient.setQueryData(['imports', 'batch-1'], [importRecord('finished'), importRecord('new', 'pending')])
     await flushPromises()
     expect(wrapper.findAll('.import-job-title strong').map((node) => node.text())).toEqual(['new.png'])
-    expect(wrapper.find('.import-monitor-actions button').attributes('aria-expanded')).toBe('false')
+    expect(wrapper.findAll('.import-monitor-actions button')[1].attributes('aria-expanded')).toBe('false')
   })
 
   it('returns the form to the top only when switching products', async () => {

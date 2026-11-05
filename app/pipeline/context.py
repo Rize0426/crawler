@@ -156,7 +156,7 @@ def context_from_product(
     action_images: list[Path] = []
     action_facts: list[str] = []
     evidence = form_data.get("_processing_action_reference")
-    if template_key in {"douyin-miaoshou-v1", "miaoshou-crossborder-v1"} and isinstance(evidence, dict) and evidence.get("source") == "product_processing":
+    if template_key in {"douyin-miaoshou-v1", "miaoshou-crossborder-v1", "amazon-us-v1"} and isinstance(evidence, dict) and evidence.get("source") == "product_processing":
         sources = evidence.get("sources") or [evidence]
         originals_valid = isinstance(sources, list) and bool(sources)
         for action_source in sources if isinstance(sources, list) else []:

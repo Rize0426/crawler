@@ -26,6 +26,10 @@ from app.api import import_routes as routes
 from app.api import batch_workflow_routes as workflow_routes
 from app.generation.rate_limit import ImageGenerationCancelled
 from app.worker import actors
+from app.export.copy_adapter import adapt_listing_for_template
+from app.api import product_routes
+from app.api.schemas import ProductPatch
+from tests import test_web_contracts as contracts
 
 
 def extraction():
@@ -393,12 +397,121 @@ class ProductProcessingTests(TestCase):
                 self.assertEqual(record.error_code, "PRODUCT_PROCESSING_INTERRUPTED")
 
     def test_processing_route_rejects_other_templates_and_import_spoofing(self):
-        with patch.object(routes, "_owned_batch", return_value=SimpleNamespace(template_key="amazon-us-v1")):
+        with patch.object(routes, "_owned_batch", return_value=SimpleNamespace(template_key="unsupported-template")):
             with self.assertRaises(HTTPException) as caught:
                 routes.upload_product_processing(uuid4(), Mock(), "test", [], "single_product")
             self.assertEqual(caught.exception.status_code, 422)
         with self.assertRaises(HTTPException):
             routes.upload_import(uuid4(), Mock(), "test", [], "product_processing")
+
+    def test_amazon_processing_route_accepts_both_grouping_modes(self):
+        for mode in ("single_product", "per_image"):
+            with self.subTest(mode=mode), patch.object(routes, "_owned_batch", return_value=SimpleNamespace(
+                template_key="amazon-us-v1",
+            )), patch.object(routes, "_enqueue_uploads", return_value={"accepted": True}) as enqueue:
+                batch_id, db = uuid4(), Mock()
+                self.assertEqual(routes.upload_product_processing(batch_id, db, "test", [], mode), {"accepted": True})
+                enqueue.assert_called_once_with(batch_id, db, "test", [], "product_processing", mode)
+
+    def test_amazon_draft_uses_template_fields_without_miaoshou_pricing_or_invented_values(self):
+        facts = ProductExtraction.model_validate(semantic_extraction())
+        draft = build_draft(facts, template_key="amazon-us-v1")
+        self.assertEqual(draft.form_data["product_processing_profile"], "amazon-us-v1")
+        self.assertEqual(draft.title.value, facts.product_name)
+        self.assertEqual(draft.skus[0].spec_1.value, "color:" + facts.dominant_color)
+        self.assertEqual(draft.product_length.value, 75)
+        self.assertIn(facts.function, draft.form_data["description_zh"])
+        for value in (draft.category_id.value, draft.brand_id.value, draft.weight.value,
+                      draft.skus[0].price.value, draft.skus[0].stock.value):
+            self.assertIsNone(value)
+        self.assertNotIn("pricing", draft.form_data)
+        self.assertIsNone(draft.listing.english_title.value)
+
+    def test_amazon_copy_adapter_validates_translated_title_and_reports_service_failure(self):
+        draft = build_draft(ProductExtraction.model_validate(extraction()), template_key="amazon-us-v1")
+        _, audit = adapt_listing_for_template(draft, "amazon-us-v1", {})
+        self.assertFalse(audit["ok"])
+        self.assertIn("_amazon_copy_error", draft.form_data)
+        self.assertEqual(draft.form_data["title_zh"], extraction()["product_name"])
+        self.assertIsNone(draft.listing.english_title.value)
+
+        for title, valid in (("Too Short", False), ("3D Printed Dog Desk Ornament With Moving Front Paws", True)):
+            with self.subTest(title=title):
+                incoming = draft.model_copy(deep=True)
+                incoming.listing.english_title.value = title
+                with patch("app.export.copy_adapter.translate_missing_listing_fields", return_value=(
+                    incoming, {"ok": True, "requested_fields": ["title"], "remaining_fields": []},
+                )):
+                    translated, result = adapt_listing_for_template(incoming, "amazon-us-v1", {})
+                self.assertEqual(result["ok"], valid)
+                self.assertEqual("_amazon_copy_error" in translated.form_data, not valid)
+
+    def test_amazon_retranslation_saves_current_edits_and_preserves_server_processing_profile(self):
+        _, record, draft, db = contracts.BatchFormRunTests().make_state()
+        draft.form_data.update(product_processing_profile="amazon-us-v1", title_zh="桌面收纳盒")
+        record.draft = draft.model_dump(mode="json")
+        draft.form_data.pop("product_processing_profile")
+        draft.category_id.value = "12345"
+        draft.skus[0].price.value = 29.99
+        with patch("app.config.load_dotenv", return_value={}), patch.object(product_routes, "sync_product_children"), patch(
+            "app.export.copy_adapter.translate_missing_listing_fields",
+            side_effect=lambda value, *_args, **_kwargs: (value, {"ok": True, "requested_fields": [], "remaining_fields": []}),
+        ):
+            result = product_routes.retranslate_product(record.id, ProductPatch(version=1, draft=draft), db, "test-user")
+        self.assertTrue(db.committed)
+        self.assertEqual(result.version, 2)
+        self.assertEqual(result.category_id.value, "12345")
+        self.assertEqual(result.skus[0].price.value, 29.99)
+        self.assertEqual(result.form_data["product_processing_profile"], "amazon-us-v1")
+        self.assertEqual(result.form_data["_publication_copy_audit"]["template_key"], "amazon-us-v1")
+
+    def test_worker_routes_amazon_processing_to_english_adapter_and_exposes_review_issues(self):
+        with TemporaryDirectory() as directory:
+            record = SimpleNamespace(id=uuid4(), batch_id=uuid4(), status="parsing", summary={})
+            batch = SimpleNamespace(template_key="amazon-us-v1", status="draft", cancel_requested_at=None)
+            db = Mock()
+            db.get.return_value = batch
+            db.scalar.side_effect = [batch, record]
+            draft = build_draft(ProductExtraction.model_validate(semantic_extraction()), template_key="amazon-us-v1")
+            draft.form_data["_amazon_copy_error"] = "Amazon 英文文案待核对"
+            with patch("app.product_processing.prepare_product", return_value=draft) as prepare, patch.object(
+                actors, "load_dotenv", return_value={},
+            ), patch.object(actors, "adapt_listing_for_template", return_value=(draft, {"ok": False})) as adapt, patch.object(
+                actors, "_save_product", return_value=SimpleNamespace(id=draft.id),
+            ), patch.object(actors, "SessionLocal") as sessions:
+                sessions.return_value.__enter__.return_value.scalar.return_value = record
+                actors._prepare_uploaded_product_impl(db, record, Path(directory), "a" * 64)
+            self.assertEqual(prepare.call_args.kwargs["template_key"], "amazon-us-v1")
+            self.assertEqual(adapt.call_args.args[1], "amazon-us-v1")
+            self.assertEqual(record.status, "completed")
+            self.assertIn("Amazon 英文文案待核对", record.summary["vision"]["warnings"])
+            self.assertIn("类目 ID", record.summary["missing_fields"])
+            db.commit.assert_called_once()
+
+    def test_amazon_preparation_keeps_profile_and_reuses_checkpoints(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = root / "original.jpg"
+            Image.new("RGB", (500, 500), "white").save(original)
+
+            def generate(_config, _prompt, output, _reference, **kwargs):
+                Image.new("RGB", (480, 480), "white").save(output)
+                return {"ok": True}
+
+            with patch("app.product_processing.extract_product", return_value={"facts": semantic_extraction()}) as extract, patch(
+                "app.product_processing.generate_product_main_image", side_effect=generate,
+            ) as generation:
+                first = prepare_product([original], root / "prepared", {}, template_key="amazon-us-v1")
+                second = prepare_product([original], root / "prepared", {}, template_key="amazon-us-v1")
+            self.assertEqual(first.id, second.id)
+            self.assertEqual(second.form_data["product_processing_profile"], "amazon-us-v1")
+            self.assertEqual(second.assets[0].role, AssetRole.MAIN)
+            self.assertEqual(len(second.assets), 2)
+            context = context_from_product(second, root / "pipeline", template_key="amazon-us-v1", product_source="amazon")
+            self.assertEqual(len(context.action_reference_images), 1)
+            self.assertIn("前爪随之转动", context.action_reference_facts)
+            extract.assert_called_once()
+            generation.assert_called_once()
 
     def test_upload_modes_create_separate_tasks_and_reserve_capacity(self):
         with TemporaryDirectory() as directory:

@@ -321,12 +321,15 @@ def _prepare_uploaded_product_impl(db, record: ImportRecord, source: Path, conte
             progress_db.commit()
 
     paths = sorted(path for path in source.iterdir() if path.is_file())
-    draft = prepare_product(paths, source / "prepared", load_dotenv(ROOT / ".env"), progress, cancelled)
-    if batch.template_key == "miaoshou-crossborder-v1":
+    config = load_dotenv(ROOT / ".env")
+    draft = prepare_product(paths, source / "prepared", config, progress, cancelled, template_key=batch.template_key)
+    if batch.template_key in {"miaoshou-crossborder-v1", "amazon-us-v1"}:
         draft.batch_id = record.batch_id
-        progress("翻译并校验跨境英文文案")
-        draft, copy_audit = adapt_listing_for_template(draft, batch.template_key, load_dotenv(ROOT / ".env"))
+        progress("翻译并校验 Amazon 英文文案" if batch.template_key == "amazon-us-v1" else "翻译并校验跨境英文文案")
+        draft, copy_audit = adapt_listing_for_template(draft, batch.template_key, config)
         draft.form_data["_publication_copy_audit"] = copy_audit
+        if batch.template_key == "amazon-us-v1" and draft.listing.english_title.value:
+            draft.title = draft.listing.english_title.model_copy(deep=True)
     batch = db.scalar(select(BatchRecord).where(BatchRecord.id == record.batch_id)
                       .with_for_update().execution_options(populate_existing=True))
     if batch is None or _batch_cancelled(batch) or batch.status in {"queued", "running"}:
@@ -346,6 +349,12 @@ def _prepare_uploaded_product_impl(db, record: ImportRecord, source: Path, conte
         "missing_fields": [name for name, value in required.items() if value in (None, "")],
         "requires_review": True,
     }
+    extraction_issues = draft.form_data.get("_processing_extraction", {}).get("review_issues", [])
+    warnings = [str(issue["reason"]) for issue in extraction_issues if isinstance(issue, dict) and issue.get("reason")]
+    if draft.form_data.get("_amazon_copy_error"):
+        warnings.append(draft.form_data["_amazon_copy_error"])
+    if warnings:
+        record.summary = {**record.summary, "vision": {"warnings": warnings}}
     record.status = "completed"
     record.error_code = record.error_message = None
     db.commit()

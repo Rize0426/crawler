@@ -7,6 +7,13 @@ const workspaceSource = readFileSync(new URL('./BatchWorkspaceView.vue', import.
 const styles = readFileSync(new URL('../styles.css', import.meta.url), 'utf8')
 
 describe('批次口径', () => {
+  it('新任务固定使用亚马逊源，历史批次保留原来源', () => {
+    expect(listSource).toContain("const productSource = 'amazon' as const")
+    expect(listSource).toContain('product_source: productSource,')
+    expect(listSource).not.toContain("{ label: '淘宝源', value: 'taobao' }")
+    expect(listSource).toContain('class="fixed-product-source"')
+    expect(listSource).toContain("taobao: '淘宝源'")
+  })
   it('分别统计商品数与 SKU 行数', () => {
     const batches = [{ product_count: 3, sku_count: 4 }, { product_count: 1, sku_count: 2 }]
     expect(batches.reduce((sum, item) => sum + item.product_count, 0)).toBe(4)

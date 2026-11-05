@@ -150,7 +150,7 @@ def patch_product(product_id: UUID, payload: ProductPatch, db: Db, user_id: User
 
 @router.post("/products/{product_id}/retranslate", response_model=ProductDraft)
 def retranslate_product(product_id: UUID, payload: ProductPatch, db: Db, user_id: User) -> ProductDraft:
-    """Retry cross-border English copy only, preserving Chinese fields on failure."""
+    """Retry template English copy, preserving source fields on failure."""
 
     return _save_product_patch(product_id, payload, db, user_id, force_translation=True)
 
@@ -165,8 +165,8 @@ def _save_product_patch(
     draft.id, draft.batch_id = record.id, record.batch_id
     if force_translation:
         batch = _owned_batch(db, record.batch_id, user_id)
-        if batch.template_key != "miaoshou-crossborder-v1":
-            raise HTTPException(status_code=422, detail="当前模板不支持跨境英文重译")
+        if batch.template_key not in {"miaoshou-crossborder-v1", "amazon-us-v1"}:
+            raise HTTPException(status_code=422, detail="当前模板不支持英文重译")
         draft.form_data["publication_template"] = batch.template_key
     # Source provenance and action evidence are server-owned, never form-editable.
     action_reference = record.draft.get("form_data", {}).get("_processing_action_reference")
@@ -174,11 +174,12 @@ def _save_product_patch(
     if action_reference:
         draft.form_data["_processing_action_reference"] = action_reference
     # A client cannot disable automatic pricing by removing the processing marker.
-    if record.draft.get("form_data", {}).get("product_processing_profile") == "miaoshou-v1":
-        draft.form_data["product_processing_profile"] = "miaoshou-v1"
+    stored_profile = record.draft.get("form_data", {}).get("product_processing_profile")
+    if stored_profile in {"miaoshou-v1", "amazon-us-v1"}:
+        draft.form_data["product_processing_profile"] = stored_profile
     if record.draft.get("form_data", {}).get("publication_template") == "miaoshou-crossborder-v1":
         draft.form_data["publication_template"] = "miaoshou-crossborder-v1"
-    for name in ("_crossborder_source_copy", "_crossborder_copy", "_publication_copy_audit", "_crossborder_copy_error"):
+    for name in ("_crossborder_source_copy", "_crossborder_copy", "_publication_copy_audit", "_crossborder_copy_error", "_amazon_copy_error"):
         draft.form_data.pop(name, None)
         if name in record.draft.get("form_data", {}):
             draft.form_data[name] = record.draft["form_data"][name]
@@ -190,6 +191,13 @@ def _save_product_patch(
             from app.paths import ROOT
 
             draft, audit = adapt_crossborder_copy(draft, load_dotenv(ROOT / ".env"), force=force_translation)
+            draft.form_data["_publication_copy_audit"] = audit
+        elif force_translation:
+            from app.config import load_dotenv
+            from app.export.copy_adapter import adapt_listing_for_template
+            from app.paths import ROOT
+
+            draft, audit = adapt_listing_for_template(draft, "amazon-us-v1", load_dotenv(ROOT / ".env"))
             draft.form_data["_publication_copy_audit"] = audit
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error

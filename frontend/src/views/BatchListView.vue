@@ -28,7 +28,7 @@ const router = useRouter()
 const queryClient = useQueryClient()
 const dialogVisible = ref(false)
 const batchName = ref('')
-const productSource = ref<'amazon' | 'taobao'>('amazon')
+const productSource = 'amazon' as const
 const imageTextLanguage = ref<'zh-CN' | 'en'>('en')
 const templateKey = ref('amazon-us-v1')
 watch(templateKey, (key) => {
@@ -39,7 +39,7 @@ const batches = useQuery({ queryKey: ['batches'], queryFn: api.listBatches })
 const templates = useQuery({ queryKey: ['platform-templates'], queryFn: api.listPlatformTemplates })
 const createBatch = useMutation({
   mutationFn: () => api.createBatch({
-    name: batchName.value.trim(), product_source: productSource.value,
+    name: batchName.value.trim(), product_source: productSource,
     image_text_language: imageTextLanguage.value, template_key: templateKey.value,
   }),
   onSuccess: async (batch) => {
@@ -141,7 +141,7 @@ const templateWidth = computed(() => textColumnWidth(
         <el-alert v-if="createBatch.isError.value" :title="createBatch.error.value?.message ?? '批次创建失败'" type="error" show-icon :closable="false" />
         <el-form-item label="批次名称" required><el-input v-model="batchName" autofocus maxlength="120" placeholder="例如：秋冬家居 · 第一期" /></el-form-item>
         <el-form-item label="商品数据源" required>
-          <el-segmented v-model="productSource" :options="[{ label: '淘宝源', value: 'taobao' }, { label: '亚马逊源', value: 'amazon' }]" />
+          <div class="fixed-product-source"><Package :size="16" />亚马逊源</div>
         </el-form-item>
         <el-form-item label="生成图片文案" required>
           <el-segmented v-model="imageTextLanguage" :disabled="templateKey !== 'amazon-us-v1'" :options="[{ label: '中文', value: 'zh-CN' }, { label: 'English', value: 'en' }]" />

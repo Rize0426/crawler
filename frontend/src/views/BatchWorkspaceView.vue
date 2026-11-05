@@ -39,6 +39,7 @@ import { confirmMissingMainImageFields } from '../utils/mainImageFields'
 import { productExecutionInfo, productStageLabel } from '../utils/pipelineProgress'
 import PageHeader from '../components/PageHeader.vue'
 import StatusBadge from '../components/StatusBadge.vue'
+import WorkspaceHelp from '../components/WorkspaceHelp.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -49,6 +50,7 @@ const localDraft = ref<ProductDraft | null>(null)
 const uploadFiles = ref<File[]>([])
 const uploadDialog = ref(false)
 const showFinishedImports = ref(false)
+const importDetailsOpen = ref(false)
 const editorRef = ref<HTMLElement | null>(null)
 const processingDialog = ref(false)
 const processingMode = ref<'single_product' | 'per_image'>('single_product')
@@ -148,7 +150,7 @@ const importJobs = useQuery({
   queryKey: computed(() => ['imports', batchId.value]),
   queryFn: () => api.listImports(batchId.value),
   enabled: hasBatchId,
-  refetchInterval: (query) => (query.state.data as ImportRecord[] | undefined)?.some((item) => ['pending', 'parsing'].includes(item.status)) ? 2500 : false,
+  refetchInterval: (query) => (query.state.data as ImportRecord[] | undefined)?.some((item) => ['pending', 'parsing', 'waiting_rate_limit'].includes(item.status)) ? 2500 : false,
 })
 const products = computed(() => batch.data.value?.products ?? [])
 const selectedTemplate = computed(() => (templates.data.value ?? []).find(
@@ -280,6 +282,7 @@ const crossborderCategory = computed({
   },
 })
 const crossborderCopyError = computed(() => String(localDraft.value?.form_data._crossborder_copy_error ?? ''))
+const amazonCopyError = computed(() => String(localDraft.value?.form_data._amazon_copy_error ?? ''))
 const generatedProducts = computed<GeneratedImageProduct[]>(() => generatedImages.data.value?.products ?? [])
 const canRefreshExport = computed(() => (
   (isMiaoshouForm.value || isAmazonForm.value)
@@ -479,6 +482,7 @@ watch(batchId, () => {
   store.selectedProductId = ''
   store.activeTab = 'review'
   showFinishedImports.value = false
+  importDetailsOpen.value = false
   expandedResultProducts.value = []
   initializedResultBatchId.value = ''
 }, { immediate: true })
@@ -547,7 +551,7 @@ async function retranslateCopy() {
     await Promise.all(['batch', 'artifacts', 'blockers'].map((key) => (
       queryClient.invalidateQueries({ queryKey: [key, requestedBatchId] })
     )))
-    if (product.form_data._crossborder_copy_error) {
+    if (product.form_data._crossborder_copy_error || product.form_data._amazon_copy_error) {
       ElMessage.warning('翻译未通过，已保留当前文案，可再次重试')
     } else {
       ElMessage.success('英文文案已更新')
@@ -1115,13 +1119,23 @@ onBeforeUnmount(() => {
     <PageHeader :title="batch.data.value?.name ?? '批次'" compact>
       <template #leading><el-button :icon="ArrowLeft" circle title="返回批次列表" aria-label="返回批次列表" @click="router.push('/')" /></template>
       <template #description><p class="batch-metadata"><span>{{ products.length }} 个商品 / {{ batch.data.value?.sku_count ?? 0 }} 个 SKU</span><span>{{ batch.data.value?.product_source === 'taobao' ? '淘宝源' : '亚马逊源' }}</span><span>图片文案 {{ batch.data.value?.image_text_language === 'zh-CN' ? '中文' : 'English' }}</span><span>{{ templateLabel }}</span></p></template>
-      <el-button :icon="Upload" @click="uploadDialog = true">导入文件</el-button>
-      <el-button :icon="Plus" :disabled="editingLocked || !isMiaoshouForm" @click="processingDialog = true">商品处理</el-button>
-      <el-button :icon="Save" :loading="save.isPending.value" :disabled="!localDraft || editingLocked" @click="save.mutate()">保存草稿</el-button>
-      <el-tooltip :content="runDisabledReason" :disabled="!runDisabledReason" placement="bottom">
-        <span><el-button type="primary" :icon="Play" :loading="runPending" :disabled="!products.length || executionActive || assetPending || translationPending || save.isPending.value || importsBlockRun" @click="confirmAndRun">确认并运行</el-button></span>
-      </el-tooltip>
+      <WorkspaceHelp :amazon="isAmazonForm" @start="store.activeTab = 'review'" />
     </PageHeader>
+
+    <nav class="workspace-actions" aria-label="商品生产操作步骤">
+      <section class="workspace-action-group" aria-labelledby="prepare-heading">
+        <div class="workspace-step-label"><span>1</span><strong id="prepare-heading">准备商品</strong><small>按资料类型二选一</small></div>
+        <div class="workspace-action-buttons"><el-button id="workspace-import" :icon="Upload" :disabled="editingLocked" @click="uploadDialog = true">导入文件</el-button><el-button id="workspace-process" :icon="Plus" :disabled="editingLocked || !(isMiaoshouForm || isAmazonForm)" @click="processingDialog = true">商品处理</el-button></div>
+      </section>
+      <section class="workspace-action-group" aria-labelledby="review-heading">
+        <div class="workspace-step-label"><span>2</span><strong id="review-heading">核对并保存</strong><small>保存当前商品，不启动任务</small></div>
+        <div class="workspace-action-buttons"><el-button id="workspace-save" :icon="Save" :loading="save.isPending.value" :disabled="!localDraft || editingLocked" @click="save.mutate()">保存草稿</el-button></div>
+      </section>
+      <section class="workspace-action-group" aria-labelledby="run-heading">
+        <div class="workspace-step-label"><span>3</span><strong id="run-heading">运行与交付</strong><small>{{ runDisabledReason || '整批校验后启动，结果中心下载' }}</small></div>
+        <div class="workspace-action-buttons"><el-tooltip :content="runDisabledReason" :disabled="!runDisabledReason" placement="bottom"><span><el-button id="workspace-run" type="primary" :icon="Play" :loading="runPending" :disabled="!products.length || executionActive || assetPending || translationPending || save.isPending.value || importsBlockRun" @click="confirmAndRun">确认并运行</el-button></span></el-tooltip></div>
+      </section>
+    </nav>
 
     <el-alert v-if="batch.isError.value" title="批次加载失败" :description="batch.error.value?.message" type="error" show-icon :closable="false" />
 
@@ -1131,14 +1145,15 @@ onBeforeUnmount(() => {
           <el-alert v-if="validationIssues.length" :title="`还有 ${validationIssues.length} 个运行阻塞项`" type="warning" show-icon @close="validationIssues = []">
             <template #default><div class="validation-list"><span v-for="issue in validationIssues" :key="`${issue.field}-${issue.message}`">{{ issue.message }}</span></div></template>
           </el-alert>
-          <section v-if="importJobs.data.value?.length" class="import-monitor" :class="{ 'is-collapsed': !visibleImports.length }">
+          <section v-if="importJobs.data.value?.length" class="import-monitor" :class="{ 'is-collapsed': !importDetailsOpen }">
             <div class="section-heading import-monitor-heading">
-              <div class="import-monitor-summary"><h2>文件解析</h2><p role="status">{{ importSummary }}</p></div>
+              <div class="import-monitor-summary"><h2>文件解析</h2><p role="status" :title="importSummary">{{ importSummary }}</p></div>
               <div class="import-monitor-actions">
-                <el-button v-if="finishedImports.length" text size="small" :icon="showFinishedImports ? ChevronUp : ChevronDown" :aria-expanded="showFinishedImports" aria-controls="finished-import-jobs" @click="showFinishedImports = !showFinishedImports">{{ showFinishedImports ? '收起已结束' : `展开已结束 ${finishedImports.length} 项` }}</el-button>
+                <el-button text size="small" :icon="importDetailsOpen ? ChevronUp : ChevronDown" :aria-expanded="importDetailsOpen" aria-controls="finished-import-jobs" @click="importDetailsOpen = !importDetailsOpen">{{ importDetailsOpen ? '收起详情' : '查看详情' }}</el-button>
+                <el-button v-if="importDetailsOpen && finishedImports.length" text size="small" :icon="showFinishedImports ? ChevronUp : ChevronDown" :aria-expanded="showFinishedImports" aria-controls="finished-import-jobs" @click="showFinishedImports = !showFinishedImports">{{ showFinishedImports ? '收起已结束' : `展开已结束 ${finishedImports.length} 项` }}</el-button>
               </div>
             </div>
-            <div v-show="visibleImports.length" id="finished-import-jobs" class="import-job-list">
+            <div v-if="importDetailsOpen" v-show="visibleImports.length" id="finished-import-jobs" class="import-job-list">
               <article v-for="job in visibleImports" :key="job.id" class="import-job" :class="`is-${job.status}`">
                 <component :is="job.status === 'failed' ? AlertCircle : job.status === 'completed' ? FileCheck2 : LoaderCircle" :size="20" :class="{ spinning: ['pending', 'parsing'].includes(job.status) }" />
                 <div class="import-job-main">
@@ -1197,7 +1212,8 @@ onBeforeUnmount(() => {
             </section>
 
             <section v-else class="form-section">
-              <h2>基础信息</h2>
+              <div class="section-heading product-form-heading"><h2>基础信息</h2><el-button v-if="isAmazonForm" :icon="RotateCcw" :loading="translationPending" :disabled="editingLocked || save.isPending.value" @click="retranslateCopy">补全英文文案</el-button></div>
+              <el-alert v-if="isAmazonForm && amazonCopyError" :title="amazonCopyError" type="warning" show-icon :closable="false" />
               <el-form label-position="top" class="form-grid" :disabled="editingLocked">
                 <el-form-item label="商品标题" required><el-input v-model="localDraft.title.value" minlength="30" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.title)" /><small class="field-source">30-150 characters, English only · {{ sourceLabel[localDraft.title.source] }}</small></el-form-item>
                 <el-form-item label="SPU（商品组编码）" required><el-input v-model="localDraft.spu.value" @update:model-value="markManual(localDraft.spu)" /></el-form-item>
@@ -1389,6 +1405,7 @@ onBeforeUnmount(() => {
     </el-tabs>
 
     <el-dialog v-model="processingDialog" title="商品处理" width="620px" :close-on-click-modal="!processProducts.isPending.value" :close-on-press-escape="!processProducts.isPending.value" :show-close="!processProducts.isPending.value" @close="clearProcessingSelection">
+      <p class="processing-template-note">{{ isAmazonForm ? '识别商品图片，生成白底主图并回填 Amazon 英文 Listing、尺寸与 SKU 规格。类目 ID、品牌 ID、重量、售价和库存请核对后补充；无法确认的信息不自动编造。' : '从图片识别商品事实，生成白底主图并回填当前妙手模板；处理完成后请核对表单再运行。' }}</p>
       <el-form label-position="top">
         <el-form-item label="图片分组">
           <el-radio-group v-model="processingMode">

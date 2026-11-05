@@ -22,12 +22,12 @@ describe('单图生图结果区', () => {
   })
 
   it('商品来源和图片文案语言互相独立并提供三项可选商品文案', () => {
-    expect(source).toContain("const productSource = ref<'amazon' | 'taobao'>('amazon')")
+    expect(source).toContain("const productSource = ref<'amazon'>('amazon')")
     expect(source).toContain('imageTextLanguage: imageTextLanguage.value')
     expect(source).not.toContain("productSource.value === 'taobao' ? 'zh-CN' : imageTextLanguage.value")
     expect(source).not.toContain('v-if="productSource === \'amazon\'"')
-    expect(source).toContain("{ label: '淘宝源', value: 'taobao' }")
-    expect(source).toContain("{ label: '亚马逊源', value: 'amazon' }")
+    expect(source).not.toContain("{ label: '淘宝源', value: 'taobao' }")
+    expect(source).toContain('class="fixed-product-source">亚马逊源')
     expect(source).toContain('v-model="productTitle"')
     expect(source).toContain('v-model="productName"')
     expect(source).toContain('v-model="productInfo"')

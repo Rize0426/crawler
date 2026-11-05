@@ -20,7 +20,7 @@ import StatusBadge from '../components/StatusBadge.vue'
 
 const selectedFile = ref<File | null>(null)
 const localPreview = ref('')
-const productSource = ref<'amazon' | 'taobao'>('amazon')
+const productSource = ref<'amazon'>('amazon')
 const imageTextLanguage = ref<'zh-CN' | 'en'>('en')
 const productTitle = ref('')
 const productName = ref('')
@@ -197,7 +197,7 @@ onBeforeUnmount(() => {
       </section>
       <aside class="generation-controls">
         <div class="studio-section-heading"><h2><SlidersHorizontal :size="17" />生成设置</h2></div>
-        <div class="control-group"><label>商品来源</label><el-segmented v-model="productSource" aria-label="商品来源" :options="[{ label: '淘宝源', value: 'taobao' }, { label: '亚马逊源', value: 'amazon' }]" /></div>
+        <div class="control-group"><label>商品来源</label><div class="fixed-product-source">亚马逊源</div></div>
         <div class="control-group"><label>图片文案语言</label><el-segmented v-model="imageTextLanguage" aria-label="图片文案语言" :options="[{ label: '中文', value: 'zh-CN' }, { label: 'English', value: 'en' }]" /></div>
         <div class="control-group"><label for="single-product-title">商品标题</label><el-input id="single-product-title" v-model="productTitle" maxlength="200" /></div>
         <div class="control-group"><label for="single-product-name">商品名称</label><el-input id="single-product-name" v-model="productName" maxlength="200" /></div>

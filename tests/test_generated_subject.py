@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from app.domain.contracts import AssetRole, InputAsset, ProductDraft, StepStatus
+from app.domain.contracts import AssetRole, ImageTextLanguage, InputAsset, ProductDraft, StepStatus
 from app.pipeline.context import context_from_product
 from app.pipeline.stages import generate_images
 from app.vision.generated_subject import (
@@ -19,6 +19,26 @@ from app.vision.generated_subject import (
 
 
 class GeneratedSubjectReviewTests(unittest.TestCase):
+    def test_amazon_english_four_slot_prompts_keep_identity_and_language_guards(self):
+        from app.generation.profiles import image_profile
+
+        profile = image_profile("amazon-us-v1", "en")
+        self.assertEqual(profile.expected_count, 4)
+        self.assertEqual({item.slot for item in profile.slots}, set(DETAIL_SUBJECT_SLOTS))
+        for slot in DETAIL_SUBJECT_SLOTS:
+            with self.subTest(slot=slot), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                context, _main, references = self._context(root, slot=slot, language=ImageTextLanguage.EN)
+                with patch("app.config.load_dotenv", return_value={}), patch(
+                    "app.vision.reference_service.ensure_generation_references", side_effect=self._reference_selector(references),
+                ), patch("app.generation.images.generate_detail_image", return_value={"ok": True}) as generation:
+                    result = generate_images(context)
+                self.assertEqual(result.status, StepStatus.SUCCEEDED)
+                prompt = generation.call_args.args[1]
+                self.assertIn("可见文案必须使用英文", prompt)
+                self.assertIn("@图片1 是唯一商品身份来源", prompt)
+                self.assertIn("不得复制、替换或融合其中的商品", prompt)
+
     def test_action_reference_enters_only_03_and_retains_roles_on_retry(self):
         for slot in ("01_lifestyle_atmosphere", "02_detail_closeup", "03_features_function", "04_dimensions_specs"):
             for retry in (False, True):
@@ -89,6 +109,7 @@ class GeneratedSubjectReviewTests(unittest.TestCase):
     def _context(
         self, root: Path, *, slot: str = "03_features_function", force: bool = False,
         subject_retry_strategy: bool = False,
+        language: ImageTextLanguage = ImageTextLanguage.ZH_CN,
     ):
         main = root / "main.jpg"
         references = [root / "reference-a.jpg", root / "reference-b.jpg"]
@@ -109,7 +130,7 @@ class GeneratedSubjectReviewTests(unittest.TestCase):
             ],
         ])
         context = context_from_product(
-            product, root / "output", template_key="amazon-us-v1", image_text_language="zh-CN",
+            product, root / "output", template_key="amazon-us-v1", image_text_language=language,
             requested_image_slot=slot, force_image_generation=force,
             subject_retry_strategy=subject_retry_strategy, image_task_attempt=2,
         )

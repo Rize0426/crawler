@@ -121,7 +121,7 @@ class ProductPricingTests(TestCase):
 
     def test_save_rejects_invalid_dimensions_even_if_marker_removed(self):
         stored = processing_draft()
-        record = SimpleNamespace(id=stored.id, draft=stored.model_dump(mode="json"))
+        record = SimpleNamespace(id=stored.id, batch_id=stored.batch_id, draft=stored.model_dump(mode="json"))
         draft = stored.model_copy(deep=True)
         draft.form_data.clear()
         draft.product_length.value = 0

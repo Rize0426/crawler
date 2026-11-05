@@ -148,4 +148,18 @@ def adapt_listing_for_template(
     audit["translation"] = translation
     audit["ok"] = bool(translation.get("ok")) or not translation.get("requested_fields")
     audit["remaining_fields"] = translation.get("remaining_fields", [])
+    if draft.form_data.get("product_processing_profile") == "amazon-us-v1":
+        from app.api.validation import validate_product
+
+        copy_issues = [issue for issue in validate_product(draft, template_key)
+                       if issue.field and issue.field.startswith("listing.")]
+        audit["validation_issues"] = [issue.model_dump(mode="json") for issue in copy_issues]
+        audit["ok"] = audit["ok"] and not copy_issues
+        if audit["ok"]:
+            draft.form_data.pop("_amazon_copy_error", None)
+        else:
+            draft.form_data["_amazon_copy_error"] = "Amazon 英文文案待核对：" + (
+                "；".join(issue.message for issue in copy_issues)
+                or "部分原文未成功转换为英文，请检查服务配置后重试或手工补充"
+            )
     return draft, audit

@@ -196,6 +196,39 @@ button:disabled { cursor: not-allowed; }
 .review-overview { flex: 0 1 auto; min-height: 0; max-height: 38%; overflow-y: auto; }
 .review-overview > .el-alert + .el-alert, .review-overview > .el-alert + .import-monitor { margin-top: 8px; }
 .review-overview > .el-alert { margin-bottom: 0; }
+.review-overview:has(.import-monitor.is-collapsed):not(:has(> .el-alert)) { flex-shrink: 0; max-height: none; overflow: visible; }
+.fixed-product-source { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 36px; padding: 6px 12px; color: var(--text-primary); border: 1px solid var(--border); border-radius: 5px; background: var(--surface-subtle); }
+.workspace-help { display: flex; flex-wrap: wrap; gap: 8px; }
+.workspace-help .el-button + .el-button { margin-left: 0; }
+.workspace-help-content { max-height: 60vh; overflow-y: auto; }
+.workspace-help-content section { padding: 12px 0; border-bottom: 1px solid var(--border-subtle); }
+.workspace-help-content h3 { margin: 0 0 6px; font-size: 15px; }
+.workspace-help-content p, .processing-template-note { margin: 0 0 10px; color: var(--text-secondary); line-height: 1.7; }
+.workspace-actions { display: grid; flex-shrink: 0; grid-template-columns: 1.2fr 1fr 1.2fr; margin-bottom: 8px; padding: 10px 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); background: var(--surface); }
+.workspace-action-group { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 0 16px; border-right: 1px solid var(--border); }
+.workspace-action-group > .workspace-step-label { flex: 1; }
+.workspace-action-group:last-child { border-right: 0; }
+.workspace-step-label { display: grid; min-width: 0; grid-template-columns: 22px minmax(0, 1fr); align-items: center; column-gap: 8px; }
+.workspace-step-label > span { display: grid; grid-row: span 2; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--brand-soft); color: var(--brand); font-size: 12px; }
+.workspace-step-label strong { font-size: 13px; font-weight: 600; white-space: nowrap; }
+.workspace-step-label small { color: var(--text-secondary); font-size: 12px; overflow-wrap: anywhere; }
+.workspace-action-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+.workspace-action-buttons .el-button + .el-button { margin-left: 0; }
+.workspace-actions .el-button { height: 32px; padding: 6px 12px; }
+@media (max-width: 1000px) {
+  .workspace-action-group { align-content: start; padding: 0 10px; }
+  .workspace-step-label small { display: none; }
+}
+@media (max-width: 600px) {
+  .workspace-actions { grid-template-columns: 1fr; padding: 4px 10px; }
+  .workspace-action-group { flex-wrap: nowrap; min-height: 38px; padding: 4px 0; border-right: 0; border-bottom: 1px solid var(--border-subtle); }
+  .workspace-action-group:last-child { border-bottom: 0; }
+  .workspace-step-label { column-gap: 6px; }
+  .workspace-action-buttons { flex-wrap: nowrap; }
+  .workspace-actions .el-button { padding: 4px 8px; font-size: 12px; }
+  .workspace-help { width: 100%; }
+  .workspace-help .el-button { flex: 1; }
+}
 .review-layout { display: grid; flex: 1; min-height: 0; grid-template-columns: 232px minmax(0, 1fr); gap: 12px; align-items: stretch; overflow: hidden; }
 .product-list { display: flex; min-height: 0; flex-direction: column; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius); background: white; }
 .product-list > .list-title { flex-shrink: 0; }
@@ -477,7 +510,7 @@ button:disabled { cursor: not-allowed; }
   .workspace-page .page-header h1 { overflow: hidden; font-size: 20px; text-overflow: ellipsis; white-space: nowrap; }
   .workspace-page .title-row { width: 100%; }
   .workspace-page .page-header p { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; margin-top: 4px; font-size: 13px; }
-  .workspace-page .header-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+  .workspace-page .header-actions { display: flex; gap: 6px; }
   .workspace-page .header-actions > span, .workspace-page .header-actions .el-button { width: 100%; }
   .app-shell:has(.workspace-page) .workspace-bar { min-height: 36px; flex-basis: 36px; }
   .workspace-tabs > .el-tabs__header { margin-bottom: 10px; }
@@ -487,6 +520,11 @@ button:disabled { cursor: not-allowed; }
   .product-list-scroll > .product-item { padding: 8px 10px; }
   .import-monitor-summary, .import-monitor-actions { gap: 4px 8px; }
   .import-monitor-heading { gap: 4px 8px; }
+  .import-monitor.is-collapsed .import-monitor-heading { flex-wrap: nowrap; }
+  .import-monitor.is-collapsed .import-monitor-summary { flex: 1; flex-wrap: nowrap; min-width: 0; }
+  .import-monitor.is-collapsed .import-monitor-summary h2 { flex-shrink: 0; }
+  .import-monitor.is-collapsed .import-monitor-summary p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .import-monitor.is-collapsed .import-monitor-actions { flex-shrink: 0; }
   .import-monitor-actions .el-button { padding: 2px 0; }
   .product-form-heading { gap: 8px; }
   .product-form-heading > .el-button { min-height: 30px; height: 30px; }
@@ -500,6 +538,12 @@ button:disabled { cursor: not-allowed; }
 @media (max-width: 600px) and (max-height: 650px) {
   .workspace-page { padding-top: 8px; }
   .workspace-page .page-header { margin-bottom: 6px; gap: 6px; }
+  .workspace-page > .page-header { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+  .workspace-page .title-row, .workspace-page .title-row > div { min-width: 0; }
+  .workspace-page .page-header .batch-metadata { display: none; }
+  .workspace-page .header-actions, .workspace-page .workspace-help { width: auto; }
+  .workspace-page .workspace-help .el-button { flex: none; width: 32px; padding: 6px; }
+  .workspace-help .workspace-help-label { display: none; }
   .workspace-page .page-header p { -webkit-line-clamp: 1; }
   .workspace-page .header-actions .el-button { min-height: 32px; height: 32px; }
   .workspace-page .el-tabs__item { height: 36px; }

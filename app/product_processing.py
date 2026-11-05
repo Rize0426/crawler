@@ -30,7 +30,10 @@ from app.vision.contracts import VisionRateLimited
 from app.vision.rate_limit import vision_request_slot
 
 PROCESSING_KIND = "product_processing"
-PROCESSING_PROFILES = {"douyin-miaoshou-v1": "miaoshou-v1", "miaoshou-crossborder-v1": "miaoshou-v1"}
+PROCESSING_PROFILES = {
+    "douyin-miaoshou-v1": "miaoshou-v1", "miaoshou-crossborder-v1": "miaoshou-v1",
+    "amazon-us-v1": "amazon-us-v1",
+}
 EXTRACTION_VERSION = "semantic-evidence-v4"
 SEMANTIC_PROFILES = {"semantic-evidence-v3", EXTRACTION_VERSION}
 EVIDENCE_CONFIDENCE = .75
@@ -802,8 +805,12 @@ def size_price(dimensions_mm: tuple[float | None, ...]) -> float | None:
     return float(pricing.final_price) if pricing else None
 
 
-def build_draft(facts: ProductExtraction, draft: ProductDraft | None = None) -> ProductDraft:
+def build_draft(
+    facts: ProductExtraction, draft: ProductDraft | None = None, *, template_key: str = "douyin-miaoshou-v1",
+) -> ProductDraft:
     """Only fill blank fields; IDs are generated once and checkpointed before image generation."""
+    profile = PROCESSING_PROFILES[template_key]
+    amazon = template_key == "amazon-us-v1"
     draft = draft or ProductDraft()
     from app.domain.main_image import fill_component_colors, fill_main_image_fields
 
@@ -813,7 +820,7 @@ def build_draft(facts: ProductExtraction, draft: ProductDraft | None = None) -> 
         return target
 
     bare_name = re.sub(r"3\s*d\s*打印", "", facts.product_name.strip(), flags=re.I).strip()
-    name = "3D打印" + bare_name if bare_name else ""
+    name = facts.product_name.strip() if amazon else "3D打印" + bare_name if bare_name else ""
     draft.spu = fill(draft.spu, "SPU-" + uuid4().hex[:20].upper())
     draft.title = fill(draft.title, name)
     fill_main_image_fields(draft, {"product_name": facts.product_name}, source=FieldSource.VISION, source_file=PROCESSING_KIND)
@@ -831,8 +838,18 @@ def build_draft(facts: ProductExtraction, draft: ProductDraft | None = None) -> 
         "title_zh": name, "product_name": facts.product_name.strip(),
         "attributes": "\n".join(attributes),
         "dimension_details": facts.dimension_evidence,
-        "product_processing_profile": "miaoshou-v1",
+        "product_processing_profile": profile,
     }
+    if amazon:
+        # Evidence is source copy, not approved English publication data.
+        details = facts.selected_feature_copy() if facts.extraction_profile in SEMANTIC_PROFILES else []
+        source_facts = [text for text in [*details, facts.function] if text.strip()]
+        defaults.update({
+            "publication_template": template_key,
+            "bullets_zh": source_facts[:5],
+            "description_zh": "\n".join(filter(None, [facts.product_name, *source_facts, facts.dimension_evidence])),
+            "search_terms_zh": facts.product_name,
+        })
     if facts.extraction_profile in SEMANTIC_PROFILES:
         defaults["_processing_extraction"] = facts.model_dump(mode="json")
     for field, value in defaults.items():
@@ -841,8 +858,9 @@ def build_draft(facts: ProductExtraction, draft: ProductDraft | None = None) -> 
     sku = draft.skus[0]
     sku.sku = fill(sku.sku, "SKU-" + uuid4().hex[:20].upper())
     sku.sku_spec_name = fill(sku.sku_spec_name, "颜色")
-    sku.spec_1 = fill(sku.spec_1, facts.dominant_color.strip())
-    sku.stock = fill(sku.stock, 100)
+    sku.spec_1 = fill(sku.spec_1, ("color:" if amazon else "") + facts.dominant_color.strip())
+    if not amazon:
+        sku.stock = fill(sku.stock, 100)
     return draft.refresh_processing_price()
 
 
@@ -857,14 +875,20 @@ def image_asset(path: Path, role: AssetRole, position: int = 0) -> InputAsset:
     )
 
 
-def prepare_product(paths: list[Path], folder: Path, config: dict[str, str], progress=None, cancel_check=None) -> ProductDraft:
+def prepare_product(
+    paths: list[Path], folder: Path, config: dict[str, str], progress=None, cancel_check=None,
+    *, template_key: str = "douyin-miaoshou-v1",
+) -> ProductDraft:
     with diagnostic_context(
         trace_path=folder / "processing-diagnostics.jsonl", processing_id=folder.parent.name,
     ), diagnostic_phase(logger, "product_processing"):
-        return _prepare_product(paths, folder, config, progress, cancel_check)
+        return _prepare_product(paths, folder, config, progress, cancel_check, template_key=template_key)
 
 
-def _prepare_product(paths: list[Path], folder: Path, config: dict[str, str], progress=None, cancel_check=None) -> ProductDraft:
+def _prepare_product(
+    paths: list[Path], folder: Path, config: dict[str, str], progress=None, cancel_check=None,
+    *, template_key: str = "douyin-miaoshou-v1",
+) -> ProductDraft:
     """Persist each successful stage so retries do not repeat visual extraction or regenerate IDs."""
     def check_cancelled():
         if cancel_check and cancel_check():
@@ -884,7 +908,7 @@ def _prepare_product(paths: list[Path], folder: Path, config: dict[str, str], pr
     extraction = json.loads(extraction_path.read_text(encoding="utf-8"))
     facts = ProductExtraction.model_validate(extraction["facts"])
     with diagnostic_phase(logger, "draft_build"):
-        draft = ProductDraft.model_validate_json(draft_path.read_text(encoding="utf-8")) if draft_path.is_file() else build_draft(facts)
+        draft = ProductDraft.model_validate_json(draft_path.read_text(encoding="utf-8")) if draft_path.is_file() else build_draft(facts, template_key=template_key)
         save_json(draft_path, draft.model_dump(mode="json"))
     white = folder / "white-main.jpg"
     image_result_path = folder / "image-result.json"
