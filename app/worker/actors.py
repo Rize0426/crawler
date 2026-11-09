@@ -2176,6 +2176,11 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
         manual_retry = bool(task.manual_retry)
         resume_pipeline_after_retry = bool((task.progress or {}).get("resume_pipeline_after_retry"))
         subject_retry_strategy = bool((task.progress or {}).get("subject_retry_strategy"))
+        previous_review = (task.result or {}).get("subject_review") or {}
+        subject_review_reason = str(
+            (task.progress or {}).get("review_reason")
+            or (previous_review.get("reason") if previous_review.get("decision") == "fail" else "") or ""
+        )
         subject_retry_count = int((task.progress or {}).get("subject_retry_count") or 0)
         vision_transient_retries = int((task.progress or {}).get("vision_transient_retries", 0))
         task.progress = {
@@ -2183,6 +2188,7 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
             **({"resume_pipeline_after_retry": True} if resume_pipeline_after_retry else {}),
             **({"subject_retry_strategy": True, "subject_retry_count": subject_retry_count}
                if subject_retry_strategy else {}),
+            **({"review_reason": subject_review_reason} if subject_review_reason else {}),
             "updated_at": _utc_now().isoformat(),
         }
         product.stage_snapshot = {
@@ -2216,6 +2222,7 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
                 requested_image_slot=task.slot,
                 force_image_generation=manual_retry,
                 subject_retry_strategy=subject_retry_strategy,
+                subject_review_reason=subject_review_reason,
                 image_task_attempt=task.attempt,
             )
             task.status = "running"
@@ -2227,6 +2234,7 @@ def run_image_generation_slot(task_id: str, dispatch_token: str) -> None:
                 **({"resume_pipeline_after_retry": True} if resume_pipeline_after_retry else {}),
                 **({"subject_retry_strategy": True, "subject_retry_count": subject_retry_count}
                    if subject_retry_strategy else {}),
+                **({"review_reason": subject_review_reason} if subject_review_reason else {}),
                 "updated_at": _utc_now().isoformat(),
             }
             db.commit()

@@ -108,6 +108,7 @@ class PipelineContext(BaseModel):
     requested_image_slot: str | None = None
     force_image_generation: bool = False
     subject_retry_strategy: bool = False
+    subject_review_reason: str = ""
     image_task_attempt: int = 1
 
     @field_validator("output_dir")
@@ -134,6 +135,7 @@ def context_from_product(
     requested_image_slot: str | None = None,
     force_image_generation: bool = False,
     subject_retry_strategy: bool = False,
+    subject_review_reason: str = "",
     image_task_attempt: int = 1,
 ) -> PipelineContext:
     """把数据库商品快照物化为 worker 与生成阶段使用的商品级输入文件。"""
@@ -228,12 +230,26 @@ def context_from_product(
     facts_path = input_dir / "product_facts.json"
     draft_path = input_dir / "product_draft.json"
     previous_facts = json.loads(facts_path.read_text(encoding="utf-8")) if facts_path.exists() else {}
-    # 同一确认版本固定生图事实，避免后续文案阶段的 LLM 回写污染本次输入。
-    reuse_generation_input = (
+    same_generation_input = (
         previous_facts.get("generation_input_version") == draft.version
         and previous_facts.get("image_text_language") == language.value
         and previous_facts.get("product_source") == source.value
         and previous_facts.get("template_key") == template_key
+    )
+    amazon_listing_details = template_key == "amazon-us-v1" and not any(
+        field in form_data for field in ("attributes", "design_inspiration", "feature_details", "function")
+    )
+    if amazon_listing_details:
+        if same_generation_input and previous_facts.get("detail_facts_source") == "amazon-listing-v1":
+            detail_facts = previous_facts["detail_facts"]
+        else:
+            english_details = "\n".join(filter(None, (*bullets, str(draft.listing.description.value or ""))))
+            chinese_details = "\n".join(filter(None, (*bullets_zh, description_zh)))
+            listing_details = (english_details or chinese_details) if language == ImageTextLanguage.EN else (chinese_details or english_details)
+            detail_facts = dict.fromkeys(detail_facts, listing_details)
+    # 同一确认版本固定生图事实，避免后续文案阶段的 LLM 回写污染本次输入。
+    reuse_generation_input = (
+        same_generation_input
         and previous_facts.get("component_colors") == draft.component_colors
         and previous_facts.get("sku_count") == len(draft.skus)
         and previous_facts.get("dimension_details", "") == dimension_details
@@ -263,6 +279,9 @@ def context_from_product(
                 if specification_copy else "",
                 f"尺寸明细原文：\n{dimension_details}",
             )))
+    detail_product_copy = "\n".join(filter(None, (title_zh, title_en or draft_title, color_copy)))
+    if reuse_generation_input:
+        detail_product_copy = previous_facts.get("detail_product_copy", detail_product_copy)
     # 用户保存新版本或切换语言时刷新整条流水线输入，同版本保留确认时的 seed。
     if not seed_path.exists() or not reuse_generation_input:
         atomic_write_text(seed_path, generation_product_copy)
@@ -281,6 +300,8 @@ def context_from_product(
         "specification_copy": specification_copy,
         "dimension_details": dimension_details,
         "detail_facts": detail_facts,
+        **({"detail_product_copy": detail_product_copy} if template_key == "amazon-us-v1" else {}),
+        **({"detail_facts_source": "amazon-listing-v1"} if amazon_listing_details else {}),
         "action_reference": {"policy": "processing-action-03-v1", "sha256": evidence.get("sha256"), "facts": action_facts} if action_images else None,
         "component_colors": draft.component_colors,
         **({
@@ -403,5 +424,6 @@ def context_from_product(
         requested_image_slot=requested_image_slot,
         force_image_generation=force_image_generation,
         subject_retry_strategy=subject_retry_strategy,
+        subject_review_reason=subject_review_reason,
         image_task_attempt=max(1, image_task_attempt),
     )

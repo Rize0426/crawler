@@ -19,6 +19,61 @@ from app.paths import IMAGE_MODULES_CONFIG
 
 
 class DetailContentTests(unittest.TestCase):
+    def test_amazon_listing_populates_detail_sources_and_freezes_confirmed_version(self):
+        from app.domain.contracts import ProductDraft
+        from app.pipeline.context import context_from_product
+
+        product = ProductDraft()
+        product.listing.english_title.value = "Bunny desktop organizer"
+        product.listing.bullet_points[0].value = "Rounded shell with bunny ears."
+        product.listing.bullet_points[1].value = "Drawer storage for stationery."
+        product.listing.description.value = "A removable drawer holds small desk items."
+        product.listing.raw_text = "Old source: hidden joints and print instructions"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            context = context_from_product(product, root)
+            initial = json.loads(context.product_facts_path.read_text(encoding="utf-8"))
+            for source in initial["detail_facts"].values():
+                self.assertIn("Rounded shell with bunny ears.", source)
+                self.assertIn("Drawer storage for stationery.", source)
+                self.assertNotIn("hidden joints", source)
+            self.assertNotIn("Drawer storage", initial["detail_product_copy"])
+            product.listing.bullet_points[0].value = "Later LLM rewrite"
+            repeated = context_from_product(product, root)
+            frozen = json.loads(repeated.product_facts_path.read_text(encoding="utf-8"))
+            self.assertEqual(initial["detail_facts"], frozen["detail_facts"])
+            self.assertEqual(initial["generation_product_copy"], frozen["generation_product_copy"])
+            product.version += 1
+            for bullet in product.listing.bullet_points:
+                bullet.value = ""
+            product.listing.description.value = ""
+            cleared = context_from_product(product, root)
+            self.assertFalse(any(json.loads(cleared.product_facts_path.read_text(encoding="utf-8"))["detail_facts"].values()))
+
+    def test_amazon_explicit_detail_fields_do_not_restore_listing_copy(self):
+        from app.domain.contracts import ProductDraft
+        from app.pipeline.context import context_from_product
+
+        for fields in ({"attributes": ""}, {"design_inspiration": "", "function": ""}):
+            with self.subTest(fields=fields), tempfile.TemporaryDirectory() as temporary:
+                product = ProductDraft(form_data=fields)
+                product.listing.description.value = "Old listing storage function"
+                context = context_from_product(product, Path(temporary))
+                facts = json.loads(context.product_facts_path.read_text(encoding="utf-8"))
+                self.assertFalse(any(facts["detail_facts"].values()))
+
+    def test_verified_plan_does_not_send_unselected_listing_facts_to_generator(self):
+        plan = {"mode": "verified_source_excerpts", "slots": {
+            DETAIL_SLOTS[0]: [{"label": "Rounded shell", "source_quote": "Rounded shell"}],
+        }}
+        prompt = image_prompt(
+            load_image_modules(IMAGE_MODULES_CONFIG)[1], "Organizer", "{{product_copy}}", "en",
+            detail_fact_copy="Rounded shell. Pull out the drawer and fill it.", detail_content_plan=plan,
+        )
+        self.assertIn("Rounded shell", prompt)
+        self.assertNotIn("Pull out the drawer and fill it", prompt)
+        self.assertIn("原图关闭的抽屉", prompt)
+
     def setUp(self):
         self.sources = {
             DETAIL_SLOTS[0]: "采用星尘旋涡浮雕与分区纹理握柄。",

@@ -1,0 +1,32 @@
+[
+  {
+    "viewport": "desktop",
+    "titleCount": 1,
+    "chapters": 11,
+    "headingCount": 39,
+    "duplicateIds": false,
+    "badLinks": 0,
+    "viewportWidth": 1440,
+    "contentWidth": 1440,
+    "jsonExamples": 2,
+    "tables": 10,
+    "textLength": 18781,
+    "hasUnexpectedReplacement": false,
+    "pageErrors": []
+  },
+  {
+    "viewport": "mobile",
+    "titleCount": 1,
+    "chapters": 11,
+    "headingCount": 39,
+    "duplicateIds": false,
+    "badLinks": 0,
+    "viewportWidth": 390,
+    "contentWidth": 390,
+    "jsonExamples": 2,
+    "tables": 10,
+    "textLength": 18781,
+    "hasUnexpectedReplacement": false,
+    "pageErrors": []
+  }
+]

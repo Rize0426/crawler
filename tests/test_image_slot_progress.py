@@ -21,6 +21,38 @@ from app.worker import actors
 
 
 class ImageSlotProgressTests(TestCase):
+    def test_subject_failure_reason_reaches_context_and_survives_progress_resets(self):
+        reason = "The drawer is open instead of closed."
+        for automatic in (True, False):
+            with self.subTest(automatic=automatic):
+                draft = ProductDraft(status="generating_images")
+                product = SimpleNamespace(
+                    id=draft.id, batch_id=draft.batch_id, draft=draft.model_dump(mode="json"),
+                    status="generating_images", stage_snapshot={},
+                )
+                step = SimpleNamespace(id=uuid4(), config_version="v1")
+                task = ImageGenerationTaskRecord(
+                    id=uuid4(), product_id=product.id, step_id=step.id, slot="02_detail_closeup",
+                    position=1, status="queued", attempt=1, manual_retry=not automatic, dispatch_token="token",
+                    result={"subject_review": {"decision": "fail", "reason": reason}},
+                    progress={"subject_retry_strategy": True, "review_reason": reason} if automatic else {},
+                )
+                db = MagicMock()
+                db.__enter__.return_value = db
+                db.scalars.return_value.all.return_value = [task]
+                with patch.object(actors, "SessionLocal", return_value=db), patch.object(
+                    actors, "_lock_image_task_records", return_value=(None, product, step, task),
+                ), patch.object(actors, "get_settings", return_value=SimpleNamespace(storage_root=Path("storage"))), patch.object(
+                    actors, "context_from_product", return_value=SimpleNamespace(cancel_check=None),
+                ) as context, patch("app.generation.rate_limit.product_image_generation_lock", return_value=nullcontext()), patch.object(
+                    actors, "generate_images", side_effect=ImageGenerationCancelled("cancel"),
+                ), patch.object(actors, "_queue_product_subject_review", return_value=None), patch.object(
+                    actors, "_finish_image_generation_stage", return_value=False,
+                ):
+                    actors.run_image_generation_slot.fn(str(task.id), "token")
+                self.assertEqual(context.call_args.kwargs["subject_review_reason"], reason)
+                self.assertEqual(task.progress["review_reason"], reason)
+
     def test_reference_fallback_survives_request_heartbeats(self):
         task = ImageGenerationTaskRecord(
             id=uuid4(), step_id=uuid4(), slot="03_features_function",

@@ -256,6 +256,10 @@ def review_generated_product_subjects(
         "01_lifestyle_atmosphere, 02_detail_closeup, 03_features_function, 04_dimensions_specs; never use numeric slot IDs. "
         "Each item must contain slot, target_subject_visible (boolean), "
         "identity_confidence (0..1), major_structure_match (boolean), reference_product_intrusion (boolean), subject_replaced (boolean), and reason."
+        " For every failed slot, reason must identify the affected part and the specific visible mismatch: describe what the generated image "
+        "shows versus what image 1 shows, and what must be restored. For example: the generated drawer is pulled open with contents visible, "
+        "while the original drawer is closed; keep it closed and remove the invented contents. Do not use a generic identity-mismatch reason "
+        "when a concrete difference is visible, and do not invent details that cannot be observed."
     )
     actions = [path for path in action_reference_images or [] if path.is_file()]
     prompt += (

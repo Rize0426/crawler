@@ -376,6 +376,13 @@ def image_prompt(
         "商品本体多色或部件颜色不能自行转换成颜色选项；只有明确对应真实 SKU 的颜色变体才可列为选项。"
         f"{fixed_color_guard}"
     )
+    state_guard = (
+        "【可见状态锁定】\n"
+        "逐个部件保持@图片1中实际可见的开合、伸缩和连接状态，包括所有特写和辅助小图。"
+        "原图关闭的抽屉、门和盖子必须继续关闭，不得拉开、掀开、取下，或补画内部与收纳物；"
+        "原图已打开的部件也不得擅自关闭。文本中的可拆、抽拉或收纳功能只可用标签说明，不能据此改变可见状态。"
+        "只有下文明确授权的03动作图像证据可按其限定范围例外。\n"
+    )
     specification_instruction = ""
     if _slot == "04_dimensions_specs":
         # 规格优先列出完整量测记录，避免短标签限制吞掉数字或原始维度名称。
@@ -387,7 +394,8 @@ def image_prompt(
         if specification_copy.strip():
             specification_instruction += f"尺寸与规格原文：\n{specification_copy.strip()}\n"
     detail_instruction = ""
-    if _slot in {"02_detail_closeup", "03_features_function"} and detail_fact_copy.strip():
+    if (_slot in {"02_detail_closeup", "03_features_function"} and detail_fact_copy.strip()
+            and (detail_content_plan or {}).get("mode") != "verified_source_excerpts"):
         label = "设计与特点细节" if _slot == "02_detail_closeup" else "功能"
         detail_instruction = (
             f"【本图{label}事实】\n{detail_fact_copy.strip()}\n"
@@ -422,7 +430,7 @@ def image_prompt(
         + f"\n{fact_guard}\n{reference_instruction}"
         + f"图片文案语言：{language.value}。{language_instruction}\n"
         + f"{canvas_instruction}\n{copy_quality_instruction}\n{annotation_quality_instruction}\n"
-        + f"{specification_instruction}{detail_instruction}{contract}\n{action_instruction}"
+        + f"{specification_instruction}{detail_instruction}{contract}\n{state_guard}{action_instruction}"
     )
 
 

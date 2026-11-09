@@ -1,0 +1,864 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="商品工作台的功能、输入输出、API、部署和交接说明">
+<title>商品工作台项目说明 · 2026-11-09</title>
+<style>
+:root{font-family:"Microsoft YaHei","Noto Sans CJK SC",system-ui,sans-serif;color:#202728;background:#fff;font-size:16px;line-height:1.85;letter-spacing:0}
+*{box-sizing:border-box}body{margin:0}a{color:#17664f;text-decoration:none}a:hover{text-decoration:underline}
+.layout{max-width:1400px;margin:0 auto;display:grid;grid-template-columns:236px minmax(0,1fr);gap:48px;padding:48px 40px 80px}
+nav{position:sticky;top:28px;align-self:start;max-height:calc(100vh - 56px);overflow:auto;padding:18px 18px 22px 0;border-right:1px solid #dde3e0}
+nav strong{display:block;font-size:14px;color:#4d5955;margin-bottom:14px}nav a{display:block;padding:5px 10px 5px 0;font-size:14px;line-height:1.7;color:#34443e}
+main{min-width:0;max-width:1020px}h1,h2,h3{line-height:1.45;scroll-margin-top:24px;overflow-wrap:anywhere}h1{font-size:30px;margin:0 0 20px;color:#163e30}
+h2{font-size:23px;margin:46px 0 18px;padding:0 0 9px;border-bottom:1px solid #ccd9d3}h3{font-size:18px;margin:26px 0 12px}p{margin:0 0 16px}ul,ol{padding-left:25px;margin:0 0 20px}li{margin:5px 0}
+code{font-family:Consolas,"Microsoft YaHei",monospace;font-size:.88em;background:#f0f4f2;border-radius:3px;padding:2px 4px;overflow-wrap:anywhere}
+pre{background:#f3f6f5;border:1px solid #dfe6e2;border-left:3px solid #28795b;padding:17px 19px;overflow:auto;line-height:1.65;border-radius:3px;margin:18px 0 23px}
+pre code{background:none;padding:0;overflow-wrap:normal;font-size:13px}.table-wrap{width:100%;overflow:auto;margin:18px 0 25px}table{width:100%;border-collapse:collapse;font-size:14px;line-height:1.75}
+th,td{border:1px solid #d8dfdc;padding:9px 12px;text-align:left;vertical-align:top;min-width:100px;overflow-wrap:anywhere}th{background:#e9f1ed;font-weight:600;color:#244c3d}tr:nth-child(even) td{background:#fafcfb}
+blockquote{margin:18px 0;padding:10px 20px;border-left:3px solid #658b7a;background:#f5f8f6}footer{margin-top:48px;padding-top:18px;border-top:1px solid #d8dfdc;color:#65736c;font-size:13px}
+@media(max-width:900px){.layout{grid-template-columns:minmax(0,1fr);gap:24px;padding:24px 20px 48px}nav{position:static;max-height:none;border-right:0;border-bottom:1px solid #d8dfdc;padding:0 0 18px;display:flex;flex-wrap:wrap;gap:8px 18px}nav strong{width:100%;margin:0}nav a{padding:0}h1{font-size:27px}h2{font-size:21px;margin-top:36px}pre{padding:13px}th,td{padding:8px}main{max-width:none}}
+@media print{@page{size:A4;margin:18mm 16mm}body{font-size:10pt;line-height:1.65}.layout{display:block;max-width:none;padding:0}nav{display:none}main{max-width:none}h1{font-size:22pt}h2{font-size:16pt;break-after:avoid;margin-top:22pt}h3{font-size:12pt;break-after:avoid}pre{white-space:pre-wrap;overflow-wrap:anywhere;break-inside:avoid}pre code{font-size:8pt;white-space:pre-wrap}table{font-size:8.5pt}thead{display:table-header-group}tr{break-inside:avoid}.table-wrap{overflow:visible}code{overflow-wrap:anywhere}a{color:inherit}footer{display:none}}
+</style>
+</head>
+<body>
+<div class="layout"><nav aria-label="目录"><strong>项目说明 / 2026-11-09</strong><a href="#section-2">1 项目功能</a>
+<a href="#section-8">2 架构和代码目录</a>
+<a href="#section-9">3 输入内容和约束</a>
+<a href="#section-15">4 操作流程与定价</a>
+<a href="#section-19">5 输出内容与文件位置</a>
+<a href="#section-24">6 API 输入输出与调用方式</a>
+<a href="#section-29">7 配置说明</a>
+<a href="#section-32">8 安装、启动与维护</a>
+<a href="#section-37">9 常见问题定位</a>
+<a href="#section-38">10 本次交付与打包范围</a>
+<a href="#section-39">11 源码核对索引</a></nav>
+<main><h1 id="section-1">商品工作台项目说明</h1>
+<p>整理日期：2026-11-09。代码基线：Git 提交 <code>697fe93e</code>，提交说明为“教程功能和部分bug优化”。</p>
+<p>本项目把商品资料或商品图片整理为可编辑的商品草稿，经过人工确认后，完成参考商品采集、文案处理、图片制作、素材上传和平台导入文件导出。主要交付物是商品图片、Amazon 或妙手 XLSX，以及小红书妙手 ZIP 数据包。本文面向接手开发、部署和日常操作的人员，说明当前代码的功能、输入输出、配置与使用方法。</p>
+<h2 id="section-2">1 项目功能</h2>
+<h3 id="section-3">1.1 批次管理</h3>
+<p>通过网页创建批次，选择商品来源、图片文案语言和发布模板；导入资料或上传图片生成草稿。用户维护商品、SKU、价格、库存、尺寸及图片角色，再确认并运行批次。结果中心提供执行进度、图片预览、失败重试、阻塞原因和产物下载。</p>
+<p>系统以商品为单位执行流水线，以 SKU 为单位生成表格行。一个商品可以有多个 SKU，因此不一定只对应一个 Excel 行。</p>
+<h3 id="section-4">1.2 单图生图</h3>
+<p>上传一张商品图，可补充标题、名称和已确认的信息，生成两张主图和四张详情图。网页支持历史任务、查看进度、单张重试、取消、下载和地址复制，并可选择上传 OSS。命令行也提供单图入口，但该入口只保存本地产物，不上传 OSS。</p>
+<h3 id="section-5">1.3 商品处理</h3>
+<p>这是独立于普通文件导入的图片识别入口。它提取名称、主体、尺寸、颜色、设计灵感和动作故事等证据，生成编号及白底图，再回填草稿。当前网页每张图片创建一个商品；API 还支持多张参考图合为一个商品。代码配置覆盖 Amazon、国内妙手和跨境妙手模板。</p>
+<p>名称主要取主标题区域中最大字号对应的原文，去掉开头日期或编号；功能只采用可读“动作故事”的证据，不凭外观推断用途。识别结果和白底图阶段可缓存，重试复用成功阶段，最终字段仍需人工审核。</p>
+<h3 id="section-6">1.4 规则中心</h3>
+<p><code>app/rule_center</code> 提供独立命令行，用于抓取电商规则、保存历史快照和生成条款变化摘要。它使用 SQLite，与商品 PostgreSQL 库隔离，不是批次流程必需的服务。</p>
+<h3 id="section-7">1.5 发布模板</h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>模板标识</th>
+<th>用途</th>
+<th>文案和输出</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>amazon-us-v1</code></td>
+<td>Amazon 美国站</td>
+<td>英文 Listing，22 列 XLSX，批次生成四张详情图</td>
+</tr>
+<tr>
+<td><code>douyin-miaoshou-v1</code></td>
+<td>抖音抖店及小红书千帆</td>
+<td>固定中文图片文案，17 列妙手 XLSX，另生成小红书 ZIP</td>
+</tr>
+<tr>
+<td><code>miaoshou-crossborder-v1</code></td>
+<td>跨境妙手</td>
+<td>固定英文文案，22 列 XLSX，六张正方形图片</td>
+</tr>
+</tbody></table>
+</div><p>来源与发布模板分别决定“从哪里采集参考信息”和“导出什么格式”。来源为 <code>amazon</code> 或 <code>taobao</code>，图片语言为 <code>en</code> 或 <code>zh-CN</code>。当前提示词资源覆盖 Amazon 英文、Amazon 中文和淘宝中文；淘宝英文缺少对应模板，不作为可直接复用的组合。跨境任务建议使用 Amazon 来源和英文文案。</p>
+<p>产物用于在目标平台或 ERP 继续导入。项目没有实现所有平台的一键自动发布，生成文件不代表已经完成上架。</p>
+<h2 id="section-8">2 架构和代码目录</h2>
+<p>浏览器向 FastAPI 提交请求。API 将草稿、任务和状态写入 PostgreSQL，通过 Redis 派发 Dramatiq 消息。普通 worker 处理导入、采集和流程编排；图片 worker 处理生图队列。API 与 worker 共享任务文件卷，API 提供下载，公网图片地址来自 OSS。</p>
+<pre><code class="language-text">Vue 网页 -&gt; FastAPI -&gt; PostgreSQL
+                    -&gt; Redis -&gt; Dramatiq worker
+                                -&gt; 导入 识别 采集 排序 文案
+                                -&gt; image-worker 生图
+                                -&gt; OSS 与 XLSX 或 ZIP 导出
+                    -&gt; task_storage 文件卷 -&gt; 预览和下载
+</code></pre>
+<p>后端镜像使用 Python 3.12，主要依赖 FastAPI、Pydantic、SQLAlchemy、Alembic、Dramatiq、Playwright、Pillow、openpyxl、oss2 和 rarfile。前端使用 Vue 3、TypeScript、Vite、Pinia、Vue Query 和 Element Plus，Docker 构建使用 Node 22。版本以 <code>requirements.txt</code> 和 <code>frontend/package-lock.json</code> 为准。</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>路径</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>app/api</code></td>
+<td>API 入口、请求响应模型和业务路由</td>
+</tr>
+<tr>
+<td><code>app/domain</code></td>
+<td>标准商品契约、状态、定价和主图字段规则</td>
+</tr>
+<tr>
+<td><code>app/importers</code></td>
+<td>文件解析、视觉分类及翻译</td>
+</tr>
+<tr>
+<td><code>app/product_processing.py</code></td>
+<td>图片转商品、证据提取和白底准备</td>
+</tr>
+<tr>
+<td><code>app/product_sources</code></td>
+<td>Amazon/淘宝采集及来源路由</td>
+</tr>
+<tr>
+<td><code>app/pipeline</code></td>
+<td>共享执行阶段、检索、排序和参考图逻辑</td>
+</tr>
+<tr>
+<td><code>app/vision</code> 与 <code>app/generation</code></td>
+<td>视觉筛选、主体审核、文案和图片生成</td>
+</tr>
+<tr>
+<td><code>app/export</code></td>
+<td>模板注册、字段映射、XLSX 和小红书 ZIP</td>
+</tr>
+<tr>
+<td><code>app/worker</code></td>
+<td>actor、队列、任务派发和恢复</td>
+</tr>
+<tr>
+<td><code>app/db</code> 与 <code>alembic</code></td>
+<td>业务数据库模型和迁移</td>
+</tr>
+<tr>
+<td><code>app/single_image_generation</code></td>
+<td>单图网页服务和 CLI</td>
+</tr>
+<tr>
+<td><code>app/rule_center</code></td>
+<td>规则抓取、SQLite 历史与差异巡检</td>
+</tr>
+<tr>
+<td><code>frontend/src</code></td>
+<td>页面、状态、API 客户端和界面测试</td>
+</tr>
+<tr>
+<td><code>resources</code></td>
+<td>提示词、Excel 模板、映射、底板、字体和示例</td>
+</tr>
+<tr>
+<td><code>deploy</code></td>
+<td>Nginx 和淘宝浏览器部署配置</td>
+</tr>
+<tr>
+<td><code>scripts</code> 与 <code>tests</code></td>
+<td>运维、接口/UI 验证、自动化测试和夹具</td>
+</tr>
+<tr>
+<td><code>docs</code></td>
+<td>既有使用指南、架构和运维文档</td>
+</tr>
+</tbody></table>
+</div><p><code>resources</code> 是运行必需目录，不能只拷贝 Python 源码。必须保留 Excel 与映射配对文件、主图 layout、底板、字体和许可证。</p>
+<h2 id="section-9">3 输入内容和约束</h2>
+<h3 id="section-10">3.1 创建批次</h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>字段</th>
+<th>类型或默认值</th>
+<th>要求</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>name</code></td>
+<td>字符串</td>
+<td>1 至 120 字符</td>
+</tr>
+<tr>
+<td><code>product_source</code></td>
+<td>默认 <code>amazon</code></td>
+<td><code>amazon</code> 或 <code>taobao</code></td>
+</tr>
+<tr>
+<td><code>image_text_language</code></td>
+<td>默认 <code>en</code></td>
+<td><code>en</code> 或 <code>zh-CN</code>，符合模板限制</td>
+</tr>
+<tr>
+<td><code>template_key</code></td>
+<td>默认 <code>amazon-us-v1</code></td>
+<td>已登记模板标识</td>
+</tr>
+</tbody></table>
+</div><h3 id="section-11">3.2 普通资料导入</h3>
+<p>支持 TXT、DOCX、JSON、JPG/JPEG、PNG、WebP、ZIP 和 RAR。同次提交中的散装文件合并为一个商品；每个 ZIP/RAR 独立形成一个商品。TXT/DOCX 提供标题、文案及属性，JSON 补充结构化事实和 SKU，图片作为商品素材。普通导入不会自动启用商品处理的证据提取和专用定价规则。</p>
+<p>妙手导入只区分主图和详情图。恰好一张输入图片的文件名含“主图”时直接采用该标记；否则再由视觉模型选择主图。</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>限制项</th>
+<th>代码默认值</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>单批商品</td>
+<td>最多 20 个，包括正在导入的预留名额</td>
+</tr>
+<tr>
+<td>常规单次上传文件</td>
+<td>最多 20 个</td>
+</tr>
+<tr>
+<td>商品处理多图合一</td>
+<td>最多 50 张图片</td>
+</tr>
+<tr>
+<td>同一商品组上传大小</td>
+<td>最多 100 MiB</td>
+</tr>
+<tr>
+<td>压缩包解压后总大小</td>
+<td>最多 300 MiB</td>
+</tr>
+<tr>
+<td>压缩包图片数</td>
+<td>最多 50 张</td>
+</tr>
+<tr>
+<td>压缩比</td>
+<td>最多 100 倍</td>
+</tr>
+<tr>
+<td>上传图片像素</td>
+<td>最多 40,000,000 像素</td>
+</tr>
+</tbody></table>
+</div><p>解压逻辑拒绝目录穿越、符号链接、可执行文件及嵌套压缩包。同批重复内容会被去重检查拒绝。RAR 实际解压还需 <code>unar</code> 等后端，Dockerfile 已安装 <code>unar</code>。提高限制时还应检查前端和反向代理配置。</p>
+<h3 id="section-12">3.3 JSON 文件示例</h3>
+<p>JSON 导入器读取普通值形式的事实白名单，不读取完整 API 草稿结构。例如：</p>
+<pre><code class="language-json">{
+  &quot;spu&quot;: &quot;DEMO-001&quot;,
+  &quot;product_name&quot;: &quot;创意桌面摆件&quot;,
+  &quot;main_image_title&quot;: &quot;创意桌面摆件&quot;,
+  &quot;material&quot;: &quot;PLA&quot;,
+  &quot;dimension_unit&quot;: &quot;mm&quot;,
+  &quot;product_length&quot;: 74,
+  &quot;product_width&quot;: 65,
+  &quot;product_height&quot;: 75,
+  &quot;weight&quot;: 0.2,
+  &quot;component_colors&quot;: [&quot;白色&quot;, &quot;蓝色&quot;],
+  &quot;skus&quot;: [
+    {&quot;sku&quot;: &quot;DEMO-001-A&quot;, &quot;sku_spec_name&quot;: &quot;颜色&quot;,
+     &quot;spec_1&quot;: &quot;蓝色&quot;, &quot;price&quot;: 12.99, &quot;stock&quot;: 100}
+  ]
+}
+</code></pre>
+<p>分别提供长宽高时必须声明 <code>dimension_unit</code> 为 <code>mm</code> 或 <code>cm</code>，导入后统一为 mm；标准商品重量使用 kg。组成色表示同一 SKU 的固定外观，不能直接拆成多个颜色变体。</p>
+<p>当前 JSON 白名单不接受顶层 <code>title</code>、<code>listing</code> 或 <code>products</code> 来导入整批商品。发布标题和长文案需通过 TXT/DOCX、商品表单或标准商品 API 补齐。以上只是事实补充示例，不代表满足所有导出必填项。</p>
+<h3 id="section-13">3.4 标准商品与 SKU</h3>
+<p>导入方式最终统一为 <code>app/domain/contracts.py</code> 的 <code>ProductDraft</code>。常用字段包括标题、主图主副标题、材质、SPU、类目/品牌 ID、危险品代码、重量、长宽高、组成色、Listing、SKU 和图片资产。</p>
+<p>API 中普通字段采用 <code>SourceField</code>，例如 <code>spu</code> 的内容为 <code>{&quot;value&quot;:&quot;DEMO-001&quot;,&quot;source&quot;:&quot;manual&quot;,&quot;confirmed&quot;:true}</code>，保留来源、置信度及确认信息。这与上一节平面 JSON 文件不同。编辑接口使用 <code>version</code> 防止并发覆盖。</p>
+<p>SKU 包含编码、规格名、三组规格、规格图片、售价、库存和图片。资产包含角色、文件名、尺寸、SHA256、SKU 关联、顺序和公网地址。</p>
+<h3 id="section-14">3.5 商品处理和单图输入</h3>
+<p>商品处理只收 JPG/JPEG、PNG 和 WebP。参数 <code>mode=per_image</code> 表示每张图各建商品，也是当前网页行为；<code>mode=single_product</code> 表示多图合为一个商品。</p>
+<p>单图 API 使用 multipart 表单：<code>image</code> 必填；<code>product_source=amazon</code>、<code>image_text_language=en</code> 为默认值；<code>product_title</code>、<code>product_name</code>、<code>product_info</code> 可选；<code>upload_to_oss</code> 默认 false。图片必须可解码，实际格式、像素数和上传大小均会校验。</p>
+<p>单图 CLI 的 <code>--input</code> 可为单张图片或只含一张图的目录，默认使用 <code>resources/single-image-input</code>。</p>
+<h2 id="section-15">4 操作流程与定价</h2>
+<h3 id="section-16">4.1 网页标准流程</h3>
+<ol>
+<li>创建批次，确定来源、图片语言和发布模板。模板会影响必填项及最终格式。</li>
+<li>普通导入资料，或使用商品处理上传图片；等待异步解析完成。</li>
+<li>打开商品草稿，核对标题、主副标题、材质、尺寸、重量、SKU、价格、库存和图片角色。检查识别证据，补齐缺失项。</li>
+<li>保存修改并确认商品。若采用公式定价，先补齐尺寸并核对价格参数。</li>
+<li>批次校验通过后运行。所有商品必须达到可运行状态；尚未完成或失败且未取消的导入会阻塞运行。</li>
+<li>在结果中心观察执行进度。失败时查看商品阻塞原因、诊断文件及可重试阶段。</li>
+<li>下载图片和 XLSX。国内妙手模板还可维护小红书导出配置，保存后刷新导出，再下载最新 ZIP。</li>
+</ol>
+<p>网页主要页面：批次列表 <code>/</code>、批次详情 <code>/batches/:batchId</code>、单图历史 <code>/single-image</code>、单图新任务 <code>/single-image/new</code>、单图任务 <code>/single-image/jobs/:jobId</code>、帮助 <code>/help</code>。</p>
+<h3 id="section-17">4.2 内部流水线</h3>
+<pre><code class="language-text">validate_input      校验并固化本次输入快照
+  -&gt; collect_candidates  按来源采集候选商品
+  -&gt; rank_candidates     视觉筛选和参考排序
+  -&gt; generate_copy       生成或处理发布文案
+  -&gt; generate_images     按模板生成、合成图片
+  -&gt; upload_assets       上传并记录素材地址
+  -&gt; export_product      映射字段和汇总导出
+</code></pre>
+<p>运行基于已保存的生成快照。输入变更应通过保存、重新确认及相应重跑/刷新操作进入结果，不应直接改数据库或任务目录。已有成功阶段和缓存可在重试时复用；单图任务支持指定图片槽位重试。</p>
+<p>批次状态包含 <code>draft</code>、<code>parsing</code>、<code>ready</code>、<code>queued</code>、<code>running</code>、<code>completed</code>、<code>completed_with_blockers</code>、<code>failed</code>、<code>cancelled</code>。<code>completed_with_blockers</code> 表示部分产物或行仍被校验阻塞，不能当作全部可导入。取消是尽力停止后续工作，已提交的上游请求可能仍完成并计费。</p>
+<h3 id="section-18">4.3 价格和单位</h3>
+<p>标准长宽高单位是 mm，重量是 kg。国内公式以体积估算成本：<code>体积(cm³) = 长(mm) × 宽(mm) × 高(mm) / 1000</code>，<code>成本(CNY) = 体积 × 0.005714</code>，<code>原始售价 = 成本 / (1 - 目标利润率) × 折扣系数</code>。默认目标利润率为 0.84，折扣系数为 1。</p>
+<p>尾价规则先按 HALF_UP 保留两位小数：小数部分大于 0.20 时改为当前整数部分加 0.99，否则改为前一整数加 0.99；最低为 0.99。它不是普通四舍五入到整数。</p>
+<p>跨境公式默认目标利润率为 0.9656，参考汇率为 6.6644，可选择 CNY 或 USD。先转换 USD 并应用尾价规则；选择 CNY 时再折回人民币并处理尾价。这些是代码参数，不是实时汇率或经营收益保证。缺任一尺寸时公式价格留空，非正尺寸不通过校验。</p>
+<p><code>price_mode</code> 可为 <code>custom</code> 或 <code>formula</code>。Amazon 默认自定义价格；普通资料导入保留导入的 SKU 价格，不应认为所有商品都会自动套用体积公式。</p>
+<h2 id="section-19">5 输出内容与文件位置</h2>
+<h3 id="section-20">5.1 各模板的图片输出</h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>场景</th>
+<th>图片组成</th>
+<th>输出尺寸与限制</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Amazon 批次</td>
+<td>使用输入主图，生成四张详情图</td>
+<td>英文通用详情为 1536 × 864；不能把所有任务理解为六张新图</td>
+</tr>
+<tr>
+<td>国内妙手批次</td>
+<td>无字主图、文字主图、四张详情图</td>
+<td>通用主图 480 × 480，最大 3 MiB；中文详情 960 × 1280，最大 3 MiB</td>
+</tr>
+<tr>
+<td>跨境妙手批次</td>
+<td>两张主图、四张详情图</td>
+<td>六张均为 1024 × 1024，每张不超过 2,000,000 字节</td>
+</tr>
+<tr>
+<td>单图工作流</td>
+<td>两张主图、四张详情图</td>
+<td>按来源及语言使用相应生成配置；不是六次远程生图调用</td>
+</tr>
+</tbody></table>
+</div><p>图片槽位为 <code>00_product_main_plain</code>、<code>00_product_main_text</code>、<code>01_lifestyle_atmosphere</code>、<code>02_detail_closeup</code>、<code>03_features_function</code>、<code>04_dimensions_specs</code>。两张主图包含本地模板合成步骤。妙手导出顺序为文字主图、无字主图、01 至 04。</p>
+<p>01 场景图要求无文字；04 尺寸图使用“尺寸与规格”或 <code>Dimensions &amp; Specifications</code> 标题，不使用商品标题。中文详情上游请求画幅与最终画幅不同，最终验收应看实际落盘文件。英文通用详情配置未统一设置字节上限，不应套用跨境妙手的 2,000,000 字节限制。</p>
+<p>参考图用于构图和风格辅助，不能替换用户商品的身份和已确认事实。Amazon 参考素材不可用时存在基于原始商品与确认事实的回退，并记录相应审计产物。</p>
+<h3 id="section-21">5.2 批次 XLSX 与校验报告</h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>模板</th>
+<th>完整结果</th>
+<th>仅通过校验的结果</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Amazon US</td>
+<td><code>批量导入结果.xlsx</code></td>
+<td><code>批量导入_仅通过校验.xlsx</code></td>
+</tr>
+<tr>
+<td>国内妙手</td>
+<td><code>妙手批量导入.xlsx</code></td>
+<td><code>妙手批量导入_仅通过校验.xlsx</code></td>
+</tr>
+<tr>
+<td>跨境妙手</td>
+<td><code>妙手跨境批量导入.xlsx</code></td>
+<td><code>妙手跨境批量导入_仅通过校验.xlsx</code></td>
+</tr>
+</tbody></table>
+</div><p>每批另有 <code>批次校验报告_&lt;batch_id&gt;.json</code>，记录商品数、SKU 数、可导入商品和行数、阻塞行数、问题列表、产物及模板 SHA256 等。完整 XLSX 可能仍含阻塞行，正式导入应优先使用“仅通过校验”版本，并检查报告。</p>
+<p>导出程序校验模板及字段映射指纹。Excel 模板与映射 JSON 必须成对更新，否则可能出现 <code>IMPORT_TEMPLATE_VERSION_MISMATCH</code>。不要自行改表头后继续沿用旧映射。</p>
+<h3 id="section-22">5.3 小红书妙手 ZIP</h3>
+<p>国内妙手流程提供独立小红书数据包：<code>artifacts/xiaohongshu/小红书妙手导入_&lt;指纹前12位&gt;_&lt;分包序号&gt;.zip</code>，并生成 <code>xiaohongshu-export.json</code>。ZIP 内包含 <code>商品数据包/Excel发布商品模板.xlsx</code>，以及按商品/SPU 组织的图片目录。</p>
+<p>“商品图片”目录提供文字/无字主图；“电脑版商品详情图”及颜色目录使用六张图片。单包上限为 100 个商品或 300,000,000 字节，按完整商品拆包。</p>
+<p>需要核对品牌、类目、运费、物流和退货政策；默认示例配置不代表真实店铺配置。商品级覆盖优先于批次共享设置。默认尺码 XL、单商品重量 1000g，库存按 SKU 处理，缺失时默认 100，明确填写的 0 会保留。多颜色商品缺少颜色图片映射时会阻塞。</p>
+<p>修改配置后先保存并刷新导出；旧 ZIP 失效时不能继续下载为最新结果。此操作通常不需要重新生图。小红书与抖音导出校验相互独立，小红书阻塞不等于抖音 XLSX 全部不可用。</p>
+<h3 id="section-23">5.4 存储和诊断目录</h3>
+<p>本地默认根目录为 <code>storage</code>；Compose 默认容器根目录为 <code>/data/storage</code>，由 <code>task_storage</code> 卷持久化。实际以 <code>STORAGE_ROOT</code> 为准。</p>
+<pre><code class="language-text">&lt;STORAGE_ROOT&gt;/
+  batches/&lt;batch_id&gt;/
+    imports/&lt;import_id&gt;/                 上传及解析中间产物
+      prepared/processing-diagnostics.jsonl
+    pipeline/products/&lt;product_id&gt;/      采集、文案、图片及审计产物
+    translations/&lt;product_id&gt;/translation-diagnostics.jsonl
+    artifacts/                           XLSX、校验报告及小红书 ZIP
+  single-image/&lt;job_id&gt;/
+    input/                               单图原始输入及任务产物
+</code></pre>
+<p>单图 CLI 默认写入 <code>output/single-image/run-YYYYMMDD-HHMMSS</code>，包括 <code>images/</code>、<code>prompts/</code>、<code>run_report.json</code>、槽位响应 JSON，以及商品描述、参考选择、浏览器和回退审计等诊断资料。<code>run_report.json</code> 记录 <code>oss_uploaded:false</code>，因为 CLI 不上传 OSS。</p>
+<p>诊断产物可能含商品文案、输入图及模型响应，分享前应自行检查业务数据。公网素材 URL、平台上传后的商品和本地文件是不同交付层次：有本地文件不代表 OSS 地址已通过公网可访问性校验。</p>
+<h2 id="section-24">6 API 输入输出与调用方式</h2>
+<h3 id="section-25">6.1 通用约定</h3>
+<p>API 前缀为 <code>/api/v1</code>，健康检查为 <code>/health</code>，在线 Swagger 为 <code>/docs</code>，OpenAPI JSON 为 <code>/api/v1/openapi.json</code>。<code>frontend/openapi.json</code> 是仓库内接口快照，运行实例的 OpenAPI 更能反映实际部署版本。</p>
+<p>普通对象使用 JSON，文件上传使用 multipart，进度订阅使用 SSE。<code>201</code> 表示已创建资源，<code>202</code> 表示接受异步任务，不代表处理完成；通过详情接口或 SSE 获取最终状态，再请求产物列表和下载。不同业务返回对象详见 OpenAPI，不能将下载的二进制内容当 JSON 处理。</p>
+<p>开发环境无 <code>X-User-Id</code> 时默认用户为 <code>local</code>；生产环境缺少该身份会返回 <code>401</code>。这个请求头本身不是完整鉴权系统，公网部署需要可信代理验证身份并注入，阻止客户端伪造。当前生产 Nginx 配置不等同于已集成登录系统。</p>
+<h3 id="section-26">6.2 核心接口</h3>
+<p>下表路径均省略 <code>/api/v1</code>。</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>方法与路径</th>
+<th>输入</th>
+<th>输出或作用</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>GET /platform-templates</code></td>
+<td>无</td>
+<td>可用模板及配置</td>
+</tr>
+<tr>
+<td><code>POST /batches</code></td>
+<td>名称、来源、语言、模板 JSON</td>
+<td>201，批次对象及 ID</td>
+</tr>
+<tr>
+<td><code>GET /batches</code>、<code>GET /batches/{id}</code></td>
+<td>查询或批次 ID</td>
+<td>批次及商品状态</td>
+</tr>
+<tr>
+<td><code>POST /batches/{id}/imports</code></td>
+<td>多个同名 <code>files</code> 字段，<code>kind=auto</code></td>
+<td>202，异步导入记录</td>
+</tr>
+<tr>
+<td><code>GET /batches/{id}/imports/{import_id}</code></td>
+<td>导入 ID</td>
+<td>导入状态、解析或失败信息</td>
+</tr>
+<tr>
+<td><code>POST /batches/{id}/product-processing</code></td>
+<td>多个同名 <code>files</code> 字段、<code>mode</code></td>
+<td>202，图片商品处理记录</td>
+</tr>
+<tr>
+<td><code>POST /batches/{id}/products</code></td>
+<td>标准 <code>ProductDraft</code></td>
+<td>201，商品资源</td>
+</tr>
+<tr>
+<td><code>GET /products/{id}</code></td>
+<td>商品 ID</td>
+<td>草稿、版本和状态</td>
+</tr>
+<tr>
+<td><code>PATCH /products/{id}</code></td>
+<td><code>{version, draft}</code></td>
+<td>更新后的商品；版本冲突 409</td>
+</tr>
+<tr>
+<td><code>POST /products/{id}/assets</code></td>
+<td>多个同名 <code>files</code> 字段、<code>version</code>、<code>role</code></td>
+<td>201，带新资产的商品草稿</td>
+</tr>
+<tr>
+<td><code>POST /products/{id}/confirm</code></td>
+<td>商品 ID</td>
+<td>确认或校验结果</td>
+</tr>
+<tr>
+<td><code>POST /products/{id}/retranslate</code></td>
+<td>商品 ID</td>
+<td>重新翻译流程</td>
+</tr>
+<tr>
+<td><code>POST /product-pricing</code></td>
+<td>定价参数</td>
+<td>公式计算结果</td>
+</tr>
+<tr>
+<td><code>POST /batches/{id}/bulk-update</code></td>
+<td>批量编辑参数</td>
+<td>商品更新结果</td>
+</tr>
+<tr>
+<td><code>POST /batches/{id}/validate</code></td>
+<td>批次 ID</td>
+<td>校验结果及问题</td>
+</tr>
+<tr>
+<td><code>POST /batches/{id}/run</code></td>
+<td>空 JSON <code>{}</code></td>
+<td>202，启动批次</td>
+</tr>
+<tr>
+<td><code>GET /batches/{id}/events</code></td>
+<td>SSE 连接</td>
+<td>实时进度事件流</td>
+</tr>
+<tr>
+<td><code>GET /batches/{id}/blockers</code></td>
+<td>批次 ID</td>
+<td>阻塞项</td>
+</tr>
+<tr>
+<td><code>GET /batches/{id}/generated-images</code></td>
+<td>批次 ID</td>
+<td>生成图片信息</td>
+</tr>
+<tr>
+<td><code>GET /batches/{id}/artifacts</code></td>
+<td>批次 ID</td>
+<td>可下载产物清单</td>
+</tr>
+<tr>
+<td><code>GET /batches/{id}/result.xlsx</code></td>
+<td>批次 ID</td>
+<td>完整 XLSX 二进制</td>
+</tr>
+<tr>
+<td><code>GET /batches/{id}/validated-result.xlsx</code></td>
+<td>批次 ID</td>
+<td>可导入 XLSX 二进制</td>
+</tr>
+<tr>
+<td><code>POST /batches/{id}/refresh-export</code></td>
+<td>批次 ID</td>
+<td>刷新导出产物</td>
+</tr>
+<tr>
+<td><code>GET /batches/{id}/xiaohongshu-export</code>、<code>PUT</code> 同路径</td>
+<td>批次 ID/导出配置</td>
+<td>查询或保存小红书设置</td>
+</tr>
+<tr>
+<td><code>GET /artifacts/{id}/download</code>、<code>GET /artifacts/{id}/preview</code></td>
+<td>产物 ID</td>
+<td>下载或预览</td>
+</tr>
+<tr>
+<td><code>POST /products/{id}/retry</code></td>
+<td>商品 ID</td>
+<td>202，重试失败商品</td>
+</tr>
+<tr>
+<td><code>POST /single-image-jobs</code></td>
+<td>图片及单图表单字段</td>
+<td>202，任务对象及 ID</td>
+</tr>
+<tr>
+<td><code>GET /single-image-jobs/{id}</code></td>
+<td>任务 ID</td>
+<td>状态、图片和诊断信息</td>
+</tr>
+<tr>
+<td><code>POST /single-image-jobs/{id}/retry</code></td>
+<td>可选 <code>slot</code> JSON</td>
+<td>202，全部或单槽位重试</td>
+</tr>
+<tr>
+<td><code>GET /single-image-jobs/{id}/events</code></td>
+<td>SSE 连接</td>
+<td>单图任务进度</td>
+</tr>
+<tr>
+<td><code>GET /files/{id}</code></td>
+<td>文件 ID</td>
+<td>文件内容</td>
+</tr>
+<tr>
+<td><code>POST /maintenance/recover</code></td>
+<td>维护请求</td>
+<td>202，恢复检查任务</td>
+</tr>
+</tbody></table>
+</div><p>另外提供导入删除、商品素材删除、批次/单图取消与删除，以及商品处理重试和取消接口。删除不等同于撤销已发生的外部请求。完整参数和权限以路由及 OpenAPI 为准。</p>
+<h3 id="section-27">6.3 最小请求示例</h3>
+<p>以下以开发环境 PowerShell 为例，仅展示请求方式；占位 ID 和文件路径需要替换。不要把环境密钥粘贴到请求日志。</p>
+<pre><code class="language-powershell">$base = &#39;http://127.0.0.1:8000/api/v1&#39;
+$body = @{
+    name = &#39;演示批次&#39;
+    product_source = &#39;amazon&#39;
+    image_text_language = &#39;en&#39;
+    template_key = &#39;amazon-us-v1&#39;
+} | ConvertTo-Json
+$batch = Invoke-RestMethod -Method Post -Uri &quot;$base/batches&quot; `
+    -ContentType &#39;application/json; charset=utf-8&#39; `
+    -Body ([Text.Encoding]::UTF8.GetBytes($body))
+$batch
+</code></pre>
+<pre><code class="language-powershell"># 使用创建响应中的实际 ID。多文件重复使用 files 字段。
+$batchId = &#39;&lt;batch_id&gt;&#39;
+curl.exe -X POST &quot;$base/batches/$batchId/imports&quot; `
+    -F &#39;kind=auto&#39; -F &#39;files=@D:/data/product.json&#39; `
+    -F &#39;files=@D:/data/product-main.png&#39;
+
+# 等待导入完成，在网页核对、保存和确认全部商品后运行。
+Invoke-RestMethod -Method Post -Uri &quot;$base/batches/$batchId/run&quot; `
+    -ContentType &#39;application/json&#39; -Body &#39;{}&#39;
+
+# 等待完成并检查 blockers、artifacts 后下载。
+Invoke-WebRequest -Uri &quot;$base/batches/$batchId/validated-result.xlsx&quot; `
+    -OutFile &#39;.\validated-result.xlsx&#39;
+</code></pre>
+<pre><code class="language-powershell">curl.exe -X POST &quot;$base/single-image-jobs&quot; `
+    -F &#39;image=@D:/data/product.png&#39; -F &#39;product_source=amazon&#39; `
+    -F &#39;image_text_language=en&#39; -F &#39;upload_to_oss=false&#39;
+</code></pre>
+<p>常见状态码：<code>404</code> 资源不存在或不属于当前用户；<code>409</code> 重复、版本或状态冲突；<code>413</code> 上传过大；<code>422</code> 字段或业务校验失败。具体错误文本是定位问题的主要依据，不能只根据 HTTP 状态重试。</p>
+<h3 id="section-28">6.4 响应结构阅读示例</h3>
+<p>以下为字段结构示意，不是执行实测记录。批次创建响应包含 <code>id</code>、<code>name</code>、<code>status</code>、<code>product_count</code>、<code>sku_count</code>、<code>template_key</code>、<code>product_source</code>、<code>image_text_language</code> 等；批次详情另外返回 <code>products</code>。</p>
+<pre><code class="language-json">{
+  &quot;valid&quot;: true,
+  &quot;product_count&quot;: 1,
+  &quot;sku_count&quot;: 1,
+  &quot;import_ready_count&quot;: 1,
+  &quot;issues&quot;: []
+}
+</code></pre>
+<p>单图任务响应主要字段为 <code>id</code>、<code>status</code>、<code>stage_snapshot</code>、<code>result</code>、<code>retry_count</code>、<code>next_retry_at</code>、<code>error_code</code>、<code>error_message</code>、<code>files</code>。每个文件对象包含 <code>id</code>、<code>kind</code>、<code>slot</code>、<code>filename</code>、<code>mime_type</code>、<code>url</code>、<code>public_url</code>、<code>public_verified</code>。以 <code>public_verified</code> 区分已验证的公网地址与普通本地下载地址。</p>
+<h2 id="section-29">7 配置说明</h2>
+<h3 id="section-30">7.1 环境文件</h3>
+<p>项目根目录 <code>.env</code> 保存本机实际配置，<code>.env.example</code> 是配置说明样例。本次代码压缩包按要求包含真实 <code>.env</code>，但本文不列出任何密钥、令牌或私有服务地址的实际值。迁移时先核对配置对应的服务是否在新机器可达。</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>分组</th>
+<th>关键变量</th>
+<th>用途与注意事项</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>基础设施</td>
+<td><code>POSTGRES_DB</code>、<code>POSTGRES_USER</code>、<code>POSTGRES_PASSWORD</code>、<code>DATABASE_URL</code>、<code>REDIS_URL</code></td>
+<td>数据库和队列；Compose 与裸机连接主机名不同</td>
+</tr>
+<tr>
+<td>运行目录/环境</td>
+<td><code>STORAGE_ROOT</code>、<code>APP_ENV</code>、<code>CORS_ORIGINS</code></td>
+<td>存储根目录、身份策略、允许的前端来源</td>
+</tr>
+<tr>
+<td>文案模型</td>
+<td><code>AIHUB_BASE_URL</code>、<code>AIHUB_API_KEY</code>、<code>AIHUB_TEXT_MODEL</code>、<code>AIHUB_LIGHT_TEXT_MODEL</code></td>
+<td>主文本服务和轻量模型</td>
+</tr>
+<tr>
+<td>文案回退</td>
+<td><code>AIHUB_TEXT_FALLBACK_MODELS</code> 及 <code>AIHUB_TEXT_FALLBACK_*</code></td>
+<td>可配置回退模型或独立地址、密钥、接口风格</td>
+</tr>
+<tr>
+<td>生图</td>
+<td><code>AIHUB_IMAGE_BASE_URL</code>、<code>AIHUB_IMAGE_API_KEY</code>、<code>AIHUB_IMAGE_MODEL</code>、<code>AIHUB_IMAGE_FALLBACK_MODEL</code></td>
+<td>图片服务，空连接项可回退到通用地址和密钥</td>
+</tr>
+<tr>
+<td>生图控制</td>
+<td><code>AIHUB_IMAGE_QUALITY</code>、<code>AIHUB_IMAGE_TIMEOUT</code>、<code>AIHUB_IMAGE_RETRIES</code></td>
+<td>Compose 默认 high、120 秒、2 次重试</td>
+</tr>
+<tr>
+<td>视觉</td>
+<td><code>AIHUB_VISION_PRIMARY_MODEL</code>、<code>AIHUB_VISION_FALLBACK_MODEL</code>、<code>AIHUB_VISION_TIMEOUT</code>、<code>AIHUB_VISION_RETRIES</code></td>
+<td>视觉主/备模型，连接复用图片服务</td>
+</tr>
+<tr>
+<td>商品处理</td>
+<td><code>AIHUB_PRODUCT_PROCESSING_BASE_URL</code>、<code>AIHUB_PRODUCT_PROCESSING_API_KEY</code>、<code>AIHUB_PRODUCT_PROCESSING_MODEL</code>、<code>AIHUB_PRODUCT_PROCESSING_API_STYLE</code></td>
+<td>地址与密钥需成对配置；留空时复用视觉连接；支持 responses/chat_completions</td>
+</tr>
+<tr>
+<td>Amazon 检索</td>
+<td><code>AMAZON_ES_URL</code>、<code>AMAZON_RISK_COOLDOWN_SECONDS</code></td>
+<td>检索服务和风控冷却；默认冷却 900 秒</td>
+</tr>
+<tr>
+<td>OSS</td>
+<td><code>OSS_ACCESS_KEY_ID</code>、<code>OSS_ACCESS_KEY_SECRET</code>、<code>OSS_BUCKET_NAME</code>、<code>OSS_ENDPOINT</code></td>
+<td>上传必需项；另有前缀、公网基址和 ACL 可选项</td>
+</tr>
+<tr>
+<td>任务并发</td>
+<td><code>WORKER_CONCURRENCY</code>、<code>IMAGE_WORKER_CONCURRENCY</code>、<code>IMAGE_GENERATION_CONCURRENCY</code></td>
+<td>默认 2、2、1；生图使用共享并发控制</td>
+</tr>
+<tr>
+<td>熔断</td>
+<td><code>IMAGE_CIRCUIT_FAILURE_THRESHOLD</code>、<code>IMAGE_CIRCUIT_COOLDOWN_SECONDS</code></td>
+<td>默认连续 3 次失败后冷却 60 秒</td>
+</tr>
+<tr>
+<td>淘宝</td>
+<td><code>TAOBAO_AUTH_DIR_HOST</code>、<code>TAOBAO_STORAGE_STATE</code> 及 <code>TAOBAO_*</code></td>
+<td>浏览器登录态挂载、节流、请求预算和风控等待</td>
+</tr>
+</tbody></table>
+</div><p>商品处理默认单模型，不应假设视觉备用模型一定会替它自动兜底。生图重试数 2 通常表示最多 3 次尝试；普通 404 应先检查接口配置，只有明确支持的模型不可用错误才进入相应回退。</p>
+<p>本地业务配置读取器 <code>app/config.py</code> 不展开 <code>${OTHER_ENV}</code>；为兼容各入口，<code>.env</code> 中使用完整实际值。进程环境变量可覆盖文件值。Compose 只向各服务注入其 <code>environment</code> 显式列出的变量：新增配置时还需检查三个后端服务是否都已透传。</p>
+<h3 id="section-31">7.2 依赖服务边界</h3>
+<p>PostgreSQL 是持久化业务状态来源，Redis 提供消息队列、并发锁和部分风控状态。启动时会安排恢复检查，但 Redis 不是数据库或文件备份的替代品。Amazon 搜索在共享 Redis 风控控制不可用时会拒绝继续检索，不能简单绕过锁。</p>
+<p>网页本地预览可以访问，不代表目标平台能访问同一个地址。需要公网素材的导出应配置 OSS 并检查实际可访问性。上传 ACL、域名与桶权限需结合当前账户设置核对。</p>
+<h2 id="section-32">8 安装、启动与维护</h2>
+<h3 id="section-33">8.1 推荐 Docker Compose 启动</h3>
+<p>前提：安装 Docker Desktop/Engine 与 Compose，能够拉取镜像和安装依赖；配置模型服务、采集服务和 OSS。解压后进入压缩包中的 <code>crawler</code> 目录，在 PowerShell 执行：</p>
+<pre><code class="language-powershell">docker compose config --quiet
+docker compose up -d --build
+docker compose ps
+Invoke-RestMethod &#39;http://127.0.0.1:8000/health&#39;
+</code></pre>
+<p><code>config --quiet</code> 用于检查配置且不展开打印密钥。API 启动命令会先执行 <code>alembic -c alembic.ini upgrade head</code>，成功后启动 Uvicorn。普通 worker 消费 <code>imports pipeline maintenance single-image</code> 队列，图片 worker 独立消费 <code>image-generation</code>。只启动 API 无法完成异步任务。</p>
+<p>默认地址：前端 <code>http://localhost:5173</code>，API <code>http://localhost:8000</code>，接口文档 <code>http://localhost:8000/docs</code>。健康检查预期返回 <code>status=ok</code>，但不等于模型、检索和 OSS 已逐一验证可用。Compose 同时映射 PostgreSQL 5432 和 Redis 6379；已有服务占用端口时需调整映射。</p>
+<p>可选生产代理：</p>
+<pre><code class="language-powershell">docker compose --profile production up -d --build
+</code></pre>
+<p>它额外提供 80 端口反向代理，不会自动配置 TLS、账号登录或收紧数据库/Redis 暴露。公网部署前按实际网络设置完成这些配置。</p>
+<h3 id="section-34">8.2 常用维护命令</h3>
+<pre><code class="language-powershell">docker compose logs --tail 100 api worker image-worker
+docker compose exec api alembic -c alembic.ini upgrade head
+
+# 修改 .env 后重建容器以重新注入配置。
+docker compose up -d --force-recreate api worker image-worker
+
+# 停服务但保留命名数据卷。
+docker compose down
+</code></pre>
+<p>不要把 <code>down -v</code> 当作普通停机命令，它会删除命名数据卷。修改代码或依赖后应使用带 <code>--build</code> 的更新命令。</p>
+<p>迁移历史任务需要另行备份 PostgreSQL、<code>task_storage</code>、必要的 Redis 状态、规则 SQLite、OSS 文件及浏览器登录态。本次代码包不包含这些运行数据，不能直接恢复旧批次记录。</p>
+<p>仓库有 <code>scripts/ops_backup.ps1</code> 和 <code>scripts/ops_restore.ps1</code>，但脚本含固定数据库/用户及卷名假设，执行前必须对照当前 Compose 项目检查。恢复会覆盖数据，且现有脚本对独立 <code>image-worker</code> 的停启覆盖不足；恢复窗口应停止 API、普通 worker、图片 worker，再按经确认的顺序操作。本文未执行备份或恢复。</p>
+<h3 id="section-35">8.3 本地开发与 CLI</h3>
+<p>建议采用 Python 3.12、Node 22。下面是本地后端初始准备：</p>
+<pre><code class="language-powershell">python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m playwright install chromium
+.\.venv\Scripts\python.exe -m alembic upgrade head
+.\.venv\Scripts\python.exe -m uvicorn app.api.main:app --host 127.0.0.1 --port 8000
+</code></pre>
+<p>须先提供 PostgreSQL/Redis，并将 <code>DATABASE_URL</code>、<code>REDIS_URL</code> 指向本机可达地址，使用本地 <code>STORAGE_ROOT</code>。RAR 在 Windows 下另需可用解压后端。API、worker 与 image-worker 应分别在已激活虚拟环境的终端运行；两个 worker 的命令以 Compose 中的 Dramatiq 队列配置为准。</p>
+<pre><code class="language-powershell"># 在 frontend 目录执行
+npm ci
+npm run dev
+</code></pre>
+<p>单图与规则中心示例（从项目根目录、已激活虚拟环境执行）：</p>
+<pre><code class="language-powershell">python -m app.single_image_generation.cli --input resources/single-image-input `
+    --source amazon --image-text-language en --output-dir output/single-image-demo
+python -m app.rule_center --init --headed
+python -m app.rule_center --check-update --headed
+</code></pre>
+<p>单图 <code>--skip-images</code> 仅跳过图片生成，仍可能执行视觉、检索和其他外部请求，不能作为完全离线模式。<code>app/pipeline</code> 没有独立通用 CLI。Amazon 采集入口为 <code>python -m app.product_sources.amazon</code>，参数应先查看该模块帮助。</p>
+<p>淘宝需要单独建立登录态。优先参照 <code>deploy/taobao-browser/README.md</code> 的持久浏览器配置；登录维护进程与采集 worker 不能同时占用同一 profile，维护结束后应正常停止登录容器再恢复 worker。代码包不携带当前登录 Cookie/profile。</p>
+<h3 id="section-36">8.4 开发验证入口</h3>
+<pre><code class="language-powershell"># 后端；pytest 为测试工具，若环境未装需单独安装。
+python -m pytest tests -q
+python -m scripts.export_openapi
+
+# 前端目录
+npm ci
+npm run lint
+npm run type-check
+npm test
+npm run build
+</code></pre>
+<p>以上是项目验证入口，不是本次交付已执行的测试结果。导出 OpenAPI 和构建可能更新生成文件；本次整理没有运行现有业务测试、修改业务代码或调用付费 AI 服务。</p>
+<h2 id="section-37">9 常见问题定位</h2>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>现象</th>
+<th>检查方向</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>任务一直 queued</td>
+<td>普通 worker、image-worker 是否在线，队列名称是否正确，Redis 是否连通</td>
+</tr>
+<tr>
+<td>无法运行批次</td>
+<td>是否还有导入未完成/失败，是否保存并确认全部商品，查看 validate 和 blockers</td>
+</tr>
+<tr>
+<td>编辑返回 409</td>
+<td>重新读取商品 version，避免用旧草稿覆盖新版本；检查是否运行锁定</td>
+</tr>
+<tr>
+<td>上游 401/403/404</td>
+<td>对应服务密钥、完整 endpoint、模型名和接口风格；不要只增加重试</td>
+</tr>
+<tr>
+<td>429、超时或 5xx</td>
+<td>诊断记录、限流等待、生图并发和熔断；提高并发可能加重失败</td>
+</tr>
+<tr>
+<td>Amazon 搜索风控/不可用</td>
+<td>Elasticsearch 地址、Redis 共享搜索锁与冷却，等待而非绕过节流</td>
+</tr>
+<tr>
+<td>淘宝失效或卡在登录</td>
+<td>登录态路径、浏览器 profile 独占锁、风控预算及维护容器状态</td>
+</tr>
+<tr>
+<td>本地有图而 Excel URL 不可用</td>
+<td>OSS 必需配置、域名、ACL、公网验证状态</td>
+</tr>
+<tr>
+<td>导出模板指纹不符</td>
+<td>恢复配对的 XLSX 与 mapping，确认部署资源版本一致</td>
+</tr>
+<tr>
+<td>小红书没有 ZIP</td>
+<td>品牌/类目/运费/物流/退货配置、颜色图片映射、保存后是否刷新</td>
+</tr>
+<tr>
+<td>缺少价格</td>
+<td>尺寸是否齐全且为 mm、定价模式是否启用；不要把空值自动当零</td>
+</tr>
+<tr>
+<td>RAR 解析失败</td>
+<td>解压后端、包内类型/安全限制、解压体积和图片数</td>
+</tr>
+</tbody></table>
+</div><p>优先保留批次 ID、商品 ID、导入 ID、任务阶段与脱敏错误文本，再查看对应诊断文件。避免上传完整 <code>.env</code>、登录态或未经检查的响应日志到公共问题区。</p>
+<h2 id="section-38">10 本次交付与打包范围</h2>
+<p>交付目录为 <code>delivery/2026-11-09</code>，提供本文 Markdown、可独立打开和打印的 HTML，以及 <code>crawler-code-20261109.zip</code>。ZIP 使用单一 <code>crawler/</code> 顶层目录，解压不会把文件散落在当前目录。</p>
+<p>代码包包含根目录真实 <code>.env</code>、<code>.env.example</code>、Docker/Compose、依赖清单、前后端代码及锁文件、Alembic 迁移、部署脚本、测试、运行所需 resources，以及选定的架构/操作/开发文档。本说明两种格式放在包内 <code>crawler/交付说明/</code>。<code>.env</code> 按原始字节收录，不做脱敏；文档仅说明变量名和用途。</p>
+<p>为保持代码交接范围，排除 <code>.git</code>、<code>.venv</code>、<code>node_modules</code>、<code>dist</code>、Python/测试缓存、review 临时产物、历史执行检查与计划、资源曲线/生产试验图，以及整个 <code>storage</code>、<code>output</code>、<code>outputs</code>、<code>dramatiq-prometheus</code>。测试目录中的必要夹具仍保留。现有 <code>docs</code> 只收录 README、单图流程和 architecture、operations、development 目录，其余历史规划、问题记录和参考截图不纳入代码包。</p>
+<p>压缩包内含 <code>PACKAGE_MANIFEST.json</code>，列出每个收录文件的路径、字节数和 SHA256；清单不递归记录自身。交付目录另有外部清单和 ZIP 的 <code>.sha256</code> 文件，用于传输完整性核对。构建脚本及 QA 截图保存在交付目录的 <code>_work</code> 中，不混入项目代码。</p>
+<p>代码包不是完整生产数据备份，也不包含依赖安装目录。首次在新机器运行仍需安装依赖、准备数据库/Redis、验证外部服务并建立所需登录态。包内含真实凭据，请仅向可信接收方传递和保存。</p>
+<h2 id="section-39">11 源码核对索引</h2>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>说明主题</th>
+<th>主要依据</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>标准商品、字段来源、SKU</td>
+<td><code>app/domain/contracts.py</code></td>
+</tr>
+<tr>
+<td>API 请求响应、商品版本</td>
+<td><code>app/api/schemas.py</code> 与 <code>app/api/*_routes.py</code></td>
+</tr>
+<tr>
+<td>上传、解压及导入</td>
+<td><code>app/importers/service.py</code>、<code>app/api/import_routes.py</code></td>
+</tr>
+<tr>
+<td>商品图片处理</td>
+<td><code>app/product_processing.py</code></td>
+</tr>
+<tr>
+<td>配置、默认值及连接回退</td>
+<td><code>app/settings.py</code>、<code>app/config.py</code>、<code>.env.example</code></td>
+</tr>
+<tr>
+<td>图片组合和规格</td>
+<td><code>app/generation/profiles.py</code>、<code>app/generation/images.py</code></td>
+</tr>
+<tr>
+<td>模板、列数和 XLSX</td>
+<td><code>app/export/templates.py</code>、<code>app/export/batch_excel.py</code></td>
+</tr>
+<tr>
+<td>小红书 ZIP</td>
+<td><code>app/export/xiaohongshu.py</code></td>
+</tr>
+<tr>
+<td>价格公式</td>
+<td><code>app/domain/pricing.py</code></td>
+</tr>
+<tr>
+<td>来源和提示词组合</td>
+<td><code>resources/pipeline_config.json</code></td>
+</tr>
+<tr>
+<td>队列、启动和部署</td>
+<td><code>docker-compose.yml</code>、<code>Dockerfile</code>、<code>deploy/</code></td>
+</tr>
+<tr>
+<td>前端入口和依赖</td>
+<td><code>frontend/src/router.ts</code>、<code>frontend/package.json</code></td>
+</tr>
+</tbody></table>
+</div><p>既有 README/计划可能落后于当前实现。本文以本次代码快照为基准；后续变更应同步更新契约、OpenAPI、模板指纹及交接说明。</p>
+<footer>基于本次工作区代码整理。实际服务参数以 .env、运行版本和 OpenAPI 为准；本文不包含凭据值。</footer></main></div>
+</body></html>

@@ -1,0 +1,12 @@
+{
+  "archive": "crawler-code-20261109.zip",
+  "bytes": 16208700,
+  "mib": 15.46,
+  "file_count": 305,
+  "sha256": "9518da021d723973bd432202f1c9f5774c02a6c29edb0a432cbd6a97352b6b13",
+  "crc_ok": true,
+  "all_file_sha256_ok": true,
+  "real_env_byte_identical": true,
+  "required_resources_present": true,
+  "runtime_and_dependencies_excluded": true
+}
