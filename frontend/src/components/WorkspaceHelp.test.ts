@@ -1,43 +1,70 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, shallowMount } from '@vue/test-utils'
 import WorkspaceHelp from './WorkspaceHelp.vue'
+import { tutorialSteps, type HelpContext } from '../utils/helpContent'
 
-const mountHelp = (context: 'workspace' | 'batch-home' | 'batch-create' | 'single-home' | 'single-create' | 'single-job') => shallowMount(WorkspaceHelp, {
+const contexts: HelpContext[] = ['workspace', 'batch-home', 'batch-create', 'single-home', 'single-create', 'single-job']
+const mountHelp = (context: HelpContext) => shallowMount(WorkspaceHelp, {
   props: { context },
   global: { stubs: {
     ElButton: { template: '<button><slot /></button>' },
-    ElDialog: { props: ['modelValue', 'title'], template: '<article v-if="modelValue"><h1>{{ title }}</h1><slot /><slot name="footer" /></article>' },
-    ElTour: { name: 'ElTour', props: ['modelValue'], template: '<div><slot /></div>' },
-    ElTourStep: { name: 'ElTourStep', props: ['title', 'description'], template: '<span />' },
+    ElTour: { name: 'ElTour', props: ['modelValue', 'appendTo', 'zIndex'], template: '<div><slot /></div>' },
+    ElTourStep: { name: 'ElTourStep', props: ['target', 'title', 'description'], template: '<span />' },
   } },
 })
 
-describe('contextual tutorials', () => {
-  it.each(['batch-home', 'batch-create', 'single-home', 'single-create', 'single-job'] as const)(
-    'offers readable documentation and a safe guided tour in %s before any submission', async (context) => {
-      const wrapper = mountHelp(context)
-      await wrapper.findAll('button')[0].trigger('click')
-      expect(wrapper.find('article h1').text()).toContain(context.startsWith('single') ? '单图生图' : '批次任务')
-      expect(wrapper.findAll('.help-step-list > li').length).toBeGreaterThan(2)
-      expect(wrapper.find('.help-step-result').text()).toContain('完成标志')
-      await wrapper.findAll('button').find(button => button.text() === '大字阅读')!.trigger('click')
-      expect(wrapper.find('.workspace-help-content').classes()).toContain('help-large-text')
-      await wrapper.findAll('button')[1].trigger('click')
-      await flushPromises()
-      expect(wrapper.findComponent({ name: 'ElTour' }).props('modelValue')).toBe(true)
-      expect(wrapper.emitted('start')).toHaveLength(1)
-      wrapper.unmount()
-    },
-  )
+afterEach(() => { document.body.innerHTML = ''; vi.restoreAllMocks() })
 
-  it('retains the seven-step task tour and documents unified saving and image import', async () => {
-    const wrapper = mountHelp('workspace')
-    expect(wrapper.findAllComponents({ name: 'ElTourStep' })).toHaveLength(7)
-    await wrapper.findAll('button')[0].trigger('click')
-    expect(wrapper.find('article').text()).toContain('每张图片创建一个商品')
-    expect(wrapper.find('article').text()).toContain('统一保存所有修改过的商品')
-    expect(wrapper.find('article').text()).not.toContain('切换商品前先保存')
+describe('contextual tutorials', () => {
+  it.each(contexts)('offers a safe tour without duplicating documentation in %s', async context => {
+    const wrapper = mountHelp(context)
+    expect(wrapper.findAll('button')).toHaveLength(1)
+    expect(wrapper.findComponent({ name: 'ElTour' }).exists()).toBe(false)
+    await wrapper.find('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.findComponent({ name: 'ElTour' }).props('modelValue')).toBe(true)
+    expect(wrapper.emitted('start')).toHaveLength(1)
+    expect(wrapper.findAllComponents({ name: 'ElTourStep' })).toHaveLength(context === 'workspace' ? 7 : 3)
+    wrapper.unmount()
+  })
+
+  it('creates the tour inside the active dialog and restores focus on close', async () => {
+    const dialog = document.createElement('div')
+    dialog.className = 'el-dialog'
+    document.body.append(dialog)
+    const wrapper = mountHelp('batch-create')
+    dialog.append(wrapper.element)
+    await wrapper.find('button').trigger('click')
+    await flushPromises()
+    const tour = wrapper.findComponent({ name: 'ElTour' })
+    expect(tour.props('appendTo')).toBe(dialog)
+    expect(tour.props('zIndex')).toBeGreaterThan(2000)
+    tour.vm.$emit('update:modelValue', false)
+    await flushPromises()
+    expect(wrapper.emitted('active')).toEqual([[true], [false]])
+    expect(document.activeElement).toBe(wrapper.find('button').element)
+    wrapper.unmount()
+  })
+
+  it('uses stable target functions and centers missing or oversized targets', async () => {
+    const wrapper = mountHelp('batch-home')
+    await wrapper.find('button').trigger('click')
+    await flushPromises()
+    const step = wrapper.findAllComponents({ name: 'ElTourStep' })[2]
+    const target = step.props('target') as () => HTMLElement | null
+    expect(target()).toBeNull()
+    const heading = document.createElement('h2')
+    heading.id = 'batch-history-heading'
+    document.body.append(heading)
+    vi.spyOn(heading, 'getClientRects').mockReturnValue([{}] as unknown as DOMRectList)
+    vi.spyOn(heading, 'getBoundingClientRect').mockReturnValue({ width: 200, height: 30 } as DOMRect)
+    expect(target()).toBe(heading)
+    await wrapper.findComponent({ name: 'ElTour' }).vm.$emit('update:current', 2)
+    expect(wrapper.findAllComponents({ name: 'ElTourStep' })[2].props('target')).toBe(target)
+    vi.spyOn(heading, 'getBoundingClientRect').mockReturnValue({ width: 200, height: 10000 } as DOMRect)
+    expect(target()).toBeNull()
+    expect(tutorialSteps('single-home')[2].target).toBe('#single-history-heading')
     wrapper.unmount()
   })
 })

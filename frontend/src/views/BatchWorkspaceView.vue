@@ -40,6 +40,7 @@ import { applyBulkField, defaultCustomPricing, draftFingerprint, type BulkField 
 import PageHeader from '../components/PageHeader.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import WorkspaceHelp from '../components/WorkspaceHelp.vue'
+import UnsavedChangesDialog from '../components/UnsavedChangesDialog.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -50,6 +51,7 @@ const localDraft = ref<ProductDraft | null>(null)
 const draftCache = ref<Record<string, ProductDraft>>({})
 const draftBaselines = ref<Record<string, string>>({})
 const savingDrafts = ref(false)
+const unsavedDialog = ref<InstanceType<typeof UnsavedChangesDialog> | null>(null)
 const bulkDialog = ref(false)
 const bulkProductIds = ref<string[]>([])
 const bulkField = ref<BulkField>('title_prefix')
@@ -577,12 +579,11 @@ watch(() => selected.value?.id, () => {
 const save = useMutation({
   mutationFn: async () => {
     if (executionActive.value) throw new Error('批次执行期间不能修改输入')
-    if (!localDraft.value) throw new Error('请选择商品')
     savingDrafts.value = true
-    const currentId = localDraft.value.id
+    const currentId = localDraft.value?.id
     let current = localDraft.value
     try {
-      for (const id of new Set([...dirtyProductIds.value, currentId])) {
+      for (const id of new Set([...dirtyProductIds.value, ...(currentId ? [currentId] : [])])) {
         const product = await api.saveProduct(JSON.parse(JSON.stringify(draftCache.value[id])) as ProductDraft)
         const saved = cloneDraft(product)
         draftCache.value[id] = saved
@@ -610,15 +611,18 @@ const save = useMutation({
 
 async function confirmUnsavedAction(): Promise<boolean> {
   if (!hasUnsavedChanges.value) return true
-  try {
-    await ElMessageBox.confirm(`还有 ${dirtyProductIds.value.length} 个商品或公共信息未保存。是否保存后继续？`, '存在未保存的修改', {
-      confirmButtonText: '保存并继续', cancelButtonText: '留在当前页面', type: 'warning',
-    })
-    await save.mutateAsync()
+  const choice = await unsavedDialog.value?.ask()
+  if (choice === 'discard') {
+    const restored = Object.fromEntries(products.value.map(product => [product.id, cloneDraft(product)]))
+    draftBaselines.value = Object.fromEntries(Object.entries(restored).map(([id, draft]) => [id, draftFingerprint(draft)]))
+    draftCache.value = restored
+    localDraft.value = restored[store.selectedProductId] ?? null
+    xiaohongshuSettings.value = xiaohongshuExport.data.value ? { ...xiaohongshuExport.data.value.settings } : null
+    xiaohongshuDirty.value = false
+    conflictMessage.value = ''
     return true
-  } catch {
-    return false
   }
+  return choice === 'saved'
 }
 async function loadServerDraft() {
   if (!selected.value || !localDraft.value) return
@@ -646,8 +650,8 @@ function beforeUnload(event: BeforeUnloadEvent) {
   event.returnValue = ''
 }
 window.addEventListener('beforeunload', beforeUnload)
-async function beforeTabLeave(next: string | number) {
-  return next === 'review' || await confirmUnsavedAction()
+async function beforeTabLeave() {
+  return await confirmUnsavedAction()
 }
 
 const bulkFields = computed(() => [
@@ -1073,9 +1077,13 @@ async function removeSku(index: number) {
   const linkedAssets = localDraft.value.assets.filter((asset) => asset.sku_id === sku.id)
   const dedicatedAssets = linkedAssets.filter((asset) => slottedAssetRoles.has(asset.role))
   if (dedicatedAssets.length) {
-    await ElMessageBox.confirm(`有 ${dedicatedAssets.length} 张 SKU/规格专用图片关联此 SKU，删除后将移至“其他”并取消 SKU 关联。`, '删除 SKU', {
-      confirmButtonText: '删除并移至其他', type: 'warning',
-    })
+    try {
+      await ElMessageBox.confirm(`有 ${dedicatedAssets.length} 张 SKU/规格专用图片关联此 SKU，删除后将移至“其他”并取消 SKU 关联。`, '删除 SKU', {
+        confirmButtonText: '删除并移至其他', cancelButtonText: '保留 SKU', type: 'warning',
+      })
+    } catch {
+      return
+    }
   }
   linkedAssets.forEach((asset) => {
     if (slottedAssetRoles.has(asset.role)) asset.role = 'other'
@@ -1288,6 +1296,7 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="page workspace-page">
+    <UnsavedChangesDialog ref="unsavedDialog" :save="() => save.mutateAsync()" />
     <PageHeader :title="batch.data.value?.name ?? '批次'" compact>
       <template #leading><el-button :icon="ArrowLeft" circle title="返回批次列表" aria-label="返回批次列表" @click="router.push('/')" /></template>
       <template #description><p class="batch-metadata"><span>{{ products.length }} 个商品 / {{ batch.data.value?.sku_count ?? 0 }} 个 SKU</span><span>{{ batch.data.value?.product_source === 'taobao' ? '淘宝源' : '亚马逊源' }}</span><span>图片文案 {{ batch.data.value?.image_text_language === 'zh-CN' ? '中文' : 'English' }}</span><span>{{ templateLabel }}</span></p></template>
@@ -1296,15 +1305,15 @@ onBeforeUnmount(() => {
 
     <nav class="workspace-actions" aria-label="商品生产操作步骤">
       <section class="workspace-action-group" aria-labelledby="prepare-heading">
-        <div class="workspace-step-label"><span>1</span><strong id="prepare-heading">准备商品</strong><small>按资料类型二选一</small></div>
+        <div class="workspace-step-label"><span>1</span><strong id="prepare-heading">准备商品</strong><small>文件或图片</small></div>
         <div class="workspace-action-buttons"><el-button id="workspace-import" :icon="Upload" :disabled="editingLocked" @click="uploadDialog = true">导入文件</el-button><el-button id="workspace-process" :icon="Plus" :disabled="editingLocked || !(isMiaoshouForm || isAmazonForm)" @click="processingDialog = true">商品处理</el-button></div>
       </section>
       <section class="workspace-action-group" aria-labelledby="review-heading">
-        <div class="workspace-step-label"><span>2</span><strong id="review-heading">核对并保存</strong><small :class="{ 'has-pending-edits': dirtyProductIds.length }">{{ dirtyProductIds.length ? `${dirtyProductIds.length} 个商品未保存` : '修改已保留，统一保存' }}</small></div>
+        <div class="workspace-step-label"><span>2</span><strong id="review-heading">核对并保存</strong><small :class="{ 'has-pending-edits': dirtyProductIds.length }">{{ dirtyProductIds.length ? `${dirtyProductIds.length} 个商品未保存` : '已保存' }}</small></div>
         <div class="workspace-action-buttons"><el-button id="workspace-save" :icon="Save" :loading="save.isPending.value" :disabled="!localDraft || editingLocked" @click="save.mutate()">保存草稿</el-button><el-button id="workspace-bulk-edit" :icon="Clipboard" :disabled="!products.length || editingLocked" @click="bulkDialog = true">批量修改</el-button></div>
       </section>
       <section class="workspace-action-group" aria-labelledby="run-heading">
-        <div class="workspace-step-label"><span>3</span><strong id="run-heading">运行与交付</strong><small>{{ runDisabledReason || '整批校验后启动，结果中心下载' }}</small></div>
+        <div class="workspace-step-label"><span>3</span><strong id="run-heading">运行与交付</strong><small :title="runDisabledReason || '整批校验后启动，结果中心下载'">{{ runDisabledReason || '核对后运行' }}</small></div>
         <div class="workspace-action-buttons"><el-tooltip :content="runDisabledReason" :disabled="!runDisabledReason" placement="bottom"><span><el-button id="workspace-run" type="primary" :icon="Play" :loading="runPending" :disabled="!products.length || executionActive || assetPending || translationPending || save.isPending.value || importsBlockRun" @click="confirmAndRun">确认并运行</el-button></span></el-tooltip></div>
       </section>
     </nav>

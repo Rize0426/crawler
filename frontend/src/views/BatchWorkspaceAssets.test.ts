@@ -76,7 +76,7 @@ async function mountPage() {
     plugins: [createPinia(), router, [VueQueryPlugin, { queryClient }]],
     directives: { loading: {} },
     stubs: {
-      PageHeader: false, StatusBadge: false,
+      PageHeader: false, StatusBadge: false, UnsavedChangesDialog: false,
       ElTabs: { name: 'ElTabs', props: ['beforeLeave'], template: '<div><slot /></div>' }, ElTabPane: passthrough, ElForm: passthrough, ElTooltip: passthrough,
       ElCollapse: passthrough,
       ElCollapseItem: { props: ['name'], template: '<section class="generated-product-results"><header><slot name="title" /></header><slot /></section>' },
@@ -211,17 +211,79 @@ describe('workspace navigation and import monitor', () => {
     expect(api.saveProduct).toHaveBeenCalledTimes(3)
   })
 
-  it('warns before leaving review and keeps changes if saving fails or is cancelled', async () => {
+  it('warns before leaving review and keeps changes if saving fails or the user stays', async () => {
     await mountPage()
     await wrapper.find('[data-label="商品标题"] input').setValue('Pending edit')
     const leave = wrapper.findComponent({ name: 'ElTabs' }).props('beforeLeave') as (next: string) => Promise<boolean>
-    confirm.mockRejectedValueOnce('cancel')
-    expect(await leave('results')).toBe(false)
+    const cancelled = leave('results')
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '留在当前页面')!.trigger('click')
+    expect(await cancelled).toBe(false)
     expect(api.saveProduct).not.toHaveBeenCalled()
     vi.mocked(api.saveProduct).mockRejectedValueOnce(new Error('Offline'))
-    expect(await leave('results')).toBe(false)
-    expect(await leave('results')).toBe(true)
+    const saved = leave('results')
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '保存并继续')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.findAllComponents({ name: 'ElAlert' }).some(alert => alert.attributes('title') === 'Offline')).toBe(true)
+    expect(wrapper.find<HTMLInputElement>('[data-label="商品标题"] input').element.value).toBe('Pending edit')
+    await wrapper.findAll('button').find(button => button.text() === '保存并继续')!.trigger('click')
+    expect(await saved).toBe(true)
     expect(server.products[0].title.value).toBe('Pending edit')
+  })
+
+  it('discards every product edit on tab changes without writing to the server', async () => {
+    const second = product()
+    second.id = 'product-2'
+    server.products.push(second)
+    await mountPage()
+    await wrapper.find('[data-label="商品标题"] input').setValue('Discard first')
+    await wrapper.findAll('.product-item')[1].trigger('click')
+    await wrapper.find('[data-label="商品标题"] input').setValue('Discard second')
+    const leave = wrapper.findComponent({ name: 'ElTabs' }).props('beforeLeave') as () => Promise<boolean>
+    const pending = leave()
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '放弃修改并继续')!.trigger('click')
+    expect(await pending).toBe(true)
+    expect(api.saveProduct).not.toHaveBeenCalled()
+    expect(wrapper.find<HTMLInputElement>('[data-label="商品标题"] input').element.value).toBe('Original title')
+    await wrapper.findAll('.product-item')[0].trigger('click')
+    expect(wrapper.find<HTMLInputElement>('[data-label="商品标题"] input').element.value).toBe('Original title')
+    expect(wrapper.find('.workspace-actions').text()).not.toContain('未保存')
+    expect(await leave()).toBe(true)
+  })
+
+  it('lets common settings be discarded when returning to review', async () => {
+    server.template_key = 'douyin-miaoshou-v1'
+    await mountPage()
+    useWorkspaceStore().activeTab = 'results'
+    await flushPromises()
+    const settings = wrapper.findAll('[data-label="小红书品牌"] input')
+    expect(settings).toHaveLength(2)
+    await settings[1].setValue('Discard brand')
+    const leave = wrapper.findComponent({ name: 'ElTabs' }).props('beforeLeave') as (next: string) => Promise<boolean>
+    const pending = leave('review')
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '放弃修改并继续')!.trigger('click')
+    expect(await pending).toBe(true)
+    expect(api.saveXiaohongshuSettings).not.toHaveBeenCalled()
+    expect((settings[1].element as HTMLInputElement).value).toBe('奇思')
+  })
+
+  it('saves common settings before leaving an empty batch', async () => {
+    server.template_key = 'douyin-miaoshou-v1'
+    server.products = []
+    await mountPage()
+    useWorkspaceStore().activeTab = 'results'
+    await flushPromises()
+    await wrapper.find('[data-label="小红书品牌"] input').setValue('New shared brand')
+    const leave = wrapper.findComponent({ name: 'ElTabs' }).props('beforeLeave') as (next: string) => Promise<boolean>
+    const pending = leave('review')
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '保存并继续')!.trigger('click')
+    expect(await pending).toBe(true)
+    expect(api.saveXiaohongshuSettings).toHaveBeenCalledWith('batch-1', expect.objectContaining({ brand: 'New shared brand' }))
+    expect(api.saveProduct).not.toHaveBeenCalled()
   })
 
   it('only warns on browser unload when there are pending changes', async () => {

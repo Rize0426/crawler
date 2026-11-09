@@ -64,8 +64,9 @@ async function main() {
       assert.equal(workspace.label, '15px')
       assert.equal(workspace.input, '15px')
       assert.equal(workspace.overflow, false)
-      assert.ok(workspace.editor.height > 500)
       await page.screenshot({ path: path.join(output, 'live-crossborder-1366.png'), fullPage: true })
+      assert.ok(workspace.editor.height >= workspace.viewport.height / 2, JSON.stringify(workspace))
+      assert.ok(workspace.editor.bottom <= workspace.viewport.height + 1, JSON.stringify(workspace))
       await page.setViewportSize({ width: 1600, height: 900 })
       await page.screenshot({ path: path.join(output, 'live-crossborder-1600.png'), fullPage: true })
     }

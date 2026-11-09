@@ -108,14 +108,14 @@ onMounted(loadJobs)
       <el-button id="single-create" type="primary" :icon="ImagePlus" @click="createJob">新建任务</el-button>
     </PageHeader>
 
-    <div class="metric-strip single-image-metrics">
+    <div id="single-summary" class="metric-strip single-image-metrics">
       <StatCard label="历史任务" :value="jobs.length" :icon="Images" tone="blue" :loading="loading" />
       <StatCard label="已完成" :value="completedCount" :icon="CheckCircle2" tone="green" :loading="loading" />
       <StatCard label="进行中" :value="runningCount" :icon="Clock3" :loading="loading" />
     </div>
 
     <el-alert v-if="loadError" title="历史任务加载失败，请检查 API 服务后重试" :description="loadErrorMessage" type="error" show-icon :closable="false" />
-    <div class="collection-heading"><h2>生成记录 <span class="count-label">{{ jobs.length }}</span></h2></div>
+    <div class="collection-heading"><h2 id="single-history-heading">生成记录 <span class="count-label">{{ jobs.length }}</span></h2></div>
     <el-table v-loading="loading" :data="jobs" class="data-table single-image-history-table" empty-text="尚无历史生图任务" @row-click="openJob">
       <template #empty><EmptyState :icon="Images" :title="loadError ? '暂时无法获取任务' : '还没有生图任务'" :description="loadError ? '请检查服务后重新加载。' : '上传商品主图，开始生产商品视觉素材。'"><el-button v-if="!loadError" type="primary" :icon="ImagePlus" @click="createJob">新建任务</el-button><el-button v-else :icon="RefreshCw" @click="loadJobs">重新加载</el-button></EmptyState></template>
       <el-table-column label="商品图" width="92">
@@ -126,7 +126,7 @@ onMounted(loadJobs)
       </el-table-column>
       <el-table-column label="任务" min-width="250">
         <template #default="scope">
-          <router-link class="history-title table-name" :to="{ name: 'single-image-job', params: { jobId: scope.row.id } }" :title="scope.row.product_name || scope.row.product_title || '未命名商品'" @click.stop="openJob(asSingleImageJob(scope.row))">{{ scope.row.product_name || scope.row.product_title || '未命名商品' }}</router-link>
+          <router-link class="history-title table-name" :to="{ name: 'single-image-job', params: { jobId: scope.row.id } }" :title="scope.row.product_name || scope.row.product_title || '未命名商品'" @click.stop>{{ scope.row.product_name || scope.row.product_title || '未命名商品' }}</router-link>
           <small class="history-id">{{ scope.row.id }}</small>
         </template>
       </el-table-column>

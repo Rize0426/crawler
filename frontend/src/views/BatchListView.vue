@@ -28,11 +28,13 @@ import WorkspaceHelp from '../components/WorkspaceHelp.vue'
 const router = useRouter()
 const queryClient = useQueryClient()
 const dialogVisible = ref(false)
+const createTourOpen = ref(false)
 const batchName = ref('')
 const productSource = 'amazon' as const
 const imageTextLanguage = ref<'zh-CN' | 'en'>('en')
 const templateKey = ref('amazon-us-v1')
 watch(templateKey, (key) => {
+  if (key === 'amazon-us-v1') imageTextLanguage.value = 'en'
   if (key === 'douyin-miaoshou-v1') imageTextLanguage.value = 'zh-CN'
   if (key === 'miaoshou-crossborder-v1') imageTextLanguage.value = 'en'
 })
@@ -50,6 +52,10 @@ const createBatch = useMutation({
     await router.push(`/batches/${batch.id}`)
   },
 })
+function submitBatch() {
+  if (!batchName.value.trim() || createBatch.isPending.value || !templates.data.value?.some(item => item.key === templateKey.value)) return
+  createBatch.mutate()
+}
 
 async function removeBatch(batch: BatchSummary) {
   try {
@@ -114,14 +120,14 @@ const templateWidth = computed(() => textColumnWidth(
       <el-button id="batch-create" type="primary" :icon="Plus" @click="dialogVisible = true">新建批次</el-button>
     </PageHeader>
 
-    <div class="metric-strip">
+    <div id="batch-summary" class="metric-strip">
       <StatCard label="批次数" :value="batches.data.value?.length ?? 0" :icon="Boxes" tone="blue" :loading="batches.isLoading.value" />
       <StatCard label="商品数" :value="batches.data.value?.reduce((sum, item) => sum + item.product_count, 0) ?? 0" :icon="Package" :loading="batches.isLoading.value" />
       <StatCard label="SKU 行数" :value="batches.data.value?.reduce((sum, item) => sum + item.sku_count, 0) ?? 0" :icon="FileSpreadsheet" :loading="batches.isLoading.value" />
     </div>
 
     <el-alert v-if="batches.isError.value" title="批次加载失败，请检查 API 服务后重试" :description="batches.error.value?.message" type="error" show-icon :closable="false" />
-    <div class="collection-heading"><h2>全部批次 <span class="count-label">{{ batches.data.value?.length ?? 0 }}</span></h2></div>
+    <div class="collection-heading"><h2 id="batch-history-heading">全部批次 <span class="count-label">{{ batches.data.value?.length ?? 0 }}</span></h2></div>
     <el-table v-loading="batches.isLoading.value" :data="batches.data.value ?? []" class="data-table batch-table" :fit="true" empty-text="尚无批次" @row-click="(row: BatchSummary) => router.push(`/batches/${row.id}`)">
       <template #empty><EmptyState :icon="Boxes" :title="batches.isError.value ? '暂时无法获取批次' : '创建你的第一个生产批次'" :description="batches.isError.value ? '请检查服务后重新加载。' : '集中整理商品、SKU 与图片，完成物料生产与数据包交付。'"><el-button v-if="!batches.isError.value" type="primary" :icon="Plus" @click="dialogVisible = true">新建批次</el-button><el-button v-else :icon="RefreshCw" @click="batches.refetch()">重新加载</el-button></EmptyState></template>
       <el-table-column prop="name" label="批次" :min-width="batchNameWidth" show-overflow-tooltip><template #default="scope"><div class="batch-name-cell"><span class="batch-glyph"><Boxes :size="16" /></span><router-link class="table-name" :to="`/batches/${scope.row.id}`" @click.stop>{{ scope.row.name }}</router-link></div></template></el-table-column>
@@ -138,26 +144,27 @@ const templateWidth = computed(() => textColumnWidth(
       </el-table-column>
     </el-table>
 
-    <el-dialog v-model="dialogVisible" title="新建批次" width="420px" class="batch-create-dialog">
-      <WorkspaceHelp context="batch-create" />
-      <el-form label-position="top" @submit.prevent="createBatch.mutate()">
+    <el-dialog v-model="dialogVisible" title="新建批次" width="420px" class="batch-create-dialog" :close-on-click-modal="false" :close-on-press-escape="!createTourOpen && !createBatch.isPending.value" :show-close="!createBatch.isPending.value">
+      <WorkspaceHelp context="batch-create" @active="createTourOpen = $event" />
+      <el-form label-position="top" :disabled="createBatch.isPending.value" @submit.prevent="submitBatch">
         <el-alert v-if="createBatch.isError.value" :title="createBatch.error.value?.message ?? '批次创建失败'" type="error" show-icon :closable="false" />
-        <el-form-item label="批次名称" required><el-input v-model="batchName" autofocus maxlength="120" placeholder="例如：秋冬家居 · 第一期" /></el-form-item>
+        <el-form-item label="批次名称" for="batch-name" required><el-input id="batch-name" v-model="batchName" autofocus maxlength="120" placeholder="例如：秋冬家居 · 第一期" /></el-form-item>
         <el-form-item label="商品数据源" required>
           <div class="fixed-product-source"><Package :size="16" />亚马逊源</div>
         </el-form-item>
         <el-form-item label="生成图片文案" required>
           <el-segmented v-model="imageTextLanguage" :disabled="templateKey !== 'amazon-us-v1'" :options="[{ label: '中文', value: 'zh-CN' }, { label: 'English', value: 'en' }]" />
         </el-form-item>
-        <el-form-item label="目标平台模板" required>
-          <el-select v-model="templateKey" style="width: 100%">
+        <el-form-item label="目标平台模板" for="batch-template" required>
+          <el-select id="batch-template" v-model="templateKey" style="width: 100%" :loading="templates.isLoading.value">
             <el-option v-for="item in templates.data.value ?? []" :key="item.key" :label="item.label" :value="item.key" />
           </el-select>
         </el-form-item>
+        <el-alert v-if="templates.isError.value" title="平台模板加载失败，请重试" type="error" show-icon :closable="false"><el-button text @click="templates.refetch()">重新加载</el-button></el-alert>
       </el-form>
       <template #footer>
-        <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="createBatch.isPending.value" :disabled="!batchName.trim()" @click="createBatch.mutate()">创建</el-button>
+        <el-button :disabled="createBatch.isPending.value" @click="dialogVisible = false">取消</el-button>
+        <el-button id="batch-submit" type="primary" :loading="createBatch.isPending.value" :disabled="!batchName.trim() || !templates.data.value?.some(item => item.key === templateKey)" @click="submitBatch">创建</el-button>
       </template>
     </el-dialog>
   </section>

@@ -10,17 +10,22 @@ import {
   ElSwitch,
   ElTag,
   ElUpload,
+  type UploadInstance,
+  type UploadRawFile,
   type UploadFile,
 } from 'element-plus'
-import { useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import { ArrowLeft, Clipboard, Download, Images, LoaderCircle, Play, RotateCcw, SlidersHorizontal, Square, Upload } from 'lucide-vue-next'
 import { api, type ManagedFile, type SingleImageJob } from '../api/client'
 import { copyText } from '../utils/clipboard'
 import PageHeader from '../components/PageHeader.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import WorkspaceHelp from '../components/WorkspaceHelp.vue'
+import UnsavedChangesDialog from '../components/UnsavedChangesDialog.vue'
 
 const selectedFile = ref<File | null>(null)
+const imageUpload = ref<UploadInstance | null>(null)
+const unsavedDialog = ref<InstanceType<typeof UnsavedChangesDialog> | null>(null)
 const localPreview = ref('')
 const productSource = ref<'amazon'>('amazon')
 const imageTextLanguage = ref<'zh-CN' | 'en'>('en')
@@ -60,12 +65,41 @@ const slots = Object.keys(slotLabels)
 const productMainSlots = new Set(['00_product_main_plain', '00_product_main_text'])
 const inputFile = computed(() => job.value?.files.find((item) => item.kind === 'input'))
 const referenceFiles = computed(() => job.value?.files.filter((item) => item.kind === 'reference') ?? [])
+const hasUnsavedInput = computed(() => !job.value && Boolean(
+  selectedFile.value || productTitle.value || productName.value || productInfo.value
+  || uploadToOss.value || imageTextLanguage.value !== 'en',
+))
 function onFileChange(file: UploadFile) {
   if (!file.raw) return
+  if (!/\.(jpe?g|png|webp)$/i.test(file.raw.name) || !file.raw.size) {
+    ElMessage.error('请选择非空的 JPG、PNG 或 WebP 图片')
+    imageUpload.value?.clearFiles()
+    return
+  }
   if (localPreview.value) URL.revokeObjectURL(localPreview.value)
   selectedFile.value = file.raw
   localPreview.value = URL.createObjectURL(file.raw)
 }
+function replaceImage(files: File[]) {
+  const replacement = files[0]
+  if (!replacement) return
+  imageUpload.value?.clearFiles()
+  imageUpload.value?.handleStart(replacement as UploadRawFile)
+}
+async function confirmLeave() {
+  if (job.value) return true
+  if (submitting.value) return false
+  if (!hasUnsavedInput.value) return true
+  return await unsavedDialog.value?.ask() === 'discard'
+}
+function beforeUnload(event: BeforeUnloadEvent) {
+  if (!hasUnsavedInput.value) return
+  event.preventDefault()
+  event.returnValue = ''
+}
+onBeforeRouteLeave(confirmLeave)
+onBeforeRouteUpdate(confirmLeave)
+window.addEventListener('beforeunload', beforeUnload)
 
 function fileFor(slot: string): ManagedFile | undefined {
   return job.value?.files.find((item) => item.kind === 'generated' && item.slot === slot)
@@ -177,6 +211,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', beforeUnload)
   events?.close()
   window.clearInterval(pollTimer)
   if (localPreview.value) URL.revokeObjectURL(localPreview.value)
@@ -185,6 +220,7 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="page single-image-page">
+    <UnsavedChangesDialog ref="unsavedDialog" description="尚未提交生成任务。离开后，已选择的图片、文案和设置将被清空。" />
     <PageHeader :title="job ? '单图生图任务' : '新建单图生图任务'" :description="job ? `${statusLabel[job.status] ?? job.status} · ${job.product_source === 'taobao' ? '淘宝源' : '亚马逊源'} · ${job.image_text_language === 'zh-CN' ? '中文' : 'English'}` : undefined">
       <WorkspaceHelp :context="job ? 'single-job' : 'single-create'" />
       <el-button :icon="ArrowLeft" @click="router.push({ name: 'single-image' })">返回首页</el-button>
@@ -193,7 +229,7 @@ onBeforeUnmount(() => {
     <div v-if="!job" class="single-submit-layout">
       <section class="upload-surface">
         <div class="studio-section-heading"><h2><Images :size="17" />商品原图</h2><span>{{ selectedFile ? '已选择图片' : '待上传' }}</span></div>
-        <el-upload drag :auto-upload="false" :show-file-list="false" :limit="1" accept=".jpg,.jpeg,.png,.webp" :on-change="onFileChange">
+        <el-upload ref="imageUpload" drag :auto-upload="false" :show-file-list="false" :limit="1" :disabled="submitting" accept=".jpg,.jpeg,.png,.webp" :on-change="onFileChange" :on-exceed="replaceImage">
           <img v-if="localPreview" :src="localPreview" alt="待生成商品图" />
           <div v-else class="upload-placeholder"><span class="upload-icon"><Upload :size="28" :stroke-width="1.5" /></span><strong>拖入商品主图</strong><span>或点击选择本地图片</span><small>JPG · PNG · WebP</small></div>
         </el-upload>
@@ -207,7 +243,7 @@ onBeforeUnmount(() => {
         <div class="control-group"><label for="single-product-name">商品名称</label><el-input id="single-product-name" v-model="productName" maxlength="200" /></div>
         <div class="control-group"><label for="single-product-info">商品信息</label><el-input id="single-product-info" v-model="productInfo" type="textarea" :rows="4" maxlength="2000" resize="vertical" /></div>
         <div class="control-line"><span><strong>上传 OSS</strong><small>{{ uploadToOss ? '公网 HTTPS' : '本地鉴权地址' }}</small></span><el-switch v-model="uploadToOss" aria-label="上传 OSS" /></div>
-        <el-button type="primary" size="large" :icon="Play" :disabled="!selectedFile" :loading="submitting" @click="start">开始生成</el-button>
+        <el-button id="single-start" type="primary" size="large" :icon="Play" :disabled="!selectedFile" :loading="submitting" @click="start">开始生成</el-button>
       </aside>
     </div>
 
@@ -229,7 +265,7 @@ onBeforeUnmount(() => {
         <article v-for="(file, index) in referenceFiles" :key="file.id"><span>参考图 {{ index + 1 }}</span><img :src="file.url" :alt="`参考图 ${index + 1}`" /></article>
       </section>
 
-      <div class="collection-heading"><h2>生成成果 <span class="count-label">{{ job.result.images_ok ?? 0 }} / {{ slots.length }}</span></h2><StatusBadge :status="job.status" :label="statusLabel[job.status] ?? job.status" /></div>
+      <div class="collection-heading"><h2 id="single-results-heading">生成成果 <span class="count-label">{{ job.result.images_ok ?? 0 }} / {{ slots.length }}</span></h2><StatusBadge :status="job.status" :label="statusLabel[job.status] ?? job.status" /></div>
       <section class="single-results">
         <article v-for="slot in slots" :key="slot" class="result-item" :class="{ 'is-square': productMainSlots.has(slot) }">
           <header><strong>{{ slotLabels[slot] }}</strong><el-tag v-if="fileFor(slot)" size="small" :type="fileFor(slot)?.public_verified ? 'success' : 'info'">{{ fileFor(slot)?.public_verified ? '公网' : '本地' }}</el-tag></header>
@@ -241,10 +277,10 @@ onBeforeUnmount(() => {
           </div>
           <footer>
             <template v-if="fileFor(slot)">
-              <el-button :icon="Clipboard" circle title="复制 URL" @click="copyUrl(fileFor(slot)!)" />
-              <el-button :icon="Download" circle title="下载原图" tag="a" :href="`${fileFor(slot)!.url}?download=true`" />
+              <el-button :icon="Clipboard" circle title="复制 URL" aria-label="复制 URL" @click="copyUrl(fileFor(slot)!)" />
+              <el-button :icon="Download" circle title="下载原图" aria-label="下载原图" tag="a" :href="`${fileFor(slot)!.url}?download=true`" />
             </template>
-            <el-button v-if="canRetrySlot(slot)" :icon="RotateCcw" circle title="重试此图片" :loading="retryingSlot === slot" :disabled="retryingSlot !== ''" @click="retry(slot)" />
+            <el-button v-if="canRetrySlot(slot)" :icon="RotateCcw" circle title="重试此图片" aria-label="重试此图片" :loading="retryingSlot === slot" :disabled="retryingSlot !== ''" @click="retry(slot)" />
           </footer>
         </article>
       </section>

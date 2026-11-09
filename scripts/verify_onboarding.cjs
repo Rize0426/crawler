@@ -1,0 +1,181 @@
+/* Browser regression checks use isolated API fixtures and never submit live work. */
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+const { pathToFileURL } = require('node:url')
+const { attachFixtures } = require('./verify_frontend_ui.cjs')
+const root = path.resolve(__dirname, '..')
+const frontend = path.join(root, 'frontend')
+const output = path.join(root, '.review-artifacts', 'onboarding')
+const modules = process.env.CODEX_NODE_MODULES || 'C:/Users/Lei Lab/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules'
+const { chromium } = require(path.join(modules, 'playwright'))
+
+async function main() {
+  fs.mkdirSync(output, { recursive: true })
+  const { createServer } = await import(pathToFileURL(path.join(frontend, 'node_modules/vite/dist/node/index.js')).href)
+  const server = await createServer({ root: frontend, configFile: path.join(frontend, 'vite.config.ts'), server: { host: '127.0.0.1', port: 0 } })
+  await server.listen()
+  const browser = await chromium.launch({ headless: true, args: ['--disable-features=OverlayScrollbar,OverlayScrollbars'] })
+  const errors = []
+  const results = []
+  try {
+    const context = await browser.newContext()
+    const page = await context.newPage()
+    page.on('pageerror', error => errors.push(error.message))
+    await attachFixtures(page)
+    const base = server.resolvedUrls.local[0].replace(/\/$/, '')
+    const tour = page.locator('.el-tour__content')
+    async function assertTourVisible() {
+      await tour.waitFor()
+      await page.waitForTimeout(180)
+      const rect = await tour.boundingBox()
+      const size = page.viewportSize()
+      assert.ok(rect.x >= -1 && rect.y >= -1 && rect.x + rect.width <= size.width + 1 && rect.y + rect.height <= size.height + 1, `Tour outside viewport: ${JSON.stringify(rect)}`)
+      const onTop = await tour.evaluate(element => {
+        const button = element.querySelector('.el-tour-buttons button:last-child')
+        const r = button.getBoundingClientRect()
+        return element.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
+      })
+      assert.ok(onTop, 'Tour buttons covered by another overlay')
+    }
+    async function finishTour(steps = 3) {
+      for (let step = 1; step <= steps; step++) {
+        await assertTourVisible()
+        await page.screenshot({ path: path.join(output, `tour-${results.length}-${step}.png`) })
+        await tour.getByRole('button', { name: step === steps ? '完成教学' : '下一步', exact: true }).click()
+      }
+      await tour.waitFor({ state: 'detached' })
+      await page.waitForTimeout(260)
+    }
+    async function anchorPositions() {
+      return page.evaluate(() => ['.page-header h1', '.page-header .header-actions', '.metric-strip', '.sidebar'].map(selector => {
+        const box = document.querySelector(selector)?.getBoundingClientRect()
+        return box ? { x: box.x, width: box.width } : null
+      }))
+    }
+    function assertNoShift(before, after) {
+      before.forEach((box, i) => {
+        if (box && after[i]) {
+          assert.ok(Math.abs(box.x - after[i].x) <= 1, `Horizontal shift: ${JSON.stringify({ before, after })}`)
+          assert.ok(Math.abs(box.width - after[i].width) <= 1, `Width shift: ${JSON.stringify({ before, after })}`)
+        }
+      })
+    }
+    for (const size of [{ width: 1366, height: 768 }, { width: 390, height: 844 }, { width: 320, height: 568 }]) {
+      await page.setViewportSize(size)
+      for (const url of ['/', '/single-image']) {
+        await page.goto(base + url)
+        await page.locator('.data-table').waitFor()
+        await page.waitForTimeout(300)
+        const positions = await anchorPositions()
+        await page.getByRole('button', { name: '实操教学', exact: true }).click()
+        await assertTourVisible()
+        assertNoShift(positions, await anchorPositions())
+        await finishTour()
+        assertNoShift(positions, await anchorPositions())
+        await page.getByRole('button', { name: '刷新', exact: true }).click()
+        results.push({ page: url, ...size, tourCompleted: true, noHorizontalShift: true })
+      }
+      await page.goto(base)
+      await page.locator('.data-table').waitFor()
+      const dialogPositions = await anchorPositions()
+      await page.getByRole('button', { name: '新建批次', exact: true }).first().click()
+      const dialog = page.locator('.batch-create-dialog')
+      await dialog.waitFor()
+      assertNoShift(dialogPositions, await anchorPositions())
+      await dialog.getByRole('button', { name: '实操教学', exact: true }).click()
+      await finishTour()
+      await dialog.locator('#batch-name').fill('保留名称')
+      await dialog.getByRole('button', { name: '实操教学', exact: true }).click()
+      await assertTourVisible()
+      await page.keyboard.press('Escape')
+      await tour.waitFor({ state: 'detached' })
+      await dialog.waitFor()
+      assert.equal(await dialog.locator('#batch-name').inputValue(), '保留名称')
+      await dialog.getByRole('button', { name: '取消', exact: true }).click()
+      await page.waitForTimeout(300)
+      assertNoShift(dialogPositions, await anchorPositions())
+      results.push({ page: 'batch-create', ...size, dialogTourCompleted: true, escapePreservesForm: true })
+
+      await page.goto(base + '/single-image/new')
+      await page.getByRole('button', { name: '实操教学', exact: true }).click()
+      await finishTour()
+      await page.goto(base + '/single-image/jobs/image-job-3')
+      await page.locator('.single-results').waitFor()
+      await page.getByRole('button', { name: '实操教学', exact: true }).click()
+      await finishTour()
+      await page.goto(base + '/batches/ui-preview')
+      await page.locator('.product-item').first().waitFor()
+      await page.getByRole('button', { name: '实操教学', exact: true }).click()
+      await finishTour(7)
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, 'Workspace horizontal overflow')
+      assert.equal(await page.locator('.main-nav').evaluate(element => {
+        const r = element.getBoundingClientRect()
+        return [...element.querySelectorAll('a')].some(link => link.getBoundingClientRect().right > Math.min(innerWidth, r.right) + 1)
+      }), false, 'Navigation links clipped')
+      results.push({ page: 'workspace-and-single', ...size, tutorialsCompleted: true })
+      await page.goto(base + '/help')
+      await page.locator('.help-reading-toolbar .el-segmented__item').filter({ hasText: '单图生图' }).click()
+      await page.locator('.help-reading-toolbar .el-segmented__item').filter({ hasText: '常见问题' }).click()
+      await page.getByRole('button', { name: '大字阅读' }).click()
+      assert.ok(await page.locator('.help-large-text').count())
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
+      await page.screenshot({ path: path.join(output, `help-${size.width}.png`), fullPage: true })
+    }
+    await page.setViewportSize({ width: 1366, height: 768 })
+    await page.goto(base + '/batches/ui-preview')
+    await page.locator('.product-item').first().waitFor()
+    const title = page.locator('.editor .el-input__inner').first()
+    const original = await title.inputValue()
+    await title.fill('准备放弃的修改')
+    await page.getByRole('tab', { name: '结果中心', exact: true }).click()
+    const unsaved = page.locator('.unsaved-changes-dialog')
+    await unsaved.getByRole('button', { name: '留在当前页面' }).click()
+    assert.equal(await title.inputValue(), '准备放弃的修改')
+    await page.getByRole('tab', { name: '结果中心', exact: true }).click()
+    await unsaved.getByRole('button', { name: '放弃修改并继续' }).click()
+    await page.getByRole('tab', { name: '批次审核', exact: true }).click()
+    assert.equal(await title.inputValue(), original)
+    await title.fill('导航时放弃')
+    await page.getByRole('link', { name: '单图生图', exact: true }).click()
+    await unsaved.getByRole('button', { name: '放弃修改并继续' }).click()
+    await page.waitForURL(base + '/single-image')
+    results.push({ unsavedEdits: ['stay retains edits', 'discard restores draft on tab change', 'discard allows route navigation'] })
+
+    await page.goto(base + '/single-image/new')
+    const upload = page.locator('input[type=file]')
+    const sample = fs.readFileSync(path.join(root, 'resources/initial-samples/图片1.jpg'))
+    await upload.setInputFiles({ name: 'first.jpg', mimeType: 'image/jpeg', buffer: sample })
+    await page.locator('.upload-caption').getByText('first.jpg').waitFor()
+    await upload.setInputFiles({ name: 'replacement.jpg', mimeType: 'image/jpeg', buffer: sample })
+    await page.locator('.upload-caption').getByText('replacement.jpg').waitFor()
+    await page.getByRole('button', { name: '返回首页', exact: true }).click()
+    await unsaved.getByRole('button', { name: '留在当前页面' }).click()
+    await page.locator('.upload-caption').getByText('replacement.jpg').waitFor()
+    await page.getByRole('button', { name: '开始生成', exact: true }).click()
+    await page.waitForURL('**/single-image/jobs/**')
+    results.push({ singleImage: ['replace selected file', 'stay retains selected image', 'successful submission navigates to job'] })
+    const emptyPage = await context.newPage()
+    await attachFixtures(emptyPage, { empty: true })
+    await emptyPage.route('**/api/v1/single-image-jobs', route => route.fulfill({ json: [] }))
+    for (const url of ['/', '/single-image']) {
+      await emptyPage.goto(base + url)
+      await emptyPage.locator('.empty-state').waitFor()
+      await emptyPage.getByRole('button', { name: '实操教学', exact: true }).click()
+      const emptyTour = emptyPage.locator('.el-tour__content')
+      await emptyTour.getByRole('button', { name: '下一步', exact: true }).click()
+      await emptyTour.getByRole('button', { name: '下一步', exact: true }).click()
+      await emptyTour.getByRole('button', { name: '完成教学', exact: true }).click()
+      await emptyTour.waitFor({ state: 'detached' })
+    }
+    await emptyPage.close()
+    results.push({ emptyLists: 'both home tutorials complete without history' })
+    assert.deepEqual(errors, [], 'Browser JavaScript errors')
+    fs.writeFileSync(path.join(output, 'results.json'), JSON.stringify({ results, errors }, null, 2))
+    console.log(JSON.stringify({ success: true, results, output }, null, 2))
+  } finally {
+    await browser.close()
+    await server.close()
+  }
+}
+main().catch(error => { console.error(error); process.exitCode = 1 })

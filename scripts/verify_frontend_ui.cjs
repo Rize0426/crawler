@@ -305,4 +305,5 @@ async function main() {
     await Promise.all(servers.map((server) => server.close()))
   }
 }
-main().catch((error) => { console.error(error); process.exitCode = 1 })
+module.exports = { attachFixtures }
+if (require.main === module) main().catch((error) => { console.error(error); process.exitCode = 1 })
