@@ -1323,7 +1323,7 @@ onBeforeUnmount(() => {
     <PageHeader :title="batch.data.value?.name ?? '批次'" compact>
       <template #leading><el-button :icon="ArrowLeft" circle title="返回批次列表" aria-label="返回批次列表" @click="router.push('/')" /></template>
       <template #description><p class="batch-metadata"><span>{{ products.length }} 个商品 / {{ batch.data.value?.sku_count ?? 0 }} 个 SKU</span><span>{{ batch.data.value?.product_source === 'taobao' ? '淘宝源' : '亚马逊源' }}</span><span>图片文案 {{ batch.data.value?.image_text_language === 'zh-CN' ? '中文' : 'English' }}</span><span>{{ templateLabel }}</span></p></template>
-      <WorkspaceHelp :amazon="isAmazonForm" @start="store.activeTab = 'review'" />
+      <WorkspaceHelp :context="store.activeTab === 'progress' ? 'workspace-progress' : store.activeTab === 'results' ? 'workspace-results' : 'workspace-review'" :template-key="templateKey" />
     </PageHeader>
 
     <nav class="workspace-actions" aria-label="商品生产操作步骤">
@@ -1394,7 +1394,7 @@ onBeforeUnmount(() => {
             <el-alert v-if="conflictMessage" :title="conflictMessage" type="warning" show-icon :closable="false" />
             <el-button v-if="selected && selected.version > localDraft.version" :icon="RotateCcw" :disabled="editingLocked" @click="loadServerDraft">载入服务器版本</el-button>
             <section v-if="isMiaoshouForm" class="form-section">
-              <div class="section-heading product-form-heading"><div class="section-title-group"><h2>{{ isCrossborder ? '妙手跨境商品信息' : '妙手商品信息' }}</h2><el-tag effect="plain">{{ isCrossborder ? '22 列模板' : '17 列模板' }}</el-tag></div><el-button v-if="isCrossborder" :icon="RotateCcw" :loading="translationPending" :disabled="editingLocked || save.isPending.value" @click="retranslateCopy">重新翻译</el-button></div>
+              <div class="section-heading product-form-heading"><div class="section-title-group"><h2>{{ isCrossborder ? '妙手跨境商品信息' : '妙手商品信息' }}</h2><el-tag effect="plain">{{ isCrossborder ? '22 列模板' : '17 列模板' }}</el-tag></div><el-button v-if="isCrossborder" id="workspace-translate" :icon="RotateCcw" :loading="translationPending" :disabled="editingLocked || save.isPending.value" @click="retranslateCopy">重新翻译</el-button></div>
               <el-alert v-if="isCrossborder && crossborderCopyError" :title="crossborderCopyError" type="error" show-icon :closable="false" />
               <el-form label-position="top" class="form-grid" :disabled="editingLocked">
                 <el-form-item label="商品ID" required><el-input v-model="localDraft.spu.value" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.spu)" /><small class="field-source">同一商品的多个 SKU 共用该商品ID</small></el-form-item>
@@ -1421,7 +1421,7 @@ onBeforeUnmount(() => {
             </section>
 
             <section v-else class="form-section">
-              <div class="section-heading product-form-heading"><h2>基础信息</h2><el-button v-if="isAmazonForm" :icon="RotateCcw" :loading="translationPending" :disabled="editingLocked || save.isPending.value" @click="retranslateCopy">补全英文文案</el-button></div>
+              <div class="section-heading product-form-heading"><h2>基础信息</h2><el-button v-if="isAmazonForm" id="workspace-translate" :icon="RotateCcw" :loading="translationPending" :disabled="editingLocked || save.isPending.value" @click="retranslateCopy">补全英文文案</el-button></div>
               <el-alert v-if="isAmazonForm && amazonCopyError" :title="amazonCopyError" type="warning" show-icon :closable="false" />
               <el-form label-position="top" class="form-grid" :disabled="editingLocked">
                 <el-form-item label="商品标题" required><el-input v-model="localDraft.title.value" minlength="30" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.title)" /><small class="field-source">30-150 characters, English only · {{ sourceLabel[localDraft.title.source] }}</small></el-form-item>
@@ -1439,7 +1439,7 @@ onBeforeUnmount(() => {
             </section>
 
             <section class="form-section" aria-label="价格设置">
-              <div class="section-heading"><h2>价格设置</h2><el-checkbox v-model="customPricing" :disabled="editingLocked">自定义价格</el-checkbox></div>
+              <div id="workspace-pricing-heading" class="section-heading"><h2>价格设置</h2><el-checkbox v-model="customPricing" :disabled="editingLocked">自定义价格</el-checkbox></div>
             </section>
             <section v-if="automaticPricing" class="form-section" aria-label="商品定价">
               <div class="section-heading"><h2>{{ isOverseasPricing ? '国外定价' : '国内定价' }}（{{ pricingCurrency }}）</h2><span v-if="pricingPreview.isFetching.value">计算中...</span></div>
@@ -1461,7 +1461,7 @@ onBeforeUnmount(() => {
             </section>
 
             <section v-if="!isMiaoshouForm" class="form-section">
-              <h2>Listing</h2>
+              <h2 id="workspace-listing-heading">Listing</h2>
               <el-form label-position="top" :disabled="editingLocked">
                 <el-form-item label="英文标题" required><el-input v-model="localDraft.listing.english_title.value" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.listing.english_title)" /></el-form-item>
                 <el-form-item v-for="(bullet, index) in localDraft.listing.bullet_points" :key="index" :label="`五点描述 ${index + 1}`">
@@ -1473,7 +1473,7 @@ onBeforeUnmount(() => {
             </section>
 
             <section class="form-section">
-              <div class="section-heading"><div><h2>{{ isMiaoshouForm ? '妙手 SKU 信息' : 'SKU' }}</h2><p v-if="isMiaoshouForm">每个 SKU 对应模板一行；规格为空时可作为单规格商品。</p></div><el-button :icon="Plus" :disabled="editingLocked" @click="addSku">新增变体</el-button></div>
+              <div id="workspace-sku-heading" class="section-heading"><div><h2>{{ isMiaoshouForm ? '妙手 SKU 信息' : 'SKU' }}</h2><p v-if="isMiaoshouForm">每个 SKU 对应模板一行；规格为空时可作为单规格商品。</p></div><el-button :icon="Plus" :disabled="editingLocked" @click="addSku">新增变体</el-button></div>
               <div class="sku-editor-list">
                 <article v-for="(sku, index) in localDraft.skus" :key="sku.id" class="sku-editor-row">
                   <div class="sku-row-heading">
@@ -1497,7 +1497,7 @@ onBeforeUnmount(() => {
             </section>
 
             <section class="form-section">
-              <h2>图片资产</h2>
+              <h2 id="workspace-assets-heading">图片资产</h2>
               <input ref="assetInput" class="asset-file-input" type="file" multiple accept=".jpg,.jpeg,.png,.webp" aria-label="选择商品图片" @change="onAssetFilesSelected" />
               <div class="asset-sections">
                 <section v-for="section in imageSections" :key="section.key" class="asset-section">
@@ -1526,13 +1526,13 @@ onBeforeUnmount(() => {
       </el-tab-pane>
 
       <el-tab-pane label="执行进度" name="progress">
-        <div class="progress-summary">
+        <div id="workspace-progress-summary" class="progress-summary">
           <div><span>已完成商品</span><strong>{{ products.filter((p) => p.status.startsWith('completed')).length }} / {{ products.length }}</strong></div>
           <div><span>SKU 行数</span><strong>{{ batch.data.value?.sku_count ?? 0 }}</strong></div>
           <div><span>批次状态</span><strong><StatusBadge :status="batch.data.value?.status ?? ''" :label="statusLabel[batch.data.value?.status ?? ''] ?? '-'" /></strong></div>
-          <el-button type="danger" plain :disabled="batch.data.value?.status === 'cancelled' || !executionActive" @click="cancelBatch">取消批次</el-button>
+          <el-button id="workspace-cancel" type="danger" plain :disabled="batch.data.value?.status === 'cancelled' || !executionActive" @click="cancelBatch">取消批次</el-button>
         </div>
-        <el-table :data="products" class="data-table">
+        <el-table id="workspace-progress-products" :data="products" class="data-table">
           <el-table-column label="商品"><template #default="scope">{{ scope.row.spu.value || scope.row.title.value || `未命名商品 ${scope.$index + 1}` }}</template></el-table-column>
           <el-table-column label="当前阶段" min-width="250"><template #default="scope"><StatusBadge :status="scope.row.status" :label="stageProgressLabel(scope.row)" /></template></el-table-column>
           <el-table-column label="执行信息" min-width="300"><template #default="scope"><span :class="{ 'error-text': scope.row.last_error }">{{ executionInfo(scope.row) }}</span></template></el-table-column>
@@ -1542,7 +1542,7 @@ onBeforeUnmount(() => {
       </el-tab-pane>
 
       <el-tab-pane label="结果中心" name="results">
-        <div class="metric-strip">
+        <div id="workspace-results-summary" class="metric-strip">
           <div><span>商品/SPU</span><strong>{{ products.length }}</strong></div>
           <div><span>SKU 行</span><strong>{{ batch.data.value?.sku_count ?? 0 }}</strong></div>
           <div><span>有问题的商品/批次</span><strong>{{ blockers.data.value?.length ?? 0 }}</strong></div>
@@ -1611,7 +1611,7 @@ onBeforeUnmount(() => {
           <el-table-column prop="message" label="阻塞原因" min-width="260" />
           <el-table-column label="详细位置" min-width="170"><template #default="scope"><details v-if="scope.row.issues?.length"><summary>{{ scope.row.issue_count ?? scope.row.issues.length }} 个问题</summary><p v-for="(issue, index) in scope.row.issues" :key="index">{{ [issue.sku, issue.field, issue.excel_row ? `Excel ${issue.excel_row} 行` : '', issue.message].filter(Boolean).join(' · ') }}</p></details></template></el-table-column>
         </el-table>
-        <el-table :data="visibleArtifacts" class="data-table" empty-text="流水线完成后将在这里显示产物">
+        <el-table id="workspace-result-files" :data="visibleArtifacts" class="data-table" empty-text="流水线完成后将在这里显示产物">
           <el-table-column prop="filename" label="文件" min-width="260" />
           <el-table-column label="商品" min-width="180"><template #default="scope">{{ productDisplayName(scope.row.product_id) }}</template></el-table-column>
           <el-table-column label="类型" min-width="180"><template #default="scope">{{ scope.row.kind === 'batch_full_draft' ? resultFileLabel : scope.row.kind.startsWith('xiaohongshu_package_') ? '小红书妙手导入 ZIP' : scope.row.kind === 'xiaohongshu_report' ? '小红书导出报告' : artifactKindLabel[scope.row.kind] ?? '流水线产物' }}</template></el-table-column>

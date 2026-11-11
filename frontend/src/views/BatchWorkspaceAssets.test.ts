@@ -153,6 +153,22 @@ const importRecord = (id: string, status = 'completed', summary: ImportRecord['s
 })
 
 describe('workspace navigation and import monitor', () => {
+  it.each(['amazon-us-v1', 'douyin-miaoshou-v1', 'miaoshou-crossborder-v1'])('starts the tutorial for the active tab and template %s without switching back to review', async (templateKey) => {
+    server.template_key = templateKey
+    await mountPage()
+    const store = useWorkspaceStore()
+    for (const tab of ['review', 'progress', 'results'] as const) {
+      store.activeTab = tab
+      await flushPromises()
+      const help = wrapper.findComponent({ name: 'WorkspaceHelp' })
+      expect(help.props('context')).toBe(`workspace-${tab}`)
+      expect(help.props('templateKey')).toBe(templateKey)
+      help.vm.$emit('start')
+      await flushPromises()
+      expect(store.activeTab).toBe(tab)
+    }
+  })
+
   it('retains edits across products and saves all changed products together', async () => {
     const second = product()
     second.id = 'product-2'

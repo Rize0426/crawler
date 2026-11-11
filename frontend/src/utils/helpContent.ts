@@ -1,4 +1,4 @@
-export type HelpContext = 'workspace' | 'batch-home' | 'batch-create' | 'single-home' | 'single-create' | 'single-job'
+export type HelpContext = 'workspace-review' | 'workspace-progress' | 'workspace-results' | 'batch-home' | 'batch-create' | 'single-home' | 'single-create' | 'single-job'
 export interface GuideStep {
   target: string
   title: string
@@ -32,7 +32,53 @@ export const helpQuestions = [
   { title: '只有部分图片成功或参考图不可用？', description: '打开任务，在失败图片上点击重试，已成功图片会保留。参考图不可用时按任务提示使用原图继续；限流时等待自动重试。' },
 ]
 
-export function tutorialSteps(context: HelpContext, amazon = false): GuideStep[] {
+function templateGuidance(templateKey: string) {
+  if (templateKey === 'amazon-us-v1') return {
+    product: '核对 Amazon 基础信息',
+    fields: '核对 SPU、30-150 字符英文标题、平台类目 ID、品牌 ID、重量和尺寸。不要使用未经确认的商品事实；英文 Listing 在下方单独检查。',
+    processing: 'Amazon 英文 Listing、尺寸和 SKU 规格',
+    translation: '补全英文文案',
+    translationHelp: '点击“补全英文文案”处理当前商品的英文文案。请先核对原始商品事实，完成后检查英文标题、五点描述、产品描述和搜索词，再保存草稿。系统会保留人工确认的字段；失败时查看提示并重试。',
+    pricing: 'Amazon 默认使用自定义价格，在各 SKU 中核对售价和库存。取消勾选后使用国外公式定价，需要核对尺寸、目标毛利率、折扣、USD/CNY 导出货币与汇率。',
+    sku: '点击“新增变体”添加 SKU，核对唯一编码、售价与库存。规格使用 key:value 格式，例如 color:Black、size:L。“上传 SKU 图片”控制是否导出规格图；删除按钮不能删除最后一个 SKU。',
+    images: 'Amazon 使用四张详情图方案。',
+    download: '下载 Amazon 批量导入 XLSX，或“仅通过校验的数据”。修改并保存草稿后，点击“重新生成最新 XLSX”更新表格；重新导出不会重新生成图片。仍有任务运行时，请等待结束。',
+  }
+  if (templateKey === 'douyin-miaoshou-v1') return {
+    product: '核对抖店与小红书商品信息',
+    fields: '使用妙手 17 列中文模板，核对商品 ID、1-150 字符中文标题、材质、毫米尺寸和商品属性。小红书品牌、类目、运费等单商品字段留空时继承结果中心的公共值；模板尺码与重量也要逐商品核对。',
+    processing: '妙手中文商品字段',
+    translation: '',
+    translationHelp: '',
+    pricing: '核对当前是否勾选“自定义价格”。导入文件已有售价时会保留；自定义价格在 SKU 中填写。公式模式使用国内 CNY 定价，请核对尺寸、目标毛利率和折扣，再检查计算结果。',
+    sku: '点击“新增变体”添加 SKU，每个 SKU 对应妙手模板一行。核对编码、规格名称、规格值、价格和库存；无规格时可作为单规格商品。“填写 SKU 规格图”控制是否导出规格图，删除按钮不能删除最后一个 SKU。',
+    images: '国内妙手使用中文六图：两张商品主图和四张详情图。',
+    download: '这里下载妙手抖店 XLSX、仅通过校验的数据及小红书妙手 ZIP。修改并保存后点击“重新导出抖音与小红书”，不会重新生成图片。旧 ZIP 保持显示并标记“需刷新”，刷新成功后恢复下载；任务运行时请先等待。',
+  }
+  if (templateKey === 'miaoshou-crossborder-v1') return {
+    product: '核对妙手跨境英文商品信息',
+    fields: '使用妙手 22 列英文模板。核对商品 ID、1-150 字符英文标题、英文货源类目和商品属性；重量单位为 kg，商品长宽高单位为 mm，避免单位填错。',
+    processing: '妙手跨境英文商品字段',
+    translation: '重新翻译跨境文案',
+    translationHelp: '中文文案或翻译失败时，点击“重新翻译”处理当前商品的标题、类目和属性。系统会保留人工确认的字段；翻译结束后核对英文内容，再保存草稿。教学不会代替你提交翻译。',
+    pricing: '跨境模板使用国外公式定价，核对尺寸、目标毛利率、折扣、USD/CNY 导出货币与汇率。导入文件已有售价时会保留；勾选“自定义价格”后在各 SKU 填写售价，并核对实际使用的货币。',
+    sku: '点击“新增变体”添加 SKU，每个 SKU 对应妙手跨境模板一行。核对编码、英文规格名称与规格值、价格和库存。“填写 SKU 规格图”控制是否导出规格图，删除按钮不能删除最后一个 SKU。',
+    images: '妙手跨境使用英文六图：两张商品主图和四张详情图，1024×1024，每张不超过 2 MB。',
+    download: '下载妙手跨境 22 列英文 XLSX，或“仅通过校验的数据”。修改并保存后点击“重新生成最新 XLSX”更新表格，不会重新生成图片。仍有任务运行时，请等待结束。',
+  }
+  return {
+    product: '核对当前模板商品信息', fields: '按当前模板逐商品核对标题、必填字段、尺寸和单位，修正缺失或不确定的信息。',
+    processing: '当前模板字段', translation: '', translationHelp: '',
+    pricing: '核对当前价格模式。自定义价格在各 SKU 中填写；使用公式定价时核对尺寸和计算参数，导入文件已有价格时注意保留。',
+    sku: '点击“新增变体”添加 SKU，核对编码、规格、价格与库存；按当前模板的要求填写规格并核对是否导出规格图。',
+    images: '按当前模板的图片方案检查生成结果。',
+    download: '下载当前模板的表格或仅通过校验的数据。修改并保存后重新导出，重新导出不会重新生成图片；仍有任务运行时，请等待结束。',
+  }
+}
+
+export function tutorialSteps(context: HelpContext, templateKey = ''): GuideStep[] {
+  const guide = templateGuidance(templateKey)
+  const domestic = templateKey === 'douyin-miaoshou-v1'
   if (context === 'batch-home') return [
     { ...batchGuide[0], target: '#batch-create' },
     { target: '#batch-summary', title: '查看任务概况', description: '这里统计批次、商品和 SKU 行数。批次创建后，从工作台导入资料、核对商品，再确认运行。', result: '了解当前任务数量。' },
@@ -58,15 +104,31 @@ export function tutorialSteps(context: HelpContext, amazon = false): GuideStep[]
     { ...singleGuide[0], target: '.source-strip article', title: '核对商品原图与参考图', description: '这里展示本次任务的商品原图与参考素材。请核对主体是否正确；如果需要更换商品原图，返回单图首页新建任务。' },
     singleGuide[3],
   ]
+  if (context === 'workspace-progress') return [
+    { target: '#workspace-progress-summary', title: '查看批次执行状态', description: '这里显示已完成商品数、SKU 行数和批次状态。下方各商品会持续更新当前阶段及执行信息。', result: '确认批次仍在执行、已完成或有失败项。' },
+    { target: '#workspace-progress-products .el-table__header-wrapper', title: '查看当前阶段和失败原因', description: '逐行查看商品的当前阶段和执行信息。遇到限流或自动重试时先等待；失败时记录对应提示，修复资料或配置后再重试。', result: '定位需要处理的商品。' },
+    { target: '#workspace-progress-products button[title="重试商品"]', title: '重试失败商品', description: '右侧重试按钮只对失败或带阻塞的商品开放；已取消批次不能重试。图片槽位的单独重试位于“结果中心”，无需重复新建批次。', result: '按失败范围选择商品重试或图片重试。' },
+    { target: '#workspace-cancel', title: '取消正在执行的批次', description: '“取消批次”会请求停止该批次的后续处理，执行中的外部调用可能需要等待结束。批次结束或已取消后按钮不可用。', result: '仅在确实需要停止整批任务时取消。' },
+  ]
+  if (context === 'workspace-results') return [
+    { ...batchGuide[5], target: '.result-actions', title: '下载或刷新平台文件', description: guide.download, result: '下载前确认文件和当前批次一致。' },
+    ...(domestic ? [{ target: '.xiaohongshu-heading', title: '检查小红书导出状态', description: '这里维护小红书公共品牌、类目、运费模板、物流方案和退货规则。旧 ZIP 会保留并标记“需刷新”；数据更新后点击“重新导出抖音与小红书”。没有 ZIP 或只有部分商品时，先查看阻塞项再刷新。', result: '确认状态为“可下载”或“部分可下载”，再下载对应 ZIP。' }] : []),
+    { target: '.generated-product-heading', title: '检查生成图片', description: `${guide.images}展开商品可预览图片、复制图片地址、下载原图，或只重试失败的图片槽位。成功图片会保留；主体复核不确定时，先检查图片再决定是否人工确认。`, result: '检查图片内容与主体，再处理失败项。' },
+    { target: '#workspace-results-summary', title: '检查导出阻塞项', description: '这里统计有问题的商品和批次；有阻塞时，下方表格列出商品、原因与详细位置。返回“批次审核”修正并保存后，再来重新导出。', result: '区分商品处理完成和平台文件校验通过。' },
+    { target: '#workspace-result-files .el-table__header-wrapper', title: '预览和下载产物', description: `文件列表提供表格、报告等产物的在线预览和下载。${domestic ? 'ZIP 不支持在线预览；小红书 ZIP 标记“需刷新”时，要先重新导出才能下载。' : '先预览表格和校验报告，确认内容符合当前平台模板后再下载。'}`, result: '核对文件内容和导出状态后交付。' },
+  ]
   return [
     { ...batchGuide[1], title: '已有资料：导入文件' },
-    { ...batchGuide[1], target: '#workspace-process', title: '只有图片：商品处理', description: `每张图片创建一个商品。同一商品只上传一张主图；处理后可在商品表单的图片区自行导入更多参考图。识别结果回填${amazon ? ' Amazon 英文 Listing、尺寸和 SKU 规格' : '当前妙手模板字段'}，需要人工核对。` },
+    { ...batchGuide[1], target: '#workspace-process', title: '只有图片：商品处理', description: `每张图片创建一个商品。同一商品只上传一张主图；处理后可在商品表单的图片区自行导入更多参考图。识别结果回填${guide.processing}，需要人工核对。` },
     { target: '.import-monitor-heading', title: '等待解析并核对提示', description: '“文件解析”的“查看详情”可查看缺失字段、主体警告和失败原因。尚无导入记录时可先了解流程，完成教学后导入资料。', result: '所有导入记录完成，再继续运行。' },
+    { target: '.product-form-heading', title: guide.product, description: guide.fields, result: '左侧切换商品，按当前模板逐项确认。' },
+    ...(guide.translation ? [{ target: '#workspace-translate', title: guide.translation, description: guide.translationHelp, result: '英文文案正确，失败提示已处理。' }] : []),
+    { target: '#workspace-pricing-heading', title: '确认价格模式与售价', description: guide.pricing, result: '价格模式、货币与 SKU 售价符合预期。' },
+    ...(templateKey === 'amazon-us-v1' ? [{ target: '#workspace-listing-heading', title: '检查 Amazon 英文 Listing', description: '检查英文标题、五点描述、产品描述和搜索词。补全文案后仍需人工复核，内容只能包含已确认的商品事实；修改后与基础信息一并保存。', result: '英文 Listing 可用于本次导出。' }] : []),
+    { target: '#workspace-sku-heading', title: '维护 SKU 与变体', description: guide.sku, result: '变体、规格、价格和库存正确。' },
+    { target: '#workspace-assets-heading', title: '补充和调整图片资产', description: '点击各图片分组的“新增图片”补充同一商品的参考图。核对图片角色、SKU 绑定和主图选择；错误图片可移除，操作后记得保存草稿。运行后生成图在“结果中心”查看。', result: '图片与当前商品及变体对应。' },
     { ...batchGuide[2], target: '#workspace-bulk-edit', title: '批量修改商品', description: '批量修改可勾选部分或全部商品，统一设置标题、库存和当前模板支持的字段。仅选中需要修改的商品后应用；每项修改仍需保存草稿。', result: '核对所选商品与字段后应用修改。' },
     { ...batchGuide[3], description: '切换商品会保留本页修改。点击“保存草稿”统一保存；若服务器已有更新版本，先核对再载入，避免覆盖其他人的修改。离开页面时可选择保存、放弃或继续编辑。' },
     batchGuide[4],
-    { ...batchGuide[5], target: '.result-actions', title: '下载或刷新平台文件', description: '这里下载妙手 XLSX、仅通过校验的数据，或按当前商品和图片重新导出。重新导出不会重新生成图片；仍有商品或图片任务运行时，按钮会暂不可用。', result: '下载前确认文件和当前批次一致。' },
-    { target: '.xiaohongshu-heading', title: '检查小红书导出状态', description: '这里维护小红书公共品牌、类目、运费模板、物流方案和退货规则。旧 ZIP 会保留并标记“需刷新”；数据更新后点击“重新导出抖音与小红书”。没有 ZIP 或只有部分商品时，先查看阻塞项再刷新。', result: '确认状态为“可下载”或“部分可下载”，再下载对应 ZIP。' },
-    { target: '.generated-product-heading', title: '检查生成图片', description: '展开商品可预览图片、复制图片地址、下载原图，或只重试失败的图片槽位。成功图片会保留；商品整体失败时也可在商品列表重试。', result: '检查图片内容与主体，再处理失败项。' },
   ]
 }

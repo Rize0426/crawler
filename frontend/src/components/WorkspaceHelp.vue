@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { ElButton, ElTour, ElTourStep, useZIndex } from 'element-plus'
 import { Route } from 'lucide-vue-next'
 import { tutorialSteps, type HelpContext } from '../utils/helpContent'
 
-const props = withDefaults(defineProps<{ amazon?: boolean; context?: HelpContext }>(), { amazon: false, context: 'workspace' })
+const props = withDefaults(defineProps<{ templateKey?: string; context?: HelpContext }>(), { templateKey: '', context: 'workspace-review' })
 const emit = defineEmits<{ start: []; active: [value: boolean] }>()
 const tourOpen = ref(false)
 const current = ref(0)
@@ -35,7 +35,7 @@ const contentStyle = computed(() => ({
 }))
 let startButton: HTMLElement | null = null
 // Stable targets avoid restarting scroll/position calculation on each render.
-const steps = computed(() => tutorialSteps(props.context, props.amazon).map(step => ({
+const steps = computed(() => tutorialSteps(props.context, props.templateKey).map(step => ({
   ...step,
   target: () => {
     const scope = tourHost.value instanceof HTMLElement ? tourHost.value : document
@@ -61,6 +61,10 @@ function onOpenChange(open: boolean) {
   emit('active', false)
   startButton?.focus({ preventScroll: true })
 }
+watch(() => [props.context, props.templateKey], () => {
+  if (tourOpen.value) onOpenChange(false)
+  current.value = 0
+})
 </script>
 
 <template>

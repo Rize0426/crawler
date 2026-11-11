@@ -50,6 +50,10 @@ async function attachFixtures(page, options = {}) {
     currentBatch.template_key = 'miaoshou-crossborder-v1'
     currentBatch.image_text_language = 'en'
   }
+  if (options.amazon) {
+    currentBatch.template_key = 'amazon-us-v1'
+    currentBatch.image_text_language = 'en'
+  }
   await page.route('**/api/v1/**', async (route) => {
     const request = route.request()
     const url = new URL(request.url())
