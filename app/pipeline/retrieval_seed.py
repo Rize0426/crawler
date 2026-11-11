@@ -22,7 +22,7 @@ class RetrievalSeedError(RuntimeError):
     """The selected source cannot be queried from the available product facts."""
 
 
-RETRIEVAL_SEED_VERSION = "category-queries-v4"
+RETRIEVAL_SEED_VERSION = "category-queries-v5"
 
 
 def _contains_cjk(value: object) -> bool:
@@ -121,6 +121,13 @@ def _validated_english_retrieval(parsed: dict[str, Any]) -> dict[str, Any]:
             *(value.casefold() for value in resolved["alternate_queries"]),
         }:
             resolved["alternate_queries"].append(normalized)
+    # An optional subtitle must never invalidate an otherwise usable main query.
+    subtitle = parsed.get("subtitle_query")
+    if isinstance(subtitle, str):
+        subtitle = " ".join(subtitle.split())
+        if (0 < len(subtitle) <= 250 and re.fullmatch(r"[\x20-\x7e]+", subtitle)
+                and re.search(r"[A-Za-z]", subtitle) and len(subtitle.split()) <= 6):
+            resolved["subtitle_query"] = subtitle
     return resolved
 
 
@@ -162,6 +169,9 @@ def _translate_english_retrieval(
     facts: dict[str, Any], config: dict[str, str],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Create a narrow Amazon retrieval phrase without rewriting publication copy."""
+    from app.config import normalize_model_config, text_api_style
+
+    config = normalize_model_config(config)
 
     base_url = (config.get("AIHUB_BASE_URL") or config.get("AIHUB_IMAGE_BASE_URL") or "").rstrip("/")
     api_key = config.get("AIHUB_API_KEY") or config.get("AIHUB_IMAGE_API_KEY") or ""
@@ -170,10 +180,12 @@ def _translate_english_retrieval(
     if base_url and api_key and model:
         routes.append({
             "channel": "primary", "base_url": base_url, "api_key": api_key, "model": model,
+            "api_style": text_api_style(config),
         })
         routes.extend({
             "channel": "same_channel_fallback", "base_url": base_url,
             "api_key": api_key, "model": fallback_model,
+            "api_style": text_api_style(config),
         } for fallback_model in dict.fromkeys(
             value.strip() for value in config.get("AIHUB_TEXT_FALLBACK_MODELS", "").split(",")
             if value.strip() and value.strip() != model
@@ -218,7 +230,9 @@ def _translate_english_retrieval(
         "search_terms is a concise query, at most 6 words. alternate_queries use common marketplace synonyms "
         "for the SAME subject and whole-product category, each 2-6 words. Retain the distinguishing subject; "
         "do not broaden to unrelated generic toys, decor, or accessories. The queries are recall aids, "
-        "not claims of finding an identical product. Use only ASCII English text.\nFacts: "
+        "not claims of finding an identical product. When facts include subtitle, also return subtitle_query: "
+        "a literal English query of at most 6 words for that subtitle, or an empty string if unsupported. "
+        "Use only ASCII English text.\nFacts: "
         + json.dumps(facts, ensure_ascii=False)
     )
     audit["called"] = True
@@ -286,10 +300,28 @@ def resolve_retrieval_seed(
 
     cache_path = context.output_dir / "retrieval_seed.json"
     fingerprint = _fingerprint(context, route)
+    draft = _load_draft(getattr(context, "product_draft_path", None))
+    if draft and "_preparation" in draft.form_data:
+        from app.product_preparation import preparation_current
+
+        saved = draft.form_data["_preparation"]
+        value = (saved.get("retrieval") or {}).get(route.language.value) or {}
+        if (not preparation_current(draft, context.template_key)
+                or not all(_usable(value.get(key), route.language) for key in ("title", "core_phrase", "search_terms"))):
+            raise RetrievalSeedError("导入准备的检索字段缺失或已过期，请在商品中修复；本次不重复调用翻译模型")
+        resolved = {**value, "status": "resolved", "input_fingerprint": fingerprint,
+                    "resolver_version": RETRIEVAL_SEED_VERSION, "source": route.source.value,
+                    "language": route.language.value, "resolution_source": "ingestion_preparation",
+                    "translation": {"called": False, "reused": True}}
+        save_json(cache_path, resolved)
+        return resolved
     if cache_path.is_file():
-        cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cached = {}
         if (
-            cached.get("input_fingerprint") == fingerprint
+            isinstance(cached, dict) and cached.get("input_fingerprint") == fingerprint
             and cached.get("status") == "resolved"
             and _usable(cached.get("title"), route.language)
             and _usable(cached.get("core_phrase"), route.language)
@@ -336,7 +368,9 @@ def resolve_retrieval_seed(
     ][:3]
     source = "confirmed_source_fields"
 
-    if route.language == ImageTextLanguage.EN and not (keyword or title):
+    needs_main_translation = route.language == ImageTextLanguage.EN and not (keyword or title)
+    needs_subtitle_translation = route.language == ImageTextLanguage.EN and _contains_cjk(subtitle_value)
+    if needs_main_translation:
         chinese_title = _first_usable([
             form_data.get("title_zh"), seed.get("title_zh"),
             draft.title.value if draft else "",
@@ -348,6 +382,8 @@ def resolve_retrieval_seed(
                 form_data.get("description_zh") or form_data.get("vision_source_description") or ""
             )[:1500],
         }
+        if needs_subtitle_translation:
+            chinese_facts["subtitle"] = subtitle_value[:500]
         translated, translation_audit = _translate_english_retrieval(chinese_facts, config or {})
         source = "translated_chinese_facts"
         if translated:
@@ -355,16 +391,46 @@ def resolve_retrieval_seed(
             keyword = translated["search_terms"]
             core_phrase = translated["core_phrase"]
             alternate_queries = translated.get("alternate_queries", [])
+            if needs_subtitle_translation:
+                subtitle = translated.get("subtitle_query", "")
+                translation_audit["subtitle"] = {
+                    "called": False, "shared_with_main": True, "ok": bool(subtitle),
+                }
         else:
             core_phrase = ""
     else:
         core_phrase = ""
 
-    if route.language == ImageTextLanguage.EN and _contains_cjk(subtitle_value):
-        translated_subtitle, subtitle_audit = _translate_english_retrieval(
-            {"title": subtitle_value[:500], "attributes": "", "description": ""},
-            config or {},
-        )
+    if needs_subtitle_translation and not needs_main_translation:
+        subtitle_facts = {"title": subtitle_value[:500], "attributes": "", "description": ""}
+        # Keep a successful subtitle when unrelated English/source fields change.
+        settings = config or {}
+        subtitle_key = hashlib.sha256(json.dumps({
+            "version": RETRIEVAL_SEED_VERSION, "facts": subtitle_facts,
+            "config": {key: value for key, value in settings.items() if key in {
+                "AIHUB_BASE_URL", "AIHUB_API_KEY", "AIHUB_TEXT_MODEL", "AIHUB_LIGHT_TEXT_MODEL",
+                "AIHUB_TEXT_FALLBACK_MODELS", "AIHUB_TEXT_FALLBACK_BASE_URL",
+                "AIHUB_TEXT_FALLBACK_API_KEY", "AIHUB_TEXT_FALLBACK_API_STYLE",
+                "AIHUB_TEXT_FALLBACK_MODEL", "AIHUB_IMAGE_BASE_URL", "AIHUB_IMAGE_API_KEY",
+                "AIHUB_VISION_PRIMARY_MODEL", "AIHUB_VISION_FALLBACK_MODEL",
+            }},
+        }, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        subtitle_cache = context.output_dir / "retrieval_subtitle_translation.json"
+        cached_subtitle = {}
+        try:
+            cached_subtitle = json.loads(subtitle_cache.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+        if (isinstance(cached_subtitle, dict) and cached_subtitle.get("fingerprint") == subtitle_key
+                and _usable(cached_subtitle.get("search_terms"), ImageTextLanguage.EN)):
+            translated_subtitle = cached_subtitle
+            subtitle_audit = {"called": False, "ok": True, "cached": True}
+        else:
+            translated_subtitle, subtitle_audit = _translate_english_retrieval(subtitle_facts, settings)
+            if translated_subtitle:
+                save_json(subtitle_cache, {
+                    "fingerprint": subtitle_key, "search_terms": translated_subtitle["search_terms"],
+                })
         translation_audit["subtitle"] = subtitle_audit
         subtitle = translated_subtitle.get("search_terms", "")
 

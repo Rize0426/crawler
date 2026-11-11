@@ -12,7 +12,6 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageOps
 
-from app.config import image_api_connection, vision_description_models
 from app.generation.images import data_url
 from app.http_client import HttpRequestError, http_json
 from app.io_utils import save_json
@@ -50,6 +49,11 @@ def _response_text(response: dict[str, Any]) -> str:
     direct = response.get("output_text")
     if isinstance(direct, str) and direct.strip():
         return direct.strip()
+    choices = response.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        message = choices[0].get("message")
+        if isinstance(message, dict) and isinstance(message.get("content"), str) and message["content"].strip():
+            return message["content"].strip()
     texts: list[str] = []
     for item in response.get("output", []):
         if not isinstance(item, dict):
@@ -199,8 +203,13 @@ def review_candidate_thumbnails(
     valid_inputs = [Path(path) for path in input_images if Path(path).is_file()]
     if not valid_inputs:
         raise ExternalReferenceUnavailable("Top1 视觉语义复核缺少输入商品图")
-    base_url, api_key = image_api_connection(config)
-    if not base_url or not api_key:
+    from app.config import product_processing_payload, reference_review_connection
+
+    try:
+        endpoint, api_key, models, style, provider = reference_review_connection(config)
+    except ValueError as error:
+        raise ExternalReferenceUnavailable(str(error)) from error
+    if not endpoint or not api_key:
         raise ExternalReferenceUnavailable("Top1 视觉语义复核缺少视觉服务配置")
 
     contact_sheet = _contact_sheet(candidates, destination / "semantic_contact_sheet.jpg")
@@ -254,14 +263,14 @@ def review_candidate_thumbnails(
     timeout = _bounded_config_int(
         config, "AIHUB_VISION_TIMEOUT", 240, minimum=15, maximum=900,
     )
-    for model in vision_description_models(config):
+    for model in models:
         max_attempts = request_retries + 1
         for request_attempt in range(1, max_attempts + 1):
             try:
                 with vision_request_slot("top1-candidate-semantic-review"):
                     response = http_json(
-                        f"{base_url.rstrip('/')}/responses",
-                        payload={"model": model, "input": [{"role": "user", "content": content}]},
+                        endpoint,
+                        payload=product_processing_payload(model, content, style),
                         api_key=api_key,
                         timeout=timeout,
                         retries=0,
@@ -269,7 +278,7 @@ def review_candidate_thumbnails(
                 reviews = _normalize_reviews(_json_object(_response_text(response)), candidates)
                 audit = {
                     "available": True,
-                    "provider": "image_api",
+                    "provider": provider,
                     "model": model,
                     "response_id": response.get("id"),
                     "contact_sheet": str(contact_sheet.resolve()),

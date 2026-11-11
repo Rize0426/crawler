@@ -8,10 +8,11 @@ import math
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from PIL import Image, ImageDraw, ImageOps
 
-from app.config import image_api_connection, vision_description_models
+from app.config import image_api_connection, normalize_model_config, text_api_endpoint, vision_description_models
 from app.diagnostics import diagnostic_context, diagnostic_phase
 from app.generation.images import data_url
 from app.http_client import HttpRequestError, http_json
@@ -28,6 +29,41 @@ DETAIL_SUBJECT_SLOTS = (
 SUBJECT_PASS_CONFIDENCE = 0.78
 SUBJECT_CLEAR_FAIL_CONFIDENCE = 0.45
 logger = logging.getLogger(__name__)
+
+
+def _subject_review_connection(config: dict[str, str]) -> tuple[str, str, tuple[str, ...], str]:
+    config = normalize_model_config(config)
+    provider = config.get("AIHUB_SUBJECT_REVIEW_PROVIDER", "").strip().lower() or "vision"
+    if provider == "vision":
+        base, key = image_api_connection(config)
+        models = vision_description_models(config)
+        style = "responses"
+    elif provider == "product_processing":
+        base = config.get("AIHUB_PRODUCT_PROCESSING_BASE_URL", "").strip()
+        key = config.get("AIHUB_PRODUCT_PROCESSING_API_KEY", "").strip()
+        if bool(base) != bool(key):
+            raise ValueError("主体复核的商品处理地址和密钥必须成对配置")
+        if not base and not key:
+            base, key = image_api_connection(config)
+        models = (config.get("AIHUB_PRODUCT_PROCESSING_MODEL", "").strip() or "gpt-5.6-terra",)
+        inferred = "chat_completions" if base.rstrip("/").endswith("/chat/completions") else "responses"
+        style = config.get("AIHUB_PRODUCT_PROCESSING_API_STYLE", "").strip().lower() or inferred
+    else:
+        raise ValueError("AIHUB_SUBJECT_REVIEW_PROVIDER 必须为 vision 或 product_processing")
+    if not base or not key:
+        raise ValueError("主体复核缺少服务地址或密钥")
+    return text_api_endpoint(base, style), key, models, style
+
+
+def _subject_review_payload(model: str, content: list[dict[str, Any]], style: str) -> dict[str, Any]:
+    if style == "chat_completions":
+        content = [
+            {"type": "text", "text": item["text"]} if item["type"] == "input_text" else
+            {"type": "image_url", "image_url": {"url": item["image_url"], "detail": item["detail"]}}
+            for item in content
+        ]
+    return {"model": model, "messages" if style == "chat_completions" else "input":
+            [{"role": "user", "content": content}]}
 
 
 def _response_text(response: dict[str, Any]) -> str:
@@ -236,12 +272,18 @@ def review_generated_product_subjects(
         }
         save_json(destination, audit)
         return audit
-    base_url, api_key = image_api_connection(config)
-    if not base_url or not api_key:
+    try:
+        endpoint, api_key, models, api_style = _subject_review_connection(config)
+    except ValueError as error:
         save_json(destination, {
-            "available": False, "reason": "商品级主体复核缺少视觉服务配置", "attempts": [],
+            "available": False, "reason": str(error), "attempts": [],
         })
-        raise VisionTransientFailure("商品级主体复核缺少视觉服务配置", retry_after=30)
+        raise VisionTransientFailure(str(error), retry_after=30) from error
+    address = urlsplit(endpoint)
+    service_audit = {
+        "provider": config.get("AIHUB_SUBJECT_REVIEW_PROVIDER", "").strip().lower() or "vision",
+        "api_host": address.hostname, "endpoint": address.path, "api_style": api_style,
+    }
     audit_dir = destination.parent
     original_upload = _compressed_review_image(original_image, audit_dir / "subject-review-original.jpg")
     generated_sheet = _labeled_contact_sheet(
@@ -303,22 +345,23 @@ def review_generated_product_subjects(
     except (TypeError, ValueError):
         timeout = 240
     retry_after = 30.0
-    for model in vision_description_models(config):
+    for model in models:
         for retry_index in range(retry_count + 1):
             started = time.monotonic()
             try:
-                with diagnostic_context(model=model, model_retry=retry_index), diagnostic_phase(
+                with diagnostic_context(model=model, model_retry=retry_index, **service_audit), diagnostic_phase(
                     logger, "subject_review_model", timeout_seconds=timeout,
                 ), vision_request_slot("generated-product-subject-review"):
                     response = http_json(
-                        f"{base_url.rstrip('/')}/responses",
-                        payload={"model": model, "input": [{"role": "user", "content": content}]},
+                        endpoint,
+                        payload=_subject_review_payload(model, content, api_style),
                         api_key=api_key, timeout=timeout, retries=0,
                     )
-                audit = _normalize_product_review(_json_object(_response_text(response)), model, response, require_state_evidence=True)
+                    audit = _normalize_product_review(_json_object(_response_text(response)), model, response, require_state_evidence=True)
                 attempts.append({"model": model, "retry": retry_index, "ok": True,
                                  "duration_seconds": round(time.monotonic() - started, 3)})
                 audit.update({
+                    **service_audit,
                     "original_image": str(original_image.resolve()),
                     "generated_images": {slot: str(path.resolve()) for slot, path in generated_images.items()},
                     "reference_images": [str(path.resolve()) for path in reference_images if path.is_file()],
@@ -334,7 +377,7 @@ def review_generated_product_subjects(
                     "error": str(error)[:500], "error_type": type(error).__name__,
                 })
                 save_json(destination, {
-                    "available": False, "reason": "主体复核并发限流", "attempts": attempts,
+                    **service_audit, "available": False, "reason": "主体复核并发限流", "attempts": attempts,
                 })
                 raise
             except Exception as error:
@@ -347,14 +390,15 @@ def review_generated_product_subjects(
                                  "upstream_error_code": getattr(error, "upstream_error_code", None),
                                  "timeout_seconds": timeout})
     save_json(destination, {
+        **service_audit,
         "available": False,
-        "reason": "商品级主体复核主备模型均失败",
+        "reason": "商品级主体复核模型请求失败",
         "original_image": str(original_image.resolve()),
         "generated_images": {slot: str(path.resolve()) for slot, path in generated_images.items()},
         "reference_images": [str(path.resolve()) for path in reference_images if path.is_file()],
         "attempts": attempts,
     })
-    raise VisionTransientFailure("商品级主体复核主备模型均失败", retry_after=retry_after)
+    raise VisionTransientFailure("商品级主体复核模型请求失败", retry_after=retry_after)
 
 
 def _normalize(parsed: dict[str, Any], model: str, response: dict[str, Any]) -> dict[str, Any]:
@@ -404,11 +448,12 @@ def review_generated_feature_subject(
         }
         save_json(destination, audit)
         return audit
-    base_url, api_key = image_api_connection(config)
-    if not base_url or not api_key:
+    try:
+        endpoint, api_key, models, api_style = _subject_review_connection(config)
+    except ValueError as error:
         audit = {
             "available": False, "passed": False, "confidence": 0.0,
-            "reason": "主体校验缺少视觉服务配置", "generation_round": generation_round,
+            "reason": str(error), "generation_round": generation_round,
         }
         save_json(destination, audit)
         return audit
@@ -440,14 +485,14 @@ def review_generated_feature_subject(
         timeout = min(900, max(30, int(config.get("AIHUB_VISION_TIMEOUT", "240"))))
     except (TypeError, ValueError):
         timeout = 240
-    for model in vision_description_models(config):
+    for model in models:
         for retry_index in range(retry_count + 1):
             started = time.monotonic()
             try:
                 with vision_request_slot("generated-feature-subject-review"):
                     response = http_json(
-                        f"{base_url.rstrip('/')}/responses",
-                        payload={"model": model, "input": [{"role": "user", "content": content}]},
+                        endpoint,
+                        payload=_subject_review_payload(model, content, api_style),
                         api_key=api_key, timeout=timeout, retries=0,
                     )
                 audit = _normalize(_json_object(_response_text(response)), model, response)

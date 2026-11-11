@@ -236,6 +236,14 @@ def execute_single_image_job(job_id: UUID) -> None:
             selected_paths = [Path(value) for value in snapshot.get("selected_reference_paths", [])]
             source = str(snapshot.get("source") or "")
             top1 = snapshot.get("top1") or {}
+            from app.config import external_references_enabled
+
+            if not external_references_enabled(config):
+                selected_paths = []
+                source = "input_main_only"
+                snapshot["reference_mode"] = "input_main_only"
+                job.stage_snapshot = {**snapshot, "selected_reference_paths": [],
+                    "reference_fallback_reason": "external_references_disabled", "reference_file_ids": []}
 
             if not description:
                 _set_stage(db, job, "recognizing", progress=10)
@@ -249,6 +257,8 @@ def execute_single_image_job(job_id: UUID) -> None:
                     product_info=getattr(job, "input_product_info", None) or "",
                 )
                 _check_cancelled(db, job, for_update=True)
+                job.stage_snapshot = {**(job.stage_snapshot or {}), "description": description}
+                db.commit()
 
             if not selected_paths and snapshot.get("reference_mode") != "input_main_only":
                 saved_pool = snapshot.get("reference_candidate_pool")
@@ -372,6 +382,8 @@ def execute_single_image_job(job_id: UUID) -> None:
             from app.generation.detail_content import detail_sources_from_fields, prepare_detail_content_plan
 
             detail_sources = detail_sources_from_fields({"attributes": getattr(job, "input_product_info", None) or ""})
+            if isinstance(description.get("_preparation"), dict):
+                detail_sources = description["_detail_sources"]
             detail_options = detail_image_generation_options(product_source, job.image_text_language)
             for module in modules:
                 _check_cancelled(db, job)
@@ -387,6 +399,7 @@ def execute_single_image_job(job_id: UUID) -> None:
                             sources=detail_sources, input_images=[input_path],
                             language=job.image_text_language, config=config, destination=output_dir,
                             cancel_check=lambda: _check_cancelled(db, job),
+                            prepared_bundle=description.get("_preparation"),
                         ),
                     }
                 prompt = (

@@ -225,6 +225,8 @@ def context_from_product(
     )))
     generation_product_copy = "\n".join(filter(None, (seed_text, color_copy)))
     dimension_details = source_text("dimension_details")
+    from app.product_preparation import preparation_current
+
     detail_facts = detail_sources_from_fields(form_data)
     seed_path = input_dir / "seed_listing.txt"
     facts_path = input_dir / "product_facts.json"
@@ -247,6 +249,9 @@ def context_from_product(
             chinese_details = "\n".join(filter(None, (*bullets_zh, description_zh)))
             listing_details = (english_details or chinese_details) if language == ImageTextLanguage.EN else (chinese_details or english_details)
             detail_facts = dict.fromkeys(detail_facts, listing_details)
+    prepared = form_data.get("_preparation")
+    if isinstance(prepared, dict) and preparation_current(draft, template_key):
+        detail_facts = prepared.get("source_details") or detail_facts
     # 同一确认版本固定生图事实，避免后续文案阶段的 LLM 回写污染本次输入。
     reuse_generation_input = (
         same_generation_input
@@ -286,6 +291,9 @@ def context_from_product(
     if not seed_path.exists() or not reuse_generation_input:
         atomic_write_text(seed_path, generation_product_copy)
     facts = {
+        **({"preparation": {**form_data["_preparation"],
+             "current": preparation_current(draft, template_key)}}
+           if isinstance(form_data.get("_preparation"), dict) else {}),
         "spu": draft.spu.value, "category_id": draft.category_id.value,
         "title": draft_title or title_en,
         "title_zh": title_zh,
@@ -300,6 +308,13 @@ def context_from_product(
         "specification_copy": specification_copy,
         "dimension_details": dimension_details,
         "detail_facts": detail_facts,
+        **({"processing_detail_evidence": {
+            "extraction": form_data["_processing_extraction"],
+            "sources": form_data["_processing_detail_sources"],
+            "image_sha256": form_data["_processing_detail_image_sha256"],
+        }} if all(form_data.get(key) for key in (
+            "_processing_extraction", "_processing_detail_sources", "_processing_detail_image_sha256",
+        )) else {}),
         **({"detail_product_copy": detail_product_copy} if template_key == "amazon-us-v1" else {}),
         **({"detail_facts_source": "amazon-listing-v1"} if amazon_listing_details else {}),
         "action_reference": {"policy": "processing-action-03-v1", "sha256": evidence.get("sha256"), "facts": action_facts} if action_images else None,
@@ -355,7 +370,7 @@ def context_from_product(
         facts.update(
             title_zh="", title=draft_title, product_name=draft_title,
             product_info=description,
-            detail_facts=detail_sources_from_fields({**form_data, "attributes": description}),
+            detail_facts=detail_facts if isinstance(prepared, dict) else detail_sources_from_fields({**form_data, "attributes": description}),
             generation_product_copy=english_copy,
             specification_copy="\n".join(
                 f"{label}: {value} mm" for label, value in (

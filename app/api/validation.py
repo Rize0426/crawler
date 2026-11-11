@@ -8,15 +8,26 @@ from app.export.templates import get_platform_template
 
 def validate_product(product: ProductDraft, template_key: str = "amazon-us-v1") -> list[ValidationIssue]:
     template = get_platform_template(template_key)
+    preparation_issues = []
+    saved = product.form_data.get("_preparation")
+    if isinstance(saved, dict):
+        from app.product_preparation import preparation_current
+
+        if not preparation_current(product, template_key) or "publication" in saved.get("errors", {}):
+            preparation_issues.append(ValidationIssue(
+                level=IssueLevel.ERROR, code="PREPARATION_PUBLICATION_PENDING",
+                message="导入准备文案缺失、不合规或已过期，请保存修复或重试文案后再执行",
+                product_id=product.id, field="title",
+            ))
     if template_key == "miaoshou-crossborder-v1":
         from app.export.crossborder import publication_issues
 
-        return _validate_douyin_miaoshou(product) + publication_issues(product)
+        return preparation_issues + _validate_douyin_miaoshou(product) + publication_issues(product)
     if template.validation_profile == "douyin-miaoshou-v1":
-        return _validate_douyin_miaoshou(product)
+        return preparation_issues + _validate_douyin_miaoshou(product)
     if template.validation_profile != "amazon-us":
         raise ValueError(f"UNSUPPORTED_VALIDATION_PROFILE: {template.validation_profile}")
-    issues: list[ValidationIssue] = []
+    issues: list[ValidationIssue] = preparation_issues
     listing_title = product.listing.english_title.value or product.title.value
     required_product_fields = {
         "spu": (product.spu.value, "SPU（商品组编码）"),

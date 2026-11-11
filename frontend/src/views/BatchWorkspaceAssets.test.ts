@@ -772,12 +772,12 @@ function retryableImages(): GeneratedImageProduct {
 }
 
 describe('image retry progress', () => {
-  it('offers human approval only for uncertain reviews and continues the product', async () => {
+  it.each(['uncertain', 'unavailable'] as const)('offers human approval for %s reviews and keeps existing images', async (decision) => {
     server.products[0].status = 'failed'
     const result = retryableImages()
     result.slots.forEach((slot) => {
       slot.task_status = 'failed'
-      slot.subject_review = { decision: 'uncertain', confidence: 0, reason: '视觉模型未提供理由' }
+      slot.subject_review = { decision, confidence: 0, reason: '需要人工确认' }
     })
     vi.mocked(api.listGeneratedImages).mockResolvedValue({ products: [result] })
     await mountPage()
@@ -785,10 +785,12 @@ describe('image retry progress', () => {
     await flushPromises()
     const approve = wrapper.findAll('button').find((button) => button.text() === '人工确认主体并继续')!
     expect(approve.exists()).toBe(true)
+    expect(wrapper.findAll('.generated-preview-trigger img')).toHaveLength(2)
     await approve.trigger('click')
     await flushPromises()
     expect(confirm).toHaveBeenCalled()
     expect(api.approveGeneratedSubjectReview).toHaveBeenCalledWith('product-1')
+    expect(api.retryGeneratedImage).not.toHaveBeenCalled()
   })
 
   it('does not offer human approval for an explicit subject mismatch', async () => {

@@ -16,11 +16,105 @@ from app.domain.contracts import AssetRole, ProductDraft, StepStatus
 from app.product_processing import image_asset
 from app.vision.generated_subject import DETAIL_SUBJECT_SLOTS
 from app.generation.rate_limit import ImageGenerationCancelled
-from app.vision.contracts import VisionTransientFailure
+from app.vision.contracts import VisionTransientFailure, VisionRateLimited
 from app.worker import actors
 
 
 class ImageSlotProgressTests(TestCase):
+    def test_review_outage_keeps_outputs_for_human_but_valid_failure_regenerates(self):
+        cases = ("outage", "rate_limit", "clear_failure")
+        for case in cases:
+            with self.subTest(case=case), TemporaryDirectory() as directory:
+                root = Path(directory)
+                main = root / "main.jpg"
+                Image.new("RGB", (80, 80), "white").save(main)
+                draft = ProductDraft(status="generating_images")
+                product = SimpleNamespace(
+                    id=draft.id, batch_id=draft.batch_id, draft=draft.model_dump(mode="json"),
+                    status="generating_images", stage_snapshot={
+                        "state": "awaiting_subject_review", "subject_review_token": "token",
+                        "subject_review_round": 1, "subject_review_transient_retries": 2,
+                    },
+                )
+                batch = SimpleNamespace(cancel_requested_at=None, image_text_language="en", template_key="amazon-us-v1")
+                step = SimpleNamespace(id=uuid4(), config_version="v1")
+                tasks = [ImageGenerationTaskRecord(
+                    id=uuid4(), product_id=product.id, step_id=step.id,
+                    slot=slot, position=index, status="succeeded", attempt=1, progress={},
+                    result={"ok": True, "slot": slot, "output": str(main)},
+                ) for index, slot in enumerate(DETAIL_SUBJECT_SLOTS)]
+                audit = {"available": True, "slots": {
+                    task.slot: {"decision": "fail" if index == 0 else "pass", "reason": "wrong subject"}
+                    for index, task in enumerate(tasks)
+                }}
+                db = MagicMock()
+                db.__enter__.return_value = db
+                service_error = (VisionRateLimited("busy") if case == "rate_limit" else VisionTransientFailure("timeout"))
+                with patch.object(actors, "SessionLocal", return_value=db), patch.object(
+                    actors, "_lock_image_review_records", return_value=(batch, product, step, tasks),
+                ), patch.object(actors, "get_settings", return_value=SimpleNamespace(
+                    storage_root=root, max_vision_transient_retries=2,
+                )), patch.object(actors, "context_from_product", return_value=SimpleNamespace(
+                    seed_images=[main], action_reference_images=[], action_reference_facts=[],
+                )), patch.object(actors, "load_dotenv", return_value={}), patch(
+                    "app.vision.generated_subject.review_generated_product_subjects",
+                    side_effect=service_error if case != "clear_failure" else None, return_value=audit,
+                ), patch.object(actors, "_finish_image_generation_stage", return_value=False), patch.object(
+                    actors.run_image_generation_slot, "send",
+                ) as generate, patch.object(actors.review_product_generated_subjects, "send_with_options") as review_retry:
+                    actors.review_product_generated_subjects.fn(str(step.id), "token")
+                self.assertTrue(all(task.result["output"] == str(main) for task in tasks))
+                self.assertTrue(main.is_file())
+                review_retry.assert_not_called()
+                if case == "clear_failure":
+                    generate.assert_called_once_with(str(tasks[0].id), tasks[0].dispatch_token)
+                    self.assertEqual(tasks[0].status, "queued")
+                    self.assertEqual(tasks[0].progress["subject_retry_count"], 1)
+                    self.assertEqual(tasks[0].result["subject_review"]["decision"], "fail")
+                else:
+                    generate.assert_not_called()
+                    self.assertTrue(all(task.result["error_code"] == "IMAGE_SUBJECT_REVIEW_UNAVAILABLE" for task in tasks))
+                    self.assertTrue(all(task.result["subject_review"]["decision"] == "unavailable" for task in tasks))
+                    with patch.object(actors, "_finish_image_generation_stage", return_value=True):
+                        self.assertTrue(actors.approve_product_generated_subjects(db, product, step, tasks, "reviewer"))
+                    self.assertTrue(all(task.result["subject_review"]["manual_override"] for task in tasks))
+
+    def test_product_retry_keeps_service_failure_images_waiting_for_human(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "existing.jpg"
+            Image.new("RGB", (80, 80), "white").save(output)
+            product = SimpleNamespace(id=uuid4(), stage_snapshot={})
+            step = SimpleNamespace(id=uuid4())
+            tasks = [ImageGenerationTaskRecord(
+                id=uuid4(), product_id=product.id, step_id=step.id, slot=slot, position=index,
+                status="failed", result={"ok": True, "output": str(output),
+                                         "error_code": "IMAGE_SUBJECT_REVIEW_UNAVAILABLE"},
+            ) for index, slot in enumerate(DETAIL_SUBJECT_SLOTS)]
+            db = MagicMock()
+            db.scalars.return_value.all.return_value = tasks
+            profile = SimpleNamespace(slots=[SimpleNamespace(slot=task.slot) for task in tasks])
+            context = SimpleNamespace(template_key="amazon-us-v1", image_text_language="en")
+            with patch("app.generation.profiles.image_profile", return_value=profile), patch.object(
+                actors, "_finish_image_generation_stage", return_value=False,
+            ) as finish, patch.object(actors.run_image_generation_slot, "send") as generate, patch.object(
+                actors.review_product_generated_subjects, "send",
+            ) as review:
+                actors._dispatch_image_generation_tasks(db, product, step, SimpleNamespace(), context)
+            generate.assert_not_called()
+            review.assert_not_called()
+            finish.assert_called_once()
+            self.assertTrue(all(task.status == "failed" for task in tasks))
+
+    def test_clear_subject_failure_cannot_be_manually_approved(self):
+        product, step = SimpleNamespace(id=uuid4()), SimpleNamespace(id=uuid4())
+        task = ImageGenerationTaskRecord(
+            slot=DETAIL_SUBJECT_SLOTS[0], status="failed",
+            result={"error_code": "IMAGE_SUBJECT_VALIDATION_FAILED"},
+        )
+        with self.assertRaisesRegex(ValueError, "明确判定主体不一致"):
+            actors.approve_product_generated_subjects(MagicMock(), product, step, [task], "reviewer")
+
     def test_subject_failure_reason_reaches_context_and_survives_progress_resets(self):
         reason = "The drawer is open instead of closed."
         for automatic in (True, False):

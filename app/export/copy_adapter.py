@@ -122,6 +122,14 @@ def adapt_listing_for_template(
     """按发布模板映射/翻译 Listing，并返回可审计结果。"""
 
     template = get_platform_template(template_key)
+    from app.product_preparation import preparation_current
+
+    if "_preparation" in draft.form_data:
+        current = preparation_current(draft, template_key)
+        previous = draft.form_data.get("_publication_copy_audit") or {}
+        return draft, {**previous, "called": False, "reused": current,
+                       "ok": current and bool(previous.get("ok")),
+                       "reason": "ingestion_preparation" if current else "preparation_requires_refresh"}
     if template_key == "miaoshou-crossborder-v1":
         from app.export.crossborder import adapt_crossborder_copy
 

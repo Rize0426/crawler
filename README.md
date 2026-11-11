@@ -43,11 +43,11 @@
 
 妙手批次提供独立的“商品处理”入口，可选择多张参考图归为一个商品，或每张图片各建一个商品。
 此入口使用视觉服务的地址与密钥，默认只请求 `gpt-5.6-terra`；
-可通过 `AIHUB_PRODUCT_PROCESSING_MODEL` 单独配置模型，不使用备用模型。
-使用独立商品识别服务时，在本机 `.env` 成对填写 `AIHUB_PRODUCT_PROCESSING_BASE_URL` 与
-`AIHUB_PRODUCT_PROCESSING_API_KEY`；均留空时沿用原视觉服务。地址支持完整端点，
+可通过 `PRODUCT_AI_MODEL` 单独配置模型，不使用备用模型。
+使用独立商品识别服务时，在本机 `.env` 成对填写 `PRODUCT_AI_BASE_URL` 与
+`PRODUCT_AI_API_KEY`；均留空时沿用原视觉服务。地址支持完整端点，
 例如 `https://api.trizhi.com/v1/chat/completions`，会自动使用 Chat Completions 格式。
-仅填写 `/v1` 根地址时，用 `AIHUB_PRODUCT_PROCESSING_API_STYLE=chat_completions` 指定协议。
+仅填写 `/v1` 根地址时，用 `PRODUCT_AI_API_STYLE=chat_completions` 指定协议。
 这些配置不影响白底图、详情图生图或普通文件导入。
 修改配置后需要更新 API 和 worker 容器，等待进行中的任务结束再重启。
 名称只取整张参考图中主标题区域里字号最大且相同的全部文字，按字号变化拆分文字片段后筛选，
@@ -141,8 +141,8 @@ vi .env
 至少检查以下配置：
 
 - POSTGRES_PASSWORD：首次创建数据库卷前设置强密码。
-- AIHUB_BASE_URL、AIHUB_API_KEY、AIHUB_TEXT_MODEL：文案生成服务。
-- AIHUB_IMAGE_BASE_URL、AIHUB_IMAGE_API_KEY、AIHUB_IMAGE_MODEL：生图服务。
+- PRODUCT_AI_BASE_URL、PRODUCT_AI_API_KEY、PRODUCT_AI_MODEL、PRODUCT_AI_API_STYLE：商品理解、文案准备和复核服务。
+- IMAGE_AI_BASE_URL、IMAGE_AI_API_KEY、IMAGE_AI_MODEL：生图服务。
 - AMAZON_ES_URL：Amazon 内网候选检索地址。
 - OSS_ACCESS_KEY_ID、OSS_ACCESS_KEY_SECRET、OSS_BUCKET_NAME、OSS_ENDPOINT：需要上传 OSS 时填写。
 - TAOBAO_PROFILE_VOLUME：淘宝持久化浏览器 Profile 卷名，默认 taobao_profile。
@@ -155,35 +155,42 @@ vi .env
 
 | 功能 | 地址与密钥 | 模型配置 | 负责的任务 |
 | --- | --- | --- | --- |
-| 生图 | `AIHUB_IMAGE_BASE_URL`、`AIHUB_IMAGE_API_KEY` | `AIHUB_IMAGE_MODEL`；可选备用 `AIHUB_IMAGE_FALLBACK_MODEL` | 商品白底图及需调用生图服务的商品详情图；备用模型留空时，重试继续使用主模型。 |
-| 图片理解与审核 | 共用生图的地址与密钥 | `AIHUB_VISION_PRIMARY_MODEL`（例如 `gpt-5.6-sol`）、`AIHUB_VISION_FALLBACK_MODEL`（例如 `gpt-5.6-luna`） | 单图商品识别、导入图片分类、候选商品与参考图筛选、详情图事实文案规划，以及生成图主体一致性审核；主模型失败时尝试视觉备用模型。 |
-| 商品处理识别 | `AIHUB_PRODUCT_PROCESSING_BASE_URL`、`AIHUB_PRODUCT_PROCESSING_API_KEY` | `AIHUB_PRODUCT_PROCESSING_MODEL`（例如 `gpt-5.6-terra`） | 从商品图片提取标题、尺寸、颜色、主体及动作等信息；识别模型不使用上述视觉主备模型。 |
-| 通用文本与翻译 | `AIHUB_BASE_URL`、`AIHUB_API_KEY` | `AIHUB_TEXT_MODEL`、可选 `AIHUB_LIGHT_TEXT_MODEL` 和文本备用模型 | 商品文案生成、发布字段翻译、英文检索词转换等文本任务；部分检索词转换在文本主通道失败后也会尝试视觉模型。 |
+| 商品准备 | `PRODUCT_AI_BASE_URL`、`PRODUCT_AI_API_KEY` | `PRODUCT_AI_MODEL`，例如 `gpt-5.6-terra` | 普通导入、商品处理、单图识别在首次请求内准备事实、目标平台文案、双语检索字段和 02/03 详情文案。 |
+| 外部图片复核 | 同一组 `PRODUCT_AI_*` | 同上 | 候选缩略图、后取得的补充图库按拼图批量比较，保留品类与结构校验。 |
+| 生成图主体复核 | 同一组 `PRODUCT_AI_*` | 同上 | 批次四张详情图合并复核；单图生图入口仍保持原流程，不新增最终主体复核。 |
+| 生图 | `IMAGE_AI_BASE_URL`、`IMAGE_AI_API_KEY` | `IMAGE_AI_MODEL`；可选 `IMAGE_AI_FALLBACK_MODEL` | 白底图和详情图生成；排版合成仍在本地执行。 |
 
-视觉模型的名称虽然单独配置，**地址与密钥仍与生图共用**：修改 `AIHUB_IMAGE_BASE_URL` 或
-`AIHUB_IMAGE_API_KEY` 也会切换视觉请求的服务。生图请求使用配置地址下的 `/images/edits`，
-视觉识别与审核使用该地址下的 `/responses`；应确认服务商支持相应接口及所填模型。
-若未配置生图地址或密钥，程序会分别回退到通用文本地址或密钥。
+`PRODUCT_AI_API_STYLE` 支持 `chat_completions`、`responses`，地址支持根地址或匹配协议的完整端点。
+商品连接地址与密钥必须成对填写。`PRODUCT_PREPARATION_ENABLED=true` 启用统一准备；
+`SUBJECT_REVIEW_PROVIDER=product_processing`、`REFERENCE_REVIEW_PROVIDER=product_processing`
+让两类图片复核复用商品连接。`EXTERNAL_REFERENCES_ENABLED=false` 可跳过外部参考采集、下载与复核，
+不影响原图生成和最终主体检查；默认保持启用。
 
-商品处理的独立地址和密钥需要成对填写；均留空时使用上述共用的视觉服务地址和密钥。
-部分文本备用通道未单独配置地址或密钥时，也会使用生图服务配置，因此更换生图服务可能影响这些备用请求。
-修改 `.env` 后需重新创建相关 Docker 服务才能让容器读取新配置。
+成功准备的数据保存在 `form_data._preparation`，按内容、模板、版本和图片哈希复用。
+生成阶段不再临时翻译、补检索词或重新规划详情文案。只改价格、库存、编码不会触发模型；
+改商品事实或文案后更新相关准备块。“重新翻译”对新商品重试失败块，未失败的块保留，
+没有失败块时重做发布文案，不重新识别商品或生图。缺少原始事实时留空，不能用修复填造事实。
 
-Amazon 导入的 Listing 翻译、英文检索词转换和文案优化支持主备通道。主通道使用 `AIHUB_BASE_URL`、`AIHUB_API_KEY` 和文本模型；可通过 `AIHUB_TEXT_FALLBACK_MODELS` 配置同地址的备用模型。独立备用通道使用 `AIHUB_TEXT_FALLBACK_MODEL`，地址与密钥分别取 `AIHUB_TEXT_FALLBACK_BASE_URL`、`AIHUB_TEXT_FALLBACK_API_KEY`，未设置时取生图服务的地址与密钥；`AIHUB_TEXT_FALLBACK_API_STYLE` 支持 `responses` 和 `chat_completions`。翻译响应不完整时继续补齐缺失项，已有英文值保留。新调用审计会记录请求域名、端点、模型、响应 ID 和尝试结果；旧记录缺少的请求域名无法由当前配置追溯补齐。
+旧 `AIHUB_*` 名称继续兼容，新名称优先；进程环境变量覆盖文件中的同名值。
+旧文本任务默认复用商品连接，只有明确设置独立 `AIHUB_BASE_URL` 等变量才使用独立通道，
+不需要重复填写相同密钥。本地 `.env` 不展开 `${...}` 引用。
+旧商品没有准备快照时保留原有翻译、检索和规划兼容路径，其主备配置仍可通过旧变量单独设置。
+修改代码及 `.env` 后需重新构建并创建相关 Docker 服务；仅编辑文件不会更新已运行容器。
 
-通用文本主通道使用 `chat_completions`，地址可填写 `/v1` 根地址或完整的 `/v1/chat/completions` 端点。要复用商品处理服务，将 `AIHUB_BASE_URL`、`AIHUB_API_KEY`、`AIHUB_TEXT_MODEL` 分别填写为商品处理服务的地址、密钥和模型（例如 `https://api.trizhi.com/v1`、已有商品处理密钥、`gpt-5.6-terra`）。密钥需填写实际值，不要写 `${AIHUB_PRODUCT_PROCESSING_API_KEY}`，本地配置读取不会展开变量引用。将 `AIHUB_LIGHT_TEXT_MODEL` 留空即可复用主模型，`AIHUB_TEXT_FALLBACK_MODELS` 留空即可取消原网关的同通道备用模型。独立备用通道和视觉、生图服务仍由各自配置控制。
+`OSS_OBJ` 不是有效配置；单独一行且不带 `=` 时会被忽略，应删除。
+`OSS_OBJECT_PREFIX` 才是对象路径前缀，未配置默认为 `products`；`OSS_OBJECT_ACL` 是可选对象权限。
 
 商品处理诊断同时输出到 worker 日志和 `/data/storage/batches/<批次ID>/imports/<导入ID>/prepared/processing-diagnostics.jsonl`。每条记录包含时间、批次与导入 ID、阶段和耗时；请求记录包含网关域名、端点、模型、尝试次数、字节数、超时设置，以及上游返回的请求 ID（若提供）。生图记录和 `image-result.json` 另外保存 `request_url`（协议、域名、端口和完整路径，不含用户凭据、查询参数和片段）。阶段区分队列等待、识别图片预处理、识别并发槽位、HTTP 请求、结果校验、主体裁剪、白底生图槽位等待、解码保存和重试间隔。`http_open` 包含 DNS、连接/TLS、上传和等待响应头，`http_read` 是读取响应体，`http_decode` 是 JSON 解码；不能仅凭 `http_open` 将耗时完全归因于模型计算，需结合上游请求 ID 排查。日志不记录密钥、提示词、图片编码或响应正文。失败与重试会保留记录，命中已有识别或白底图缓存也会明确标记。
 
 识别 Schema 校验失败时，诊断事件记录完整字段路径、错误类型及具体规则原因；动作原文不匹配时还会指明步骤和证据索引（从 0 起）。模型原始输出、解析结果、当次 Schema 和全部校验错误单独保存在同一任务目录的 `recognition-validation-failure-<随机ID>.json`，日志通过 `failure_artifact` 指向此文件。该文件包含商品原文，仅用于受控排障，不应公开或纳入常规日志采集。历史任务若未保存失败原文，无法从旧日志还原；部署此修改后新发生的 Schema 失败才会生成文件。不会放宽证据规则或猜测、丢弃不合格动作以绕过校验。
 
-跨境商品处理顺序为：识别并校验中文事实、建立字段草稿、生成白底主图，再按跨境模板翻译英文，最后回填商品。翻译请求包含风险词筛查要求（夸大宣传、医疗疗效、安全/环保/认证宣称及第三方商标等），返回值还会经过本地风险词与英文格式校验；这是项目内置规则，不代表覆盖所有平台的完整政策。整份文案通过后才替换发布字段，失败保留中文及原文快照。
+统一准备开启后，跨境商品在首次识别请求中同时返回中文事实、英文发布文案与双语生成辅助字段，再本地校验并生成白底主图。风险词和英文格式检查仍执行；原文快照单独保留。某个块失败时保留其他成功块，必需发布文案未通过时阻止发布。以下旧翻译重试与日志规则适用于未迁移的历史商品。
 
 跨境翻译每轮最多请求 3 次：优先依次使用已配置的主备文本通道，通道用完后在最后一个通道内重试。连接故障、429/5xx 和文案校验失败自动重试（默认间隔 1、2 秒）；校验重试会携带具体字段与原因。401/403/404 等配置类错误不重复请求同一通道，但可以继续尝试已配置的下一通道。无配置时直接保留中文并显示失败。批次审核的跨境商品表单提供“重新翻译”，提交当前表单并仅重跑翻译，支持旧失败商品，不重新识别或生图；执行中及版本冲突时拒绝重译。重译失败仍保存当前文案和错误，按钮可再次使用。
 
 所有导入、草稿保存及人工重译调用的跨境翻译日志位于 `/data/storage/batches/<批次ID>/translations/<商品ID>/translation-diagnostics.jsonl`。每次调用的原文、请求提示词、模型响应及校验详情另存同目录 `translation-attempt-<随机ID>.json`，不含 API Key 和鉴权头；这些文件包含商品内容，只应用于受控排障。商品 `form_data._publication_copy_audit` 保存本轮模型、渠道、脱敏地址、响应 ID、耗时、逐次错误、文件名和日志路径，`_crossborder_copy_error` 保存最终失败原因。首次商品处理时，导入摘要也保存 `publication_copy_adapter`。手动重译由 API 执行，进程日志查看 `api`；首次导入查看 `worker`。
 
-妙手模板导入只区分商品主图和详情图。若只有一张输入图片的文件名包含“主图”，直接采用该标记，其余归为详情图，跳过远程视觉请求且不核验主体一致性；多张或没有命中时，由视觉模型选择至多一张主图。视觉请求不再提取尺寸、SKU 或商品文案，商品字段继续由文本导入流程提供。此规则不改变 Amazon 模板的分类、图片资产表单或 XLSX 映射。
+统一准备开启后，妙手导入在同一次商品请求中识别图片角色并准备字段和文案，保留上传原始文件名供判断。主图仍要求白底、无字、完整单一主体；未通过的图片保留待审核。关闭统一准备的历史路径才使用文件名“主图”规则并在无歧义时跳过视觉分类。
 
 妙手视觉请求默认使用 `AIHUB_MIAOSHOU_VISION_DETAIL=low`，仅发送长边最多 `1024` 像素的 JPEG 副本，原图不变。需要辨认细小文字或水印时可改为 `high` 或 `auto`；缩略图长边由 `AIHUB_MIAOSHOU_VISION_MAX_EDGE` 控制，允许 `512` 到 `2048`。`AIHUB_VISION_RETRIES=0` 可以减少失败后的等待，但也会减少临时故障的重试机会，并不加快正常请求。
 

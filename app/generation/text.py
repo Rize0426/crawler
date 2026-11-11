@@ -170,6 +170,9 @@ def optimize_listing(
     target_language: ImageTextLanguage | str = ImageTextLanguage.EN,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """生成原创 Listing 文案，并返回服务调用审计信息。"""
+    from app.config import normalize_model_config, text_api_style
+
+    config = normalize_model_config(config)
 
     fallback = listing_fallback(seed)
     base_url = config.get("AIHUB_BASE_URL", "").rstrip("/")
@@ -179,6 +182,7 @@ def optimize_listing(
         return fallback, {"ok": False, "fallback": True, "error": "Incomplete text API configuration"}
     routes = [{
         "channel": "primary", "base_url": base_url, "api_key": api_key, "model": primary_model,
+        "api_style": text_api_style(config),
     }]
     same_channel_models = list(dict.fromkeys(
         value.strip() for value in config.get("AIHUB_TEXT_FALLBACK_MODELS", "").split(",")
@@ -186,6 +190,7 @@ def optimize_listing(
     ))
     routes.extend({
         "channel": "same_channel_fallback", "base_url": base_url, "api_key": api_key, "model": model,
+        "api_style": text_api_style(config),
     } for model in same_channel_models)
     alternate_model = config.get("AIHUB_TEXT_FALLBACK_MODEL", "").strip()
     explicit_alternate_base = config.get("AIHUB_TEXT_FALLBACK_BASE_URL", "").rstrip("/")

@@ -11,7 +11,7 @@ from typing import Any
 
 from PIL import Image
 
-from app.config import image_api_connection
+from app.config import external_references_enabled, normalize_model_config, reference_review_available, reference_review_connection
 from app.importers.vision import select_generation_references
 from app.io_utils import save_json
 from app.product_sources import ProductSourceKind, TOP_PRODUCT_COUNT, TaobaoCollectionError
@@ -70,8 +70,7 @@ def reference_supplement_reviewer(
     top: dict[str, Any], input_images: list[Path], config: dict[str, str], destination: Path,
 ):
     """Review gallery content, which may differ from a listing's reviewed main image."""
-    base_url, api_key = image_api_connection(config)
-    if not input_images or not base_url or not api_key:
+    if not input_images or not reference_review_available(config):
         return None
     round_index = 0
 
@@ -165,7 +164,7 @@ def _file_sha256(path: Path) -> str:
 
 def _reference_cache_fingerprint(
     *, explicit_paths: list[Path], candidate_file: Path, source: ProductSourceKind | str,
-    input_images: list[Path],
+    input_images: list[Path], config: dict[str, str] | None = None,
 ) -> str:
     intent_path = candidate_file.parent / "retrieval_intent.json"
 
@@ -183,6 +182,9 @@ def _reference_cache_fingerprint(
         "input_images": evidence(input_images),
         "explicit_paths": evidence(explicit_paths),
     }
+    if config and normalize_model_config(config).get("AIHUB_REFERENCE_REVIEW_PROVIDER") == "product_processing":
+        endpoint, _, models, style, provider = reference_review_connection(config)
+        payload["review_service"] = {"endpoint": endpoint, "models": models, "style": style, "provider": provider}
     serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
@@ -221,6 +223,12 @@ def ensure_generation_references(
 ) -> list[Path]:
     from app.generation.rate_limit import product_image_generation_lock
 
+    if not external_references_enabled(config):
+        selection = {"selection_mode": "input_main_only", "selected_files": [], "selected_sources": [],
+                     "selected_indices": [], "fallback_reason": "external_references_disabled"}
+        save_json(destination / "reference_selection.json", selection)
+        save_json(destination / "top1.json", {"source": "input_main_only"})
+        return []
     identity = hashlib.sha256(str(destination.resolve()).encode("utf-8")).hexdigest()
     with product_image_generation_lock(
         f"reference-preparation:{identity}", timeout=1800, cancel_check=cancel_check,
@@ -231,10 +239,11 @@ def ensure_generation_references(
             raise ImageGenerationCancelled("任务已取消")
         fingerprint = _reference_cache_fingerprint(
             explicit_paths=explicit_paths, candidate_file=candidate_file,
-            source=source, input_images=input_images or [],
+            source=source, input_images=input_images or [], config=config,
         )
         fallback_path = destination / "reference_generation_fallback.json"
         if fallback_path.is_file():
+            reusable = False
             try:
                 fallback = json.loads(fallback_path.read_text(encoding="utf-8"))
                 reusable = (
@@ -247,19 +256,24 @@ def ensure_generation_references(
                     evidence = [*(input_images or []), *explicit_paths, candidate_file,
                                 candidate_file.parent / "retrieval_intent.json"]
                     reusable = bool(
-                        input_images and Path(str(audit.get("main") or "")).resolve() == input_images[0].resolve()
+                        input_images and not explicit_paths
+                        and Path(str(audit.get("main") or "")).resolve() == input_images[0].resolve()
                         and audit.get("reference_role") == "input_main_only"
                         and audit.get("product_source") == ProductSourceKind(source).value
                         and all(path.stat().st_mtime_ns <= fallback_path.stat().st_mtime_ns
                                 for path in evidence if path.is_file())
                     )
-                if reusable and fallback.get("selection_mode") == "input_main_only" and input_images and input_images[0].is_file():
-                    fallback.update(version=REFERENCE_CACHE_VERSION, fingerprint=fingerprint)
-                    save_json(fallback_path, fallback)
-                    save_json(destination / "reference_selection.json", fallback)
-                    return []
+                reusable = bool(
+                    reusable and fallback.get("selection_mode") == "input_main_only"
+                    and input_images and input_images[0].is_file()
+                )
             except (OSError, TypeError, ValueError, AttributeError):
-                pass
+                reusable = False
+            if reusable:
+                fallback.update(version=REFERENCE_CACHE_VERSION, fingerprint=fingerprint)
+                save_json(fallback_path, fallback)
+                save_json(destination / "reference_selection.json", fallback)
+                return []
         prepared: list[Path] = []
         with optional_generation_references(destination, input_images or [], cancel_check=cancel_check):
             prepared = _ensure_generation_references(
@@ -294,7 +308,7 @@ def _ensure_generation_references(
     valid_explicit_paths = [Path(path) for path in explicit_paths if Path(path).is_file()]
     fingerprint = _reference_cache_fingerprint(
         explicit_paths=valid_explicit_paths, candidate_file=candidate_file,
-        source=source, input_images=valid_inputs,
+        source=source, input_images=valid_inputs, config=config,
     )
     cached = _cached_references(destination, fingerprint)
     if cached is not None:
@@ -320,8 +334,7 @@ def _ensure_generation_references(
         loaded_intent = json.loads(intent_path.read_text(encoding="utf-8"))
         intent_data = loaded_intent if isinstance(loaded_intent, dict) else {}
     semantic_reviewer = None
-    base_url, api_key = image_api_connection(config)
-    if base_url and api_key and valid_inputs:
+    if reference_review_available(config) and valid_inputs:
         semantic_reviewer = lambda reviewable: review_candidate_thumbnails(
             input_images=valid_inputs,
             candidates=reviewable,

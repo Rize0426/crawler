@@ -179,13 +179,31 @@ def _save_product_patch(
         draft.form_data["product_processing_profile"] = stored_profile
     if record.draft.get("form_data", {}).get("publication_template") == "miaoshou-crossborder-v1":
         draft.form_data["publication_template"] = "miaoshou-crossborder-v1"
-    for name in ("_crossborder_source_copy", "_crossborder_copy", "_publication_copy_audit", "_crossborder_copy_error", "_amazon_copy_error"):
+    for name in ("_crossborder_source_copy", "_crossborder_copy", "_publication_copy_audit", "_crossborder_copy_error", "_amazon_copy_error",
+                 "_preparation", "_processing_extraction", "_processing_detail_sources", "_processing_detail_image_sha256"):
         draft.form_data.pop(name, None)
         if name in record.draft.get("form_data", {}):
             draft.form_data[name] = record.draft["form_data"][name]
     try:
         draft.refresh_processing_price()
-        if draft.form_data.get("publication_template") == "miaoshou-crossborder-v1":
+        if "_preparation" in draft.form_data:
+            from app.config import load_dotenv
+            from app.paths import ROOT
+            from app.product_preparation import preparation_current, preparation_signature, refresh_prepared_content
+            from app.http_client import HttpRequestError
+
+            template_key = _owned_batch(db, record.batch_id, user_id).template_key
+            saved = draft.form_data["_preparation"]
+            signature = preparation_signature(draft)
+            if force_translation or (not preparation_current(draft, template_key)
+                                     and saved.get("attempted_signature") != signature):
+                try:
+                    refresh_prepared_content(draft, load_dotenv(ROOT / ".env"),
+                                             template_key=template_key, force=force_translation)
+                except (HttpRequestError, ValueError) as error:
+                    saved.update(status="needs_review", attempted_signature=signature,
+                                 repair_error=str(error)[:500])
+        elif draft.form_data.get("publication_template") == "miaoshou-crossborder-v1":
             from app.config import load_dotenv
             from app.export.crossborder import adapt_crossborder_copy
             from app.paths import ROOT

@@ -12,6 +12,19 @@ from app.pipeline.reference_retry import apply_reference_retry, invalidate_refer
 
 
 class ReferenceRetryTests(TestCase):
+    def test_no_reference_decision_does_not_reopen_candidates_after_unrelated_failure(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "reference_generation_fallback.json").write_text(
+                '{"selection_mode":"input_main_only"}', encoding="utf-8",
+            )
+            (root / "reference_downloads.json").write_text(json.dumps({
+                "failures": [{"reason": "empty_candidate_pool"}],
+            }), encoding="utf-8")
+            for code in ("IMAGE_GENERATION_REQUEST_FAILED", "IMAGE_SUBJECT_REVIEW_UNAVAILABLE"):
+                self.assertIsNone(reference_retry_scope(root, code))
+            self.assertEqual(reference_retry_scope(root, "REFERENCE_CANDIDATES_EMPTY"), "candidates")
+
     def test_scopes_and_legacy_detection(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

@@ -106,6 +106,89 @@ class RetrievalSeedTests(unittest.TestCase):
             ["windmill house model", "windmill assembly"],
         )
 
+    def test_main_and_chinese_subtitle_share_one_translation_request(self) -> None:
+        config = {
+            "AIHUB_BASE_URL": "https://text.example/v1",
+            "AIHUB_API_KEY": "test-key", "AIHUB_TEXT_MODEL": "text-model",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            context = self._context(Path(directory))
+            draft = ProductDraft.model_validate_json(context.product_draft_path.read_text(encoding="utf-8"))
+            draft.main_image_subtitle.value = "手摇风车小屋摆件"
+            context.product_draft_path.write_text(draft.model_dump_json(), encoding="utf-8")
+            response = self._translation_response()
+            parsed = json.loads(response["choices"][0]["message"]["content"])
+            parsed["subtitle_query"] = "hand crank windmill house ornament"
+            response["choices"][0]["message"]["content"] = json.dumps(parsed)
+            with patch("app.pipeline.retrieval_seed.http_json", return_value=response) as request:
+                result = resolve_retrieval_seed(context, source_route_for_source(ProductSourceKind.AMAZON), config)
+                resolve_retrieval_seed(context, source_route_for_source(ProductSourceKind.AMAZON), config)
+            request.assert_called_once()
+            prompt = request.call_args.kwargs["payload"]["messages"][1]["content"]
+            self.assertIn("手摇风车小屋摆件", prompt)
+            self.assertEqual(result["subtitle_query"], parsed["subtitle_query"])
+            self.assertTrue(result["translation"]["subtitle"]["shared_with_main"])
+
+    def test_bad_optional_subtitle_never_blocks_or_repeats_main_request(self) -> None:
+        for subtitle in (None, [], "未翻译", "one two three four five six seven"):
+            with self.subTest(subtitle=subtitle), tempfile.TemporaryDirectory() as directory:
+                context = self._context(Path(directory))
+                draft = ProductDraft.model_validate_json(context.product_draft_path.read_text(encoding="utf-8"))
+                draft.main_image_subtitle.value = "手摇风车小屋摆件"
+                context.product_draft_path.write_text(draft.model_dump_json(), encoding="utf-8")
+                response = self._translation_response()
+                parsed = json.loads(response["choices"][0]["message"]["content"])
+                parsed["subtitle_query"] = subtitle
+                response["choices"][0]["message"]["content"] = json.dumps(parsed)
+                with patch("app.pipeline.retrieval_seed.http_json", return_value=response) as request:
+                    result = resolve_retrieval_seed(context, source_route_for_source(ProductSourceKind.AMAZON), {
+                        "AIHUB_BASE_URL": "https://text.example/v1", "AIHUB_API_KEY": "test-key",
+                        "AIHUB_TEXT_MODEL": "text-model",
+                    })
+                request.assert_called_once()
+                self.assertEqual(result["status"], "resolved")
+                self.assertEqual(result["subtitle_query"], "")
+                self.assertFalse(result["translation"]["subtitle"]["ok"])
+
+    def test_subtitle_only_success_cache_survives_other_source_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            context = self._context(Path(directory))
+            draft = ProductDraft.model_validate_json(context.product_draft_path.read_text(encoding="utf-8"))
+            draft.form_data.update(title_en="Windmill House", search_keyword_en="windmill house model")
+            draft.main_image_subtitle.value = "手摇风车小屋摆件"
+            context.product_draft_path.write_text(draft.model_dump_json(), encoding="utf-8")
+            route = source_route_for_source(ProductSourceKind.AMAZON)
+            with patch(
+                "app.pipeline.retrieval_seed._translate_english_retrieval",
+                return_value=({"search_terms": "hand crank windmill house ornament"}, {"ok": True}),
+            ) as translate:
+                resolve_retrieval_seed(context, route, {})
+                draft.form_data["attributes"] = "Edited construction notes"
+                context.product_draft_path.write_text(draft.model_dump_json(), encoding="utf-8")
+                second = resolve_retrieval_seed(context, route, {})
+                translate.assert_called_once()
+                self.assertTrue(second["translation"]["subtitle"]["cached"])
+                draft.main_image_subtitle.value = "旋转风车摆件"
+                context.product_draft_path.write_text(draft.model_dump_json(), encoding="utf-8")
+                resolve_retrieval_seed(context, route, {})
+                self.assertEqual(translate.call_count, 2)
+
+    def test_failed_subtitle_only_translation_does_not_block_main_query(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            context = self._context(Path(directory))
+            draft = ProductDraft.model_validate_json(context.product_draft_path.read_text(encoding="utf-8"))
+            draft.form_data.update(title_en="Windmill House", search_keyword_en="windmill house model")
+            draft.main_image_subtitle.value = "手摇风车小屋摆件"
+            context.product_draft_path.write_text(draft.model_dump_json(), encoding="utf-8")
+            with patch(
+                "app.pipeline.retrieval_seed._translate_english_retrieval",
+                return_value=({}, {"called": True, "ok": False, "error": "timeout"}),
+            ):
+                result = resolve_retrieval_seed(context, source_route_for_source(ProductSourceKind.AMAZON), {})
+            self.assertEqual(result["status"], "resolved")
+            self.assertEqual(result["core_phrase"], "windmill house model")
+            self.assertEqual(result["subtitle_query"], "")
+
     def test_stage_transitions_reuse_translation_but_changed_facts_invalidate_it(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             context = self._context(Path(directory))
@@ -400,6 +483,23 @@ class RetrievalSeedTests(unittest.TestCase):
         self.assertNotEqual(result["input_fingerprint"], old_digest.hexdigest())
         self.assertEqual(result["resolver_version"], RETRIEVAL_SEED_VERSION)
         self.assertEqual(result["core_phrase"], "stardust magic wand")
+
+    def test_malformed_cache_is_rebuilt_instead_of_blocking_collection(self) -> None:
+        for contents in ("{broken", "[]", "null"):
+            with self.subTest(contents=contents), tempfile.TemporaryDirectory() as directory:
+                context = self._context(Path(directory))
+                (Path(directory) / "retrieval_seed.json").write_text(contents, encoding="utf-8")
+                with patch(
+                    "app.pipeline.retrieval_seed.http_json", return_value=self._translation_response(),
+                ) as request:
+                    result = resolve_retrieval_seed(
+                        context, source_route_for_source(ProductSourceKind.AMAZON), {
+                            "AIHUB_BASE_URL": "https://text.example/v1",
+                            "AIHUB_API_KEY": "test-key", "AIHUB_TEXT_MODEL": "text-model",
+                        },
+                    )
+                request.assert_called_once()
+                self.assertEqual(result["status"], "resolved")
 
     def test_confirmed_english_fields_bypass_translation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

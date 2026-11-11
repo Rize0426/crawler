@@ -975,6 +975,13 @@ def describe_single_product_image(
     if not path.is_file():
         raise FileNotFoundError(f"单图视觉描述输入不存在：{path}")
     config = config or {}
+    from app.config import unified_preparation_enabled
+
+    if unified_preparation_enabled(config):
+        return _describe_prepared_single(
+            path, config, image_text_language, product_source=product_source,
+            product_title=product_title, product_name=product_name, product_info=product_info,
+        )
     base_url, api_key = image_api_connection(config)
     if not base_url or not api_key:
         raise ValueError("单图视觉描述缺少生图 API 地址或密钥")
@@ -1047,6 +1054,40 @@ def describe_single_product_image(
         raise VisionRateLimited("单图视觉描述主备模型均被限流", retry_after=max(rate_limits))
     summary = "; ".join(f"{item['model']}: {item['error']}" for item in attempts)
     raise RuntimeError(f"单图视觉描述主备模型均失败：{summary}")
+
+
+def _describe_prepared_single(path, config, language, *, product_source, product_title, product_name, product_info):
+    from app.config import product_processing_connection, product_processing_payload
+    from app.domain.contracts import ProductDraft
+    from app.generation.detail_content import detail_sources_from_fields
+    from app.product_preparation import apply_prepared_content, preparation_instructions
+
+    language = ImageTextLanguage(language)
+    route = source_route_for_source(product_source) if product_source is not None else source_route_for_language(language)
+    endpoint, key, model, style = product_processing_connection(config)
+    template = "amazon-us-v1" if language == ImageTextLanguage.EN else "douyin-miaoshou-v1"
+    prompt = _description_prompt(route, language, product_title=product_title, product_name=product_name, product_info=product_info)
+    prompt += preparation_instructions(template)
+    prompt += ("\nFor single-image detail plans use these exact source strings when supplied; otherwise use your "
+               "product_info as attributes and use only visibly supported facts: "
+               + json.dumps(detail_sources_from_fields({"attributes": product_info}), ensure_ascii=False))
+    content = [{"type": "input_text", "text": prompt},
+               {"type": "input_image", "image_url": data_url(path), "detail": "high"}]
+    with vision_request_slot("product_processing"):
+        response = http_json(endpoint, payload=product_processing_payload(model, content, style),
+                             api_key=key, timeout=240, retries=0)
+    raw = _json_object(_response_text(response))
+    normalized = _normalize_description(raw, route, image_text_language=language,
+        product_title=product_title, product_name=product_name, product_info=product_info)
+    draft = ProductDraft()
+    draft.form_data["attributes"] = normalized["product_info"]
+    audit = apply_prepared_content(draft, raw.get("preparation"), template)
+    return {**normalized, "available": True, "provider": "product_processing", "model": model,
+        "source": route.source.value, "vision_schema_version": VISION_SCHEMA_VERSION,
+        "image_text_language": language.value, "requires_txt": False,
+        "response_id": response.get("id"), "_preparation": audit,
+        "_detail_sources": audit["source_details"],
+        "warnings": ["识别内容需人工核对，缺少证据的事实保持空白"], "attempts": [{"model": model, "ok": True}]}
 
 
 def review_product_candidates(candidates: list[dict[str, Any]], description: dict[str, Any], config: dict[str, str] | None = None, *, max_candidates: int = TOP_PRODUCT_COUNT) -> tuple[list[dict[str, Any]], dict[str, Any]]:

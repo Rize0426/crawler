@@ -319,6 +319,10 @@ def collect_top_product(
     product_source: ProductSourceKind | str | None = None,
 ) -> tuple[dict[str, Any], str, list[dict[str, Any]]]:
     """按显式来源采集商品；来源检索语言与图片文案语言彼此独立。"""
+    from app.config import external_references_enabled
+
+    if not external_references_enabled(config or {}):
+        return {"_references_disabled": True, "_reference_fallback_reason": "external_references_disabled"}, "input_main_only", []
 
     language = ImageTextLanguage(image_text_language)
     route = (
@@ -429,8 +433,9 @@ def collect_top_product(
     # 搜索卡片阶段每件商品最多取一张缩略图；生产配置存在时必须先做主体语义复核。
     semantic_reviewer = None
     config = config or {}
-    base_url, api_key = image_api_connection(config)
-    if base_url and api_key:
+    from app.config import reference_review_available
+
+    if reference_review_available(config or {}):
         semantic_reviewer = lambda candidates: review_candidate_thumbnails(
             input_images=[input_image],
             candidates=candidates,
@@ -579,9 +584,11 @@ def run_single_image_generation(
     destination = output_dir or DEFAULT_OUTPUT_ROOT / f"run-{started:%Y%m%d-%H%M%S}"
     destination.mkdir(parents=True, exist_ok=False)
     config = load_dotenv(ROOT / ".env")
+    from app.config import unified_preparation_enabled
+
     preflight = validate_service_config(
         config,
-        require_text=True,
+        require_text=not unified_preparation_enabled(config),
         require_image=not skip_images,
         require_oss=False,
         require_vision=True,
@@ -689,6 +696,8 @@ def run_single_image_generation(
     from app.generation.detail_content import detail_sources_from_fields, prepare_detail_content_plan
 
     detail_sources = detail_sources_from_fields({"attributes": product_info})
+    if isinstance(description.get("_preparation"), dict):
+        detail_sources = description["_detail_sources"]
     detail_options = detail_image_generation_options(source_kind, language)
     for module in modules:
         slot = module["slot"]
@@ -700,6 +709,7 @@ def run_single_image_generation(
                 "detail_content_plan": prepare_detail_content_plan(
                     sources=detail_sources, input_images=[input_image],
                     language=language, config=config, destination=destination, offline=skip_images,
+                    prepared_bundle=description.get("_preparation"),
                 ),
             }
         prompt = (

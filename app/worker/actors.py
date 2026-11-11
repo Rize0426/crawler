@@ -461,13 +461,17 @@ def parse_import(import_id: str) -> None:
             else:
                 raise ValueError("IMPORT_TYPE_UNSUPPORTED")
             timings["local_parse_seconds"] = round(time.monotonic() - phase_started, 3)
-            # 本地解析后只对仍缺失的事实字段做一次轻量定向补全。
+            # 带图导入稍后已有一次包含同份原文的视觉解析，不预先重复请求文本模型。
             phase_started = time.monotonic()
-            if txt_content_for_vision:
+            from app.config import unified_preparation_enabled
+
+            unified = unified_preparation_enabled(vision_config)
+            if txt_content_for_vision and not unified:
                 draft, light_model_audit = complete_missing_fields(
                     draft, txt_content_for_vision, vision_config,
                     source_file=txt_path_for_vision.name if txt_path_for_vision else "light_model",
                     form_profile=get_platform_template(template_key).form_profile,
+                    allow_model=not bool(draft.assets),
                 )
             else:
                 light_model_audit = {"called": False, "requested_fields": []}
@@ -482,9 +486,20 @@ def parse_import(import_id: str) -> None:
             image_filenames = [
                 original_by_stored.get(Path(asset.path).name, asset.filename) for asset in draft.assets
             ]
+            if unified:
+                from app.product_preparation import prepare_import_product
+
+                for asset, filename in zip(draft.assets, image_filenames):
+                    asset.filename = filename
+                draft, prepared_vision, preparation_audit = prepare_import_product(
+                    draft, txt_content_for_vision or draft.listing.raw_text or "", vision_config,
+                    template_key=template_key, destination=source.parent / "prepared",
+                )
+                light_model_audit = {"called": False, "reason": "shared_with_preparation",
+                                     "preparation": preparation_audit}
             sku_candidates = _draft_sku_candidates(draft)
             phase_started = time.monotonic()
-            vision = analyze_product_images(
+            vision = prepared_vision if unified else analyze_product_images(
                 image_paths, vision_config, txt_path=txt_path_for_vision,
                 txt_content=txt_content_for_vision, sku_candidates=sku_candidates,
                 main_detail_only=get_platform_template(template_key).form_profile == "miaoshou-v1",
@@ -496,11 +511,21 @@ def parse_import(import_id: str) -> None:
             }
             timings["vision_seconds"] = round(time.monotonic() - phase_started, 3)
             # 视觉服务只保留原文；发布模板适配器在下一步负责目标语言与平台字段。
-            apply_vision_form_data(
-                draft,
-                _preserve_vision_listing_sources(vision.get("form_data"), draft),
-                source_file=txt_path_for_vision.name if txt_path_for_vision else "vision_api",
-            )
+            if not unified:
+                apply_vision_form_data(
+                    draft,
+                    _preserve_vision_listing_sources(vision.get("form_data"), draft),
+                    source_file=txt_path_for_vision.name if txt_path_for_vision else "vision_api",
+                )
+            if (light_model_audit.get("reason") == "deferred_to_image_analysis"
+                    and (not vision.get("available") or vision.get("provider") == "local_rules")):
+                phase_started = time.monotonic()
+                draft, light_model_audit = complete_missing_fields(
+                    draft, txt_content_for_vision, vision_config,
+                    source_file=txt_path_for_vision.name if txt_path_for_vision else "light_model",
+                    form_profile=get_platform_template(template_key).form_profile,
+                )
+                timings["light_model_fallback_seconds"] = round(time.monotonic() - phase_started, 3)
             phase_started = time.monotonic()
             draft.batch_id = record.batch_id
             draft, publication_copy_adapter = adapt_listing_for_template(
@@ -511,6 +536,10 @@ def parse_import(import_id: str) -> None:
             # TXT 是商品事实字段唯一来源，图片分类不得覆盖标题、关键词或规格字段。
             image_results = vision.get("images") if isinstance(vision.get("images"), list) else []
             _apply_visual_asset_classification(draft, image_results, sku_candidates)
+            if unified:
+                from app.product_preparation import bind_preparation
+
+                bind_preparation(draft)
             if vision.get("same_subject") is False:
                 draft.conflicts.append("视觉识别发现多种商品主体，请拆分或人工确认图片归属")
             # 解析包含外部调用，结束时必须重新锁批次。运行请求使用同一行锁，
@@ -691,6 +720,9 @@ def _apply_stage_data(db, product: ProductRecord, stage_name: str, data: dict) -
     draft = ProductDraft.model_validate(product.draft)
     changed = False
     if stage_name == "generate_copy":
+        if "_preparation" in draft.form_data:
+            # Prepared publication is already validated; do not rewrite it from a seed rendering.
+            return
         listing = data.get("listing") or {}
         draft.listing.english_title = SourceField(
             value=str(listing.get("title") or ""), source=FieldSource.LLM,
@@ -1202,11 +1234,14 @@ def _dispatch_image_generation_tasks(db, product, step, attempt_record, context)
     next_task = next((item for item in ordered_tasks if item.status == "blocked"), None)
     if next_task is None:
         review_dispatch = _queue_product_subject_review(db, product, step, ordered_tasks)
+        resume_product = False
         if review_dispatch is None:
-            _finish_image_generation_stage(db, product, step, ordered_tasks)
+            resume_product = _finish_image_generation_stage(db, product, step, ordered_tasks)
         db.commit()
         if review_dispatch is not None:
             review_product_generated_subjects.send(*review_dispatch)
+        elif resume_product:
+            dispatch_queued_product(product.id)
         return
     if next_task is not None:
         next_task.status = "queued"

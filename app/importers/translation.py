@@ -125,6 +125,9 @@ def _pending_translation(draft: ProductDraft, sources: dict[str, Any]) -> dict[s
 
 
 def _translation_routes(settings: dict[str, str]) -> list[dict[str, str]]:
+    from app.config import normalize_model_config, text_api_style
+
+    settings = normalize_model_config(settings)
     base_url = (settings.get("AIHUB_BASE_URL") or settings.get("AIHUB_IMAGE_BASE_URL") or "").rstrip("/")
     api_key = settings.get("AIHUB_API_KEY") or settings.get("AIHUB_IMAGE_API_KEY") or ""
     model = (settings.get("AIHUB_TEXT_MODEL") or settings.get("AIHUB_LIGHT_TEXT_MODEL") or "").strip()
@@ -132,10 +135,12 @@ def _translation_routes(settings: dict[str, str]) -> list[dict[str, str]]:
     if base_url and api_key and model:
         routes.append({
             "channel": "primary", "base_url": base_url, "api_key": api_key, "model": model,
+            "api_style": text_api_style(settings),
         })
         routes.extend({
             "channel": "same_channel_fallback", "base_url": base_url,
             "api_key": api_key, "model": fallback_model,
+            "api_style": text_api_style(settings),
         } for fallback_model in dict.fromkeys(
             value.strip() for value in settings.get("AIHUB_TEXT_FALLBACK_MODELS", "").split(",")
             if value.strip() and value.strip() != model

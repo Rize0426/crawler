@@ -12,6 +12,8 @@ from PIL import Image
 from app.domain.contracts import AssetRole, ImageTextLanguage, InputAsset, ProductDraft, StepStatus
 from app.pipeline.context import context_from_product
 from app.pipeline.stages import generate_images
+from app.http_client import HttpRequestError
+from app.vision.contracts import VisionRateLimited, VisionTransientFailure
 from app.vision.generated_subject import (
     DETAIL_SUBJECT_SLOTS, _normalize, _normalize_product_review,
     review_generated_product_subjects,
@@ -19,6 +21,32 @@ from app.vision.generated_subject import (
 
 
 class GeneratedSubjectReviewTests(unittest.TestCase):
+    def test_service_failures_persist_structured_diagnostics_without_image_failure_decision(self):
+        for error in (HttpRequestError("request timed out"),
+                      HttpRequestError("upstream unavailable", status_code=503, upstream_error_code="busy"),
+                      ValueError("invalid model response"), VisionRateLimited("concurrency full")):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                main = root / "main.jpg"
+                Image.new("RGB", (80, 80), "white").save(main)
+                with patch("app.vision.generated_subject.image_api_connection", return_value=("https://vision.test/v1", "key")), patch(
+                    "app.vision.generated_subject.vision_description_models", return_value=("vision-model",),
+                ), patch("app.vision.generated_subject.http_json", side_effect=error), patch(
+                    "app.vision.generated_subject.vision_request_slot",
+                ), self.assertRaises((VisionTransientFailure, VisionRateLimited)):
+                    review_generated_product_subjects(
+                        original_image=main, generated_images={slot: main for slot in DETAIL_SUBJECT_SLOTS},
+                        reference_images=[], config={"AIHUB_VISION_RETRIES": "0"}, destination=root / "audit.json",
+                    )
+                audit = json.loads((root / "audit.json").read_text(encoding="utf-8"))
+                self.assertFalse(audit["available"])
+                self.assertNotIn("slots", audit)
+                self.assertEqual(audit["attempts"][0]["error_type"], type(error).__name__)
+                self.assertEqual(audit["attempts"][0]["error"], str(error))
+                if isinstance(error, HttpRequestError):
+                    self.assertEqual(audit["attempts"][0]["status_code"], error.status_code)
+                    self.assertEqual(audit["attempts"][0]["upstream_error_code"], error.upstream_error_code)
+
     def test_amazon_english_four_slot_prompts_keep_identity_and_language_guards(self):
         from app.generation.profiles import image_profile
 

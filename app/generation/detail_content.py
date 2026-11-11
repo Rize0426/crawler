@@ -19,7 +19,7 @@ from app.io_utils import save_json
 from app.vision.rate_limit import vision_request_slot
 
 
-CONTENT_PLAN_VERSION = "source-bound-detail-copy-v2"
+CONTENT_PLAN_VERSION = "source-bound-detail-copy-v3"
 DETAIL_SLOTS = ("02_detail_closeup", "03_features_function")
 SOURCE_FIELDS = dict(zip(DETAIL_SLOTS, ("design_details", "function")))
 
@@ -122,19 +122,82 @@ def normalize_content_plan(
     return normalized, rejected
 
 
+def _plan_from_processing_evidence(
+    sources: dict[str, str], language: ImageTextLanguage, image_hashes: list[str], evidence: dict[str, Any] | None,
+) -> dict[str, list[dict[str, Any]]] | None:
+    if (not isinstance(evidence, dict) or evidence.get("sources") != sources
+            or image_hashes != [evidence.get("image_sha256")]):
+        return None
+    from app.product_processing import ProductExtraction, SEMANTIC_PROFILES
+
+    try:
+        facts = ProductExtraction.model_validate(evidence.get("extraction"))
+    except (ValueError, TypeError):
+        return None
+    if facts.extraction_profile not in SEMANTIC_PROFILES:
+        return None
+    payload = {"slots": {slot: [] for slot in DETAIL_SLOTS}}
+
+    def add(slot: str, text: str, kind: str, visible: bool = False, observation: str = "") -> None:
+        text = text.strip()
+        if not text or text not in sources[slot]:
+            return
+        if language == ImageTextLanguage.ZH_CN and len(text) > 12:
+            return
+        if language == ImageTextLanguage.EN and (re.search(r"[\u3400-\u9fff]", text) or len(text.split()) > 6):
+            return
+        payload["slots"][slot].append({
+            "label": text, "source_label": text, "source_quote": text,
+            "kind": kind, "visible_in_input": visible, "visual_evidence": observation,
+        })
+
+    for selected in facts.feature_selection:
+        item = facts.features[selected.candidate_index]
+        # A feature observed in another view/panel is not verified in the cropped main image.
+        subject = facts.subject
+        observations = [entry.observation for entry in item.evidence if (
+            entry.kind == "visual" and entry.image_index == subject.image_index
+            and entry.bbox[0] >= subject.bbox[0] and entry.bbox[1] >= subject.bbox[1]
+            and entry.bbox[2] <= subject.bbox[2] and entry.bbox[3] <= subject.bbox[3]
+        )]
+        if selected.selected and item.accepted and item.kind != "material" and observations:
+            add(DETAIL_SLOTS[0], item.concise_fact or item.fact, "visible_detail", True, "; ".join(observations))
+    for sequence in facts.action_sequences:
+        if all(item.accepted for item in sequence.steps) and not sequence.quote_review_reasons():
+            for item in sequence.steps:
+                add(DETAIL_SLOTS[1], item.fact, "operation")
+    for item in facts.functions:
+        if item.accepted:
+            add(DETAIL_SLOTS[1], item.fact, "usage")
+    normalized, rejected = normalize_content_plan(payload, sources, language)
+    if rejected or any(source.strip() and not normalized[slot] for slot, source in sources.items()):
+        return None
+    return normalized
+
+
 def prepare_detail_content_plan(
     *, sources: dict[str, str], input_images: list[Path], language: ImageTextLanguage | str,
     config: dict[str, str], destination: Path, offline: bool = False, cancel_check=None,
+    processing_evidence: dict[str, Any] | None = None,
+    prepared_bundle: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Plan both slots once; atomically cache evidence for later slots and retries."""
+    if cancel_check and cancel_check():
+        raise ImageGenerationCancelled("图片任务已取消")
     language = ImageTextLanguage(language)
     sources = {slot: str(sources.get(slot) or "") for slot in DETAIL_SLOTS}
+    if isinstance(prepared_bundle, dict):
+        from app.product_preparation import prepared_detail_plan
+
+        return prepared_detail_plan(prepared_bundle, sources, language.value)
     images = [Path(path) for path in input_images[:1] if Path(path).is_file()]
+    image_hashes = [hashlib.sha256(path.read_bytes()).hexdigest() for path in images]
+    reusable = _plan_from_processing_evidence(sources, language, image_hashes, processing_evidence)
     base_url, api_key = image_api_connection(config)
-    enabled = bool(not offline and images and base_url and api_key)
+    enabled = bool(reusable is None and not offline and images and base_url and api_key)
     evidence = {
         "version": CONTENT_PLAN_VERSION, "language": language.value, "sources": sources,
-        "images": [hashlib.sha256(path.read_bytes()).hexdigest() for path in images],
+        "images": image_hashes, "processing_evidence": processing_evidence,
         "planning_enabled": enabled, "models": vision_description_models(config)[:2] if enabled else [],
     }
     fingerprint = hashlib.sha256(json.dumps(evidence, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
@@ -158,7 +221,9 @@ def prepare_detail_content_plan(
             "slots": {slot: [] for slot in DETAIL_SLOTS}, "attempts": [],
             "mode": "inline_source_bound", "created_at": time.time(),
         }
-        if not any(sources.values()):
+        if reusable is not None:
+            plan.update(slots=reusable, mode="verified_source_excerpts", provider="processing_evidence")
+        elif not any(sources.values()):
             plan["mode"] = "no_source_facts"
         elif offline or not images or not base_url or not api_key:
             plan["reason"] = "offline_or_missing_vision_configuration_or_input"

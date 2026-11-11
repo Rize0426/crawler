@@ -116,12 +116,15 @@ class TextGatewayTests(TestCase):
 
             with self.subTest(base_url=base_url, workflow="missing_facts"):
                 with patch("app.importers.service.http_json", return_value=chat_response(
-                    spu="PRODUCT-001",
+                    weight=0.25,
                 )) as request:
-                    draft, audit = complete_missing_fields(ProductDraft(), "", settings)
+                    draft, audit = complete_missing_fields(
+                        ProductDraft(), "The item weighs about 250 grams.", settings,
+                    )
                 self.assert_product_gateway(request)
                 self.assertTrue(audit["called"])
-                self.assertEqual(draft.spu.value, "PRODUCT-001")
+                self.assertEqual(draft.weight.value, 0.25)
+                self.assertIsNone(draft.spu.value)
 
     def test_mismatched_primary_endpoint_still_allows_independent_fallback(self):
         settings = configuration("https://api.trizhi.com/v1/responses")

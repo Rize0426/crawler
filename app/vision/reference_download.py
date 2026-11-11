@@ -407,6 +407,12 @@ def download_reference_candidates(
     supplement_reviewer: Callable[[list[Path]], dict[str, Any]] | None = None,
 ) -> list[Path]:
     """只下载已选 Top1 的参考图，不从备用候选补图或跨商品拼图。"""
+    if raw_top.get("_references_disabled"):
+        save_json(destination / "reference_downloads.json", {
+            "selection_mode": "input_main_only", "reason": "external_references_disabled",
+            "selected_images": [], "valid_external_image_count": 0,
+        })
+        return []
 
     source_kind = ProductSourceKind(source)
     downloader = download_one or download_single_reference_candidate

@@ -432,6 +432,7 @@ def complete_missing_fields(
     *,
     source_file: str = "light_model",
     form_profile: str = "amazon-us-v1",
+    allow_model: bool = True,
 ) -> tuple[ProductDraft, dict[str, Any]]:
     """仅针对缺失字段调用轻量模型，失败时保留本地解析结果并返回审计信息。"""
 
@@ -484,7 +485,29 @@ def complete_missing_fields(
     }
     if not missing:
         return draft, audit
-    settings = config or {}
+    if not allow_model:
+        audit.update(reason="deferred_to_image_analysis", remaining_fields=missing)
+        return draft, audit
+    # Missing platform IDs are not evidence that a model can infer their values.
+    text = str(text or "")
+    requested = []
+    if re.search(
+        r"(?:\bweight\b|重量|净重|毛重)\s*[:：=]?\s*(?:约|大约|about\s*)?\d"
+        r"|\d+(?:\.\d+)?\s*(?:kg\b|g\b|grams?\b|千克|公斤|克)", text, re.I,
+    ):
+        requested.extend(name for name in missing if name == "weight")
+    if ("dimension_details" not in draft.form_data and re.search(
+        r"(?:\bdimensions?\b|\blength\b|\bwidth\b|\bheight\b|尺寸|长度|宽度|高度|长|宽|高)"
+        r"\s*[:：=]?\s*(?:约|大约|about\s*)?\d|\d+(?:\.\d+)?\s*(?:mm\b|cm\b|毫米|厘米)", text, re.I,
+    )):
+        requested.extend(name for name in missing if name in {"product_length", "product_width", "product_height"})
+    if not requested:
+        audit.update(reason="no_extractable_source_evidence", requested_fields=[], remaining_fields=missing)
+        return draft, audit
+    audit["requested_fields"] = requested
+    from app.config import normalize_model_config, text_api_style
+
+    settings = normalize_model_config(config or {})
     base_url = (settings.get("AIHUB_BASE_URL") or settings.get("AIHUB_IMAGE_BASE_URL") or "").rstrip("/")
     api_key = settings.get("AIHUB_API_KEY") or settings.get("AIHUB_IMAGE_API_KEY") or ""
     model = (
@@ -495,28 +518,34 @@ def complete_missing_fields(
         return draft, audit
     prompt = (
         "只从以下商品资料中抽取指定字段，不要猜测；只返回 JSON 对象，键名必须来自字段列表。"
-        f"字段列表：{json.dumps(missing, ensure_ascii=False)}\n商品资料：\n{text}"
+        "重量按千克、商品长宽高按毫米返回；保留未知值为空，不能推算。"
+        f"字段列表：{json.dumps(requested, ensure_ascii=False)}\n商品资料：\n{text}"
     )
     audit.update({"model": model, "called": True})
     try:
-        response = http_json(
-            text_api_endpoint(base_url),
-            payload={
+        style = text_api_style(settings)
+        payload = {
                 "model": model,
-                "messages": [
+                "input" if style == "responses" else "messages": [
                     {"role": "system", "content": "Return one JSON object only."},
                     {"role": "user", "content": prompt},
                 ],
-                "temperature": 0,
-                "max_tokens": 300,
-            },
+            }
+        if style != "responses":
+            payload.update(temperature=0, max_tokens=300)
+        response = http_json(
+            text_api_endpoint(base_url, style),
+            payload=payload,
             api_key=api_key,
-            timeout=1,
+            timeout=15,
             retries=0,
         )
-        content = response.get("choices", [{}])[0].get("message", {}).get("content", "")
+        from app.generation.text import _response_text
+
+        content = _response_text(response)
         match = re.search(r"\{.*\}", str(content), re.S)
         values = json.loads(match.group(0)) if match else {}
+        values = {name: values[name] for name in requested if isinstance(values, dict) and name in values}
         apply_fact_fields(draft, values, source_file=source_file, source=FieldSource.LLM)
         audit["ok"] = not missing_fact_fields(draft)
         audit["remaining_fields"] = missing_fact_fields(draft)

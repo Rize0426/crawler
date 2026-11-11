@@ -194,6 +194,15 @@ def collect_candidates(context: PipelineContext) -> StageResult:
             else source_route_for_language(current.image_text_language)
         )
         config = load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+        from app.config import external_references_enabled
+
+        if not external_references_enabled(config):
+            for filename in ("es_candidates.json", "es_relevant.json", "browser_audits.json",
+                             "ecom_query_audit.json", "relevant_candidates.json",
+                             "all_candidates.json", "rejected_candidates.json"):
+                save_json(current.output_dir / filename, [])
+            return {"source": route.source.value, "queries": [], "combined_count": 0,
+                    "reason": "external_references_disabled"}, []
         _report_progress(current, {
             "state": "resolving_queries", "reference_source": route.source.value,
             "reference_mode": None, "reference_count": 0, "reference_message": "",
@@ -497,7 +506,12 @@ def generate_copy(context: PipelineContext) -> StageResult:
             for line in raw_bullets.splitlines() if line.strip()
         ]
         has_complete_copy = bool(existing_title and len(existing_bullets) >= 5 and all(existing_bullets[:5]))
-        if has_complete_copy:
+        if isinstance(generation_facts.get("preparation"), dict):
+            preparation = generation_facts["preparation"]
+            listing = listing_fallback(seed)
+            valid = preparation.get("current", False) and "publication" not in preparation.get("errors", {})
+            meta = {"ok": bool(valid), "skipped": True, "reason": "ingestion_preparation", "fallback": False}
+        elif has_complete_copy:
             listing = listing_fallback(seed)
             meta = {"ok": True, "skipped": True, "reason": "source_copy_complete", "fallback": False}
             source_violations = generation_contract_violations(listing, generation_facts)
@@ -520,7 +534,7 @@ def generate_copy(context: PipelineContext) -> StageResult:
         save_json(current.output_dir / "optimized_listing.json", listing)
         save_json(current.output_dir / "optimized_listing.meta.json", meta)
         issues = []
-        if not meta.get("ok") and not meta.get("skipped"):
+        if not meta.get("ok") and (not meta.get("skipped") or meta.get("reason") == "ingestion_preparation"):
             issues.append(ValidationIssue(
                 level=IssueLevel.ERROR, code="COPY_GENERATION_FAILED",
                 message=f"文案服务失败：{meta.get('error', '未知错误')}", product_id=current.product_id,
@@ -883,6 +897,8 @@ def generate_images(context: PipelineContext) -> StageResult:
                     language=current.image_text_language, config=config,
                     destination=current.output_dir,
                     offline=current.service_options.offline or current.service_options.skip_images,
+                    processing_evidence=facts.get("processing_detail_evidence"),
+                    prepared_bundle=facts.get("preparation"),
                     cancel_check=current.cancel_check,
                 )
             slot_references = external_reference_paths[:1] if current.subject_retry_strategy else external_reference_paths

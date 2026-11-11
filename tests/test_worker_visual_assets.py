@@ -358,6 +358,56 @@ class WorkerVisualAssetTests(unittest.TestCase):
             saved_draft = save.call_args.args[2]
             self.assertEqual([asset.role for asset in saved_draft.assets], [AssetRole.DETAIL, AssetRole.MAIN])
 
+    def test_import_defers_text_completion_and_only_falls_back_when_vision_unavailable(self) -> None:
+        for provider, expected_calls in (("aihub", 0), ("local_rules", 1)):
+            with self.subTest(provider=provider), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                image = root / "product.png"
+                Image.new("RGB", (32, 32), "white").save(image)
+                (root / "product.txt").write_text(
+                    "商品标题：测试商品\nThe item weighs 250 grams.", encoding="utf-8",
+                )
+                draft = ProductDraft()
+                draft.title.value = "测试商品"
+                draft.assets = [InputAsset(
+                    path=str(image), filename=image.name, mime_type="image/png",
+                    width=32, height=32, sha256="a" * 64, position=0,
+                )]
+                record = SimpleNamespace(
+                    id=uuid4(), batch_id=uuid4(), status="pending", storage_path=str(root),
+                    original_name="product", created_at=datetime.now(timezone.utc), summary={},
+                )
+                database = Mock()
+                database.__enter__ = Mock(return_value=database)
+                database.__exit__ = Mock(return_value=None)
+                database.bind = None
+                database.get.side_effect = [record, SimpleNamespace(template_key="amazon-us-v1")]
+                database.scalar.return_value = record
+                database.scalars.return_value.all.return_value = []
+                with (
+                    patch.object(actors, "SessionLocal", return_value=database),
+                    patch.object(actors, "load_dotenv", return_value={
+                        "AIHUB_BASE_URL": "https://model.invalid/v1",
+                        "AIHUB_API_KEY": "test", "AIHUB_TEXT_MODEL": "test-model",
+                    }),
+                    patch.object(actors, "import_content_sha256", return_value="b" * 64),
+                    patch.object(actors, "import_loose_files", return_value=draft),
+                    patch.object(actors, "analyze_product_images", return_value={
+                        "available": provider != "local_rules", "provider": provider,
+                        "form_data": {}, "images": [], "requires_review": False,
+                    }),
+                    patch.object(actors, "adapt_listing_for_template", return_value=(draft, {})),
+                    patch.object(actors, "_save_product", return_value=SimpleNamespace(id=draft.id)),
+                    patch("app.importers.service.http_json", return_value={
+                        "choices": [{"message": {"content": '{"weight": 0.25}'}}],
+                    }) as request,
+                ):
+                    parse_import.fn(str(record.id))
+                self.assertEqual(record.status, "completed", getattr(record, "error_message", None))
+                self.assertEqual(request.call_count, expected_calls)
+                if expected_calls:
+                    self.assertEqual(draft.weight.value, 0.25)
+
     def test_parse_import_exits_when_content_lock_is_held(self) -> None:
         record = SimpleNamespace(status="pending", storage_path="unused.zip")
         database = Mock()

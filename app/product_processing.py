@@ -1,4 +1,4 @@
-"""Independent image-to-product preparation; ordinary file imports never call this module."""
+"""Image-to-product extraction and durable preparation shared with ingestion."""
 
 from __future__ import annotations
 
@@ -11,14 +11,14 @@ import re
 from contextlib import ExitStack
 from io import BytesIO
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 from urllib.parse import urlsplit
 
 from PIL import Image, ImageDraw, ImageOps
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
-from app.config import image_api_connection
+from app.config import image_api_connection, normalize_model_config, unified_preparation_enabled
 from app.diagnostics import diagnostic_context, diagnostic_event, diagnostic_phase, save_diagnostic_artifact
 from app.domain.contracts import AssetRole, FieldSource, InputAsset, ProductDraft, SourceField
 from app.generation.images import generate_product_main_image
@@ -288,6 +288,9 @@ def _fact_summary(values: list[str], limit: int = 400) -> str:
 
 
 class ProductExtraction(BaseModel):
+    preparation: dict[str, Any] | None = None
+    weight_kg: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    weight_evidence: str = Field(default="", max_length=1000)
     extraction_profile: Literal["legacy-template", "semantic-evidence-v3", "semantic-evidence-v4"] = "legacy-template"
     product_name: str = Field(
         max_length=200,
@@ -714,7 +717,9 @@ def _validated_extraction(response: dict, image_count: int) -> SemanticProductEx
     return facts
 
 
-def extract_product(paths: list[Path], config: dict[str, str], progress=None, cancel_check=None) -> dict:
+def extract_product(paths: list[Path], config: dict[str, str], progress=None, cancel_check=None,
+                    *, template_key: str = "douyin-miaoshou-v1") -> dict:
+    config = normalize_model_config(config)
     base = config.get("AIHUB_PRODUCT_PROCESSING_BASE_URL", "").strip()
     key = config.get("AIHUB_PRODUCT_PROCESSING_API_KEY", "").strip()
     if base or key:
@@ -738,6 +743,11 @@ def extract_product(paths: list[Path], config: dict[str, str], progress=None, ca
         endpoint = base + suffix
     with diagnostic_phase(logger, "recognition_preprocess", image_count=len(paths)) as preprocess:
         content = [{"type": "input_text", "text": EXTRACTION_PROMPT + json.dumps(SemanticProductExtraction.model_json_schema())}]
+        if unified_preparation_enabled(config):
+            from app.product_preparation import preparation_instructions
+
+            content[0]["text"] += preparation_instructions(template_key)
+            content[0]["text"] += " Read weight_kg only from printed weight_evidence containing the measured number; otherwise null."
         encoded_bytes = 0
         for path in paths:
             item, size = _encoded_image(path)
@@ -835,6 +845,9 @@ def extract_product(paths: list[Path], config: dict[str, str], progress=None, ca
                         issue for issue in facts.review_issues if issue.field not in fields
                     ] + [issue for issue in refined.review_issues if issue.field in fields]
                     merged["refinement_requests"] = []
+                    if unified_preparation_enabled(config):
+                        # Dependent copy must reflect refined facts from this same request.
+                        merged["preparation"] = refined.preparation
                     facts = SemanticProductExtraction.model_validate(merged)
                 except (HttpRequestError, ValueError) as error:
                     diagnostic_event(logger, "recognition_refinement_unavailable", error_type=type(error).__name__)
@@ -897,6 +910,10 @@ def build_draft(
     }, source=FieldSource.VISION, source_file=PROCESSING_KIND)
     for field, value in zip(("product_length", "product_width", "product_height"), facts.dimensions_mm):
         setattr(draft, field, fill(getattr(draft, field), value))
+    from app.product_preparation import measurement_supported
+
+    if facts.weight_kg is not None and measurement_supported(facts.weight_kg, facts.weight_evidence, "weight"):
+        draft.weight = fill(draft.weight, facts.weight_kg)
     fill_component_colors(draft, facts.component_colors)
     inspiration = facts.design_inspiration[:200] if facts.extraction_profile in SEMANTIC_PROFILES else facts.design_inspiration
     attributes = [f"设计灵感：{inspiration}"]
@@ -926,6 +943,9 @@ def build_draft(
         })
     if facts.extraction_profile in SEMANTIC_PROFILES:
         defaults["_processing_extraction"] = facts.model_dump(mode="json")
+        from app.generation.detail_content import detail_sources_from_fields
+
+        defaults["_processing_detail_sources"] = detail_sources_from_fields(defaults)
     for field, value in defaults.items():
         if draft.form_data.get(field) in (None, ""):
             draft.form_data[field] = value
@@ -935,6 +955,10 @@ def build_draft(
     sku.spec_1 = fill(sku.spec_1, ("color:" if amazon else "") + facts.dominant_color.strip())
     if not amazon:
         sku.stock = fill(sku.stock, 100)
+    if facts.preparation is not None:
+        from app.product_preparation import apply_prepared_content
+
+        apply_prepared_content(draft, facts.preparation, template_key)
     return draft.refresh_processing_price()
 
 
@@ -975,7 +999,8 @@ def _prepare_product(
         if progress:
             progress("识别图片区域、商品名称与特征")
         with diagnostic_phase(logger, "recognition"):
-            save_json(extraction_path, extract_product(paths, config, progress=progress, cancel_check=cancel_check))
+            options = {"template_key": template_key} if unified_preparation_enabled(config) else {}
+            save_json(extraction_path, extract_product(paths, config, progress=progress, cancel_check=cancel_check, **options))
     else:
         diagnostic_event(logger, "recognition_cache_hit")
     check_cancelled()
@@ -983,6 +1008,10 @@ def _prepare_product(
     facts = ProductExtraction.model_validate(extraction["facts"])
     with diagnostic_phase(logger, "draft_build"):
         draft = ProductDraft.model_validate_json(draft_path.read_text(encoding="utf-8")) if draft_path.is_file() else build_draft(facts, template_key=template_key)
+        if unified_preparation_enabled(config) and "_preparation" not in draft.form_data:
+            from app.product_preparation import apply_prepared_content
+
+            apply_prepared_content(draft, facts.preparation, template_key)
         save_json(draft_path, draft.model_dump(mode="json"))
     white = folder / "white-main.jpg"
     image_result_path = folder / "image-result.json"
@@ -1040,6 +1069,7 @@ def _prepare_product(
         draft.assets = [image_asset(white, AssetRole.MAIN)] + [
             image_asset(path, AssetRole.DETAIL, i + 1) for i, path in enumerate(paths)
         ]
+    draft.form_data["_processing_detail_image_sha256"] = hashlib.sha256(white.read_bytes()).hexdigest()
     # Preserve visual action evidence separately from the subject and layout references.
     sequences = (
         [sequence for sequence in facts.action_sequences if all(step.accepted for step in sequence.steps)]
@@ -1079,5 +1109,8 @@ def _prepare_product(
             **action_sources[0], "sources": action_sources,
             "facts": list(dict.fromkeys(action_facts)),
         }
+    from app.product_preparation import bind_preparation
+
+    bind_preparation(draft)
     save_json(draft_path, draft.model_dump(mode="json"))
     return draft
