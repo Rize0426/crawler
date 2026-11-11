@@ -27,6 +27,7 @@ export const helpQuestions = [
   { title: '切换商品会自动保存吗？', description: '切换时保留本页编辑，点击“保存草稿”才写入服务器。离开页面时可以选择保存、放弃修改或继续编辑。关闭或刷新浏览器使用浏览器自带的离开提醒。' },
   { title: '保存失败或服务器版本冲突怎么办？', description: '保存失败时本地修改仍保留，可以重试；版本冲突时先核对，“载入服务器版本”会在确认后放弃当前商品修改，其他商品的修改继续保留。' },
   { title: '下载文件为什么没有反映最新修改？', description: '先保存草稿，再到结果中心重新导出。保存草稿不会自动启动生图；重新导出不会重新生成图片。' },
+  { title: '小红书 ZIP 为什么没有下载按钮？', description: '过期的 ZIP 会保留在结果中心并标记“需刷新”，避免和当前商品数据混淆。查看小红书状态和商品阻塞项，保存修改后点击“重新导出抖音与小红书”；打包失败时先查看导出报告。旧 ZIP 不能代替当前版本下载。' },
   { title: '小红书公共信息怎么使用？', description: '结果中心设置公共品牌、类目、运费模板、物流方案与退货规则。单商品字段留空时继承公共值，也可通过批量修改清空覆盖。模板尺码默认 XL、重量默认 1000g，在各商品表单中修改。' },
   { title: '只有部分图片成功或参考图不可用？', description: '打开任务，在失败图片上点击重试，已成功图片会保留。参考图不可用时按任务提示使用原图继续；限流时等待自动重试。' },
 ]
@@ -61,6 +62,11 @@ export function tutorialSteps(context: HelpContext, amazon = false): GuideStep[]
     { ...batchGuide[1], title: '已有资料：导入文件' },
     { ...batchGuide[1], target: '#workspace-process', title: '只有图片：商品处理', description: `每张图片创建一个商品。同一商品只上传一张主图；处理后可在商品表单的图片区自行导入更多参考图。识别结果回填${amazon ? ' Amazon 英文 Listing、尺寸和 SKU 规格' : '当前妙手模板字段'}，需要人工核对。` },
     { target: '.import-monitor-heading', title: '等待解析并核对提示', description: '“文件解析”的“查看详情”可查看缺失字段、主体警告和失败原因。尚无导入记录时可先了解流程，完成教学后导入资料。', result: '所有导入记录完成，再继续运行。' },
-    batchGuide[2], batchGuide[3], batchGuide[4], batchGuide[5],
+    { ...batchGuide[2], target: '#workspace-bulk-edit', title: '批量修改商品', description: '批量修改可勾选部分或全部商品，统一设置标题、库存和当前模板支持的字段。仅选中需要修改的商品后应用；每项修改仍需保存草稿。', result: '核对所选商品与字段后应用修改。' },
+    { ...batchGuide[3], description: '切换商品会保留本页修改。点击“保存草稿”统一保存；若服务器已有更新版本，先核对再载入，避免覆盖其他人的修改。离开页面时可选择保存、放弃或继续编辑。' },
+    batchGuide[4],
+    { ...batchGuide[5], target: '.result-actions', title: '下载或刷新平台文件', description: '这里下载妙手 XLSX、仅通过校验的数据，或按当前商品和图片重新导出。重新导出不会重新生成图片；仍有商品或图片任务运行时，按钮会暂不可用。', result: '下载前确认文件和当前批次一致。' },
+    { target: '.xiaohongshu-heading', title: '检查小红书导出状态', description: '这里维护小红书公共品牌、类目、运费模板、物流方案和退货规则。旧 ZIP 会保留并标记“需刷新”；数据更新后点击“重新导出抖音与小红书”。没有 ZIP 或只有部分商品时，先查看阻塞项再刷新。', result: '确认状态为“可下载”或“部分可下载”，再下载对应 ZIP。' },
+    { target: '.generated-product-heading', title: '检查生成图片', description: '展开商品可预览图片、复制图片地址、下载原图，或只重试失败的图片槽位。成功图片会保留；商品整体失败时也可在商品列表重试。', result: '检查图片内容与主体，再处理失败项。' },
   ]
 }

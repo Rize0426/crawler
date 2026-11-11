@@ -195,13 +195,36 @@ watch(() => xiaohongshuExport.data.value, (value) => {
   if (value && !xiaohongshuDirty.value) xiaohongshuSettings.value = { ...value.settings }
 })
 const xiaohongshuStatus = computed(() => ({ pending: '尚未导出', stale: '数据已更新，待重新导出', ready: '可下载', partial: '部分商品可下载', blocked: '存在阻塞', failed: '打包失败' })[xiaohongshuExport.data.value?.status ?? 'pending'])
-const visibleArtifacts = computed(() => (artifacts.data.value ?? []).filter((artifact) => (
-  !artifact.kind.startsWith('xiaohongshu_package_')
-  || xiaohongshuExport.data.value?.packages.some((item) => item.filename === artifact.filename)
-)))
+const visibleArtifacts = computed(() => artifacts.data.value ?? [])
 const xiaohongshuPackages = computed(() => visibleArtifacts.value.filter((artifact) => (
   artifact.kind.startsWith('xiaohongshu_package_')
 )))
+const currentXiaohongshuFilenames = computed(() => new Set(
+  xiaohongshuExport.data.value?.packages.map((item) => item.filename) ?? [],
+))
+const isCurrentXiaohongshuPackage = (artifact: { filename?: string }) => (
+  Boolean(artifact.filename && currentXiaohongshuFilenames.value.has(artifact.filename))
+)
+const xiaohongshuNeedsRefresh = computed(() => (
+  isDomesticMiaoshou.value
+  && !xiaohongshuPackages.value.some((artifact) => isCurrentXiaohongshuPackage(artifact))
+))
+const xiaohongshuExportGuide = computed(() => {
+  const status = xiaohongshuExport.data.value?.status ?? 'pending'
+  if (status === 'failed') {
+    return { title: '小红书压缩包打包失败', description: '旧压缩包会保留在下方，但当前版本不能下载。点击“重新导出抖音与小红书”重试；仍失败时查看小红书导出报告或服务日志。', type: 'error' as const }
+  }
+  if (status === 'blocked') {
+    return { title: '当前没有可下载的小红书压缩包', description: '请先查看商品阻塞项，补齐小红书公共信息、商品字段或缺失图片，再重新导出。旧压缩包仍会列在下方，但不能代表当前数据。', type: 'warning' as const }
+  }
+  if (status === 'partial') {
+    return { title: '小红书压缩包仅包含可导出的商品', description: '部分商品未通过小红书导出校验。查看商品阻塞项修复后重新导出；已生成的压缩包仍可下载。', type: 'warning' as const }
+  }
+  if (xiaohongshuNeedsRefresh.value) {
+    return { title: status === 'stale' ? '小红书压缩包已过期' : '本批次还没有可用的小红书压缩包', description: '过期的旧压缩包会继续显示以便识别，但下载可能被拒绝。确认商品和公共信息已保存后，点击“重新导出抖音与小红书”生成当前版本。', type: 'info' as const }
+  }
+  return null
+})
 function xiaohongshuOverride(key: string) {
   return computed({
     get: () => String((localDraft.value?.form_data.xiaohongshu as Record<string, unknown> | undefined)?.[key] ?? ''),
@@ -1528,10 +1551,16 @@ onBeforeUnmount(() => {
           <a v-if="isMiaoshouForm || isAmazonForm" class="el-button el-button--primary" :href="`/api/v1/batches/${batchId}/result.xlsx`"><Download :size="16" />{{ isCrossborder ? '下载妙手跨境 XLSX' : isMiaoshouForm ? '下载妙手抖店 XLSX' : '下载 Amazon 批量导入 XLSX' }}</a>
           <a v-if="isMiaoshouForm || isAmazonForm" class="el-button" :href="`/api/v1/batches/${batchId}/validated-result.xlsx`"><FileCheck2 :size="16" />下载仅通过校验的数据</a>
           <el-button v-if="isMiaoshouForm || isAmazonForm" :icon="FileCheck2" :loading="refreshingExport" :disabled="!canRefreshExport" @click="refreshLatestExport">{{ isDomesticMiaoshou ? '重新导出抖音与小红书' : '重新生成最新 XLSX' }}</el-button>
-          <template v-if="isDomesticMiaoshou"><a v-for="(item, index) in xiaohongshuPackages" :key="item.id" class="el-button el-button--primary" :href="`/api/v1/artifacts/${item.id}/download`"><Download :size="16" />下载小红书妙手 ZIP{{ xiaohongshuPackages.length > 1 ? `（${index + 1}）` : '' }}</a></template>
+          <template v-if="isDomesticMiaoshou">
+            <template v-for="(item, index) in xiaohongshuPackages" :key="item.id">
+              <a v-if="isCurrentXiaohongshuPackage(item)" class="el-button el-button--primary" :href="`/api/v1/artifacts/${item.id}/download`"><Download :size="16" />下载小红书妙手 ZIP{{ xiaohongshuPackages.length > 1 ? `（${index + 1}）` : '' }}</a>
+              <el-button v-else disabled :title="`${item.filename} 已过期，请重新导出`"><Download :size="16" />{{ item.filename }} · 需刷新</el-button>
+            </template>
+          </template>
         </section>
         <section v-if="isDomesticMiaoshou" class="form-section">
           <div class="section-heading xiaohongshu-heading"><h2>小红书千帆公共信息</h2><el-tag effect="plain">{{ xiaohongshuStatus }} · {{ xiaohongshuExport.data.value?.ready_count ?? 0 }} 个商品</el-tag></div>
+          <el-alert v-if="xiaohongshuExportGuide" class="xiaohongshu-export-guide" :title="xiaohongshuExportGuide.title" :description="xiaohongshuExportGuide.description" :type="xiaohongshuExportGuide.type" show-icon :closable="false" />
           <el-form v-if="xiaohongshuSettings" label-position="top" class="form-grid" @input="xiaohongshuDirty = true" @change="xiaohongshuDirty = true">
             <el-form-item label="小红书品牌"><el-input v-model="xiaohongshuSettings.brand" maxlength="200" /></el-form-item>
             <el-form-item label="小红书类目"><el-input v-model="xiaohongshuSettings.category" maxlength="500" /></el-form-item>
@@ -1586,7 +1615,7 @@ onBeforeUnmount(() => {
           <el-table-column prop="filename" label="文件" min-width="260" />
           <el-table-column label="商品" min-width="180"><template #default="scope">{{ productDisplayName(scope.row.product_id) }}</template></el-table-column>
           <el-table-column label="类型" min-width="180"><template #default="scope">{{ scope.row.kind === 'batch_full_draft' ? resultFileLabel : scope.row.kind.startsWith('xiaohongshu_package_') ? '小红书妙手导入 ZIP' : scope.row.kind === 'xiaohongshu_report' ? '小红书导出报告' : artifactKindLabel[scope.row.kind] ?? '流水线产物' }}</template></el-table-column>
-          <el-table-column width="110" align="right"><template #default="scope"><div class="table-actions"><el-button v-if="!scope.row.filename.endsWith('.zip')" :icon="Eye" circle title="在线预览" @click="openArtifactPreview(asArtifact(scope.row))" /><el-button :icon="Download" circle title="下载" tag="a" :href="`/api/v1/artifacts/${scope.row.id}/download`" /></div></template></el-table-column>
+          <el-table-column width="110" align="right"><template #default="scope"><div class="table-actions"><el-button v-if="!scope.row.filename.endsWith('.zip')" :icon="Eye" circle title="在线预览" @click="openArtifactPreview(asArtifact(scope.row))" /><el-button v-if="!scope.row.kind.startsWith('xiaohongshu_package_') || isCurrentXiaohongshuPackage(scope.row)" :icon="Download" circle title="下载" tag="a" :href="`/api/v1/artifacts/${scope.row.id}/download`" /><el-button v-else :icon="Download" circle disabled title="小红书数据已更新，请重新导出" /></div></template></el-table-column>
         </el-table>
       </el-tab-pane>
     </el-tabs>

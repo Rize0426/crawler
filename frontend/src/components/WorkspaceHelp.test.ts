@@ -25,7 +25,7 @@ describe('contextual tutorials', () => {
     await flushPromises()
     expect(wrapper.findComponent({ name: 'ElTour' }).props('modelValue')).toBe(true)
     expect(wrapper.emitted('start')).toHaveLength(1)
-    expect(wrapper.findAllComponents({ name: 'ElTourStep' })).toHaveLength(context === 'workspace' ? 7 : 3)
+    expect(wrapper.findAllComponents({ name: 'ElTourStep' })).toHaveLength(context === 'workspace' ? 9 : 3)
     wrapper.unmount()
   })
 
@@ -65,6 +65,23 @@ describe('contextual tutorials', () => {
     vi.spyOn(heading, 'getBoundingClientRect').mockReturnValue({ width: 200, height: 10000 } as DOMRect)
     expect(target()).toBeNull()
     expect(tutorialSteps('single-home')[2].target).toBe('#single-history-heading')
+    wrapper.unmount()
+  })
+
+  it('keeps the current tutorial target steady while allowing the tutorial panel to scroll', async () => {
+    const wrapper = mountHelp('batch-home')
+    await wrapper.find('button').trigger('click')
+    await flushPromises()
+    const pageWheel = new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 120 })
+    document.body.dispatchEvent(pageWheel)
+    expect(pageWheel.defaultPrevented).toBe(true)
+
+    const content = document.createElement('div')
+    content.className = 'el-tour__content'
+    document.body.append(content)
+    const panelWheel = new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 120 })
+    content.dispatchEvent(panelWheel)
+    expect(panelWheel.defaultPrevented).toBe(false)
     wrapper.unmount()
   })
 })

@@ -454,7 +454,7 @@ describe('workspace navigation and import monitor', () => {
     expect(api.refreshBatchExport).toHaveBeenCalledWith('batch-1')
   })
 
-  it('offers direct downloads for current Xiaohongshu packages and hides stale packages', async () => {
+  it('offers current Xiaohongshu downloads and keeps stale packages visible with refresh guidance', async () => {
     server.template_key = 'douyin-miaoshou-v1'
     await mountPage()
     useWorkspaceStore().activeTab = 'results'
@@ -475,7 +475,22 @@ describe('workspace navigation and import monitor', () => {
     ])
     queryClient.setQueryData(['xiaohongshu-export', 'batch-1'], { ...current, status: 'stale', packages: [] })
     await flushPromises()
-    expect(wrapper.find('.result-actions').text()).not.toContain('下载小红书妙手 ZIP')
+    expect(wrapper.find('.result-actions').text()).toContain('package-001.zip · 需刷新')
+    expect(wrapper.find('.result-actions').text()).toContain('package-002.zip · 需刷新')
+    expect(wrapper.findAll('.result-actions a').filter((link) => (
+      link.attributes('href')?.includes('/artifacts/zip-')
+    ))).toHaveLength(0)
+  })
+
+  it('guides historical domestic batches with no Xiaohongshu package to refresh exports', async () => {
+    server.template_key = 'douyin-miaoshou-v1'
+    server.status = 'completed'
+    server.products[0].status = 'completed'
+    await mountPage()
+    useWorkspaceStore().activeTab = 'results'
+    await flushPromises()
+    expect(wrapper.find('.result-actions').text()).toContain('重新导出抖音与小红书')
+    expect(wrapper.find('.xiaohongshu-export-guide').exists()).toBe(true)
   })
 
   it('saves Xiaohongshu public settings after batch creation and preserves unsaved changes on refetch', async () => {

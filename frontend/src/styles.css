@@ -223,7 +223,8 @@ button:disabled { cursor: not-allowed; }
 .help-center-page .workspace-help-content { max-height: none; overflow: visible; padding: 0; }
 .help-center-page .workspace-help-content h2 { margin: 0 0 10px; font-size: 1.12em; line-height: 1.5; }
 .help-workflow-link { display: inline-flex; align-items: center; gap: 8px; color: var(--brand); font-size: 14px; text-decoration: none; }
-.el-tour__content { max-height: calc(100dvh - 32px); overflow-y: auto; overflow-wrap: anywhere; }
+.el-tour__content { max-height: calc(100dvh - 32px); overflow-y: auto; overflow-wrap: anywhere; overscroll-behavior: contain; }
+.xiaohongshu-export-guide { margin-bottom: 16px; }
 .unsaved-changes-dialog .el-dialog__footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .unsaved-changes-dialog .el-dialog__footer .el-button { margin-left: 0; }
 .processing-template-note { margin: 0 0 14px; color: var(--text-secondary); line-height: 1.8; }

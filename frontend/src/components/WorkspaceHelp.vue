@@ -15,8 +15,20 @@ const compact = ref(window.innerWidth <= 600 || window.innerHeight <= 600)
 function updateViewport() {
   compact.value = window.innerWidth <= 600 || window.innerHeight <= 600
 }
-onMounted(() => window.addEventListener('resize', updateViewport))
-onBeforeUnmount(() => window.removeEventListener('resize', updateViewport))
+function keepTourTargetStable(event: WheelEvent) {
+  if (!tourOpen.value) return
+  const target = event.target
+  if (target instanceof Element && target.closest('.el-tour__content')) return
+  event.preventDefault()
+}
+onMounted(() => {
+  window.addEventListener('resize', updateViewport)
+  document.addEventListener('wheel', keepTourTargetStable, { capture: true, passive: false })
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', updateViewport)
+  document.removeEventListener('wheel', keepTourTargetStable, true)
+})
 const contentStyle = computed(() => ({
   width: '380px', maxWidth: 'calc(100vw - 32px)', fontSize: '15px', lineHeight: '1.8',
   ...(compact.value ? { position: 'fixed' as const, top: '50%', left: '50%', transform: 'translate(-50%, -50%)' } : {}),
