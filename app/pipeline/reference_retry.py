@@ -17,6 +17,9 @@ def reference_retry_scope(output: Path, error_code: str | None, previous_scope: 
         "REFERENCE_CANDIDATES_MISSING", "REFERENCE_CANDIDATES_EMPTY",
         "REFERENCE_DOWNLOAD_FAILED", "EXTERNAL_REFERENCE_UNAVAILABLE",
     }
+    fallback = _read(output / "reference_generation_fallback.json")
+    if error_code not in reference_codes and isinstance(fallback, dict) and fallback.get("selection_mode") == "input_main_only":
+        return None
     audit = _read(output / "reference_downloads.json")
     reasons = {
         item.get("reason") for item in (audit.get("failures") or [])
@@ -44,7 +47,7 @@ def invalidate_reference_retry(output: Path, scope: str) -> None:
         raise ValueError("Unknown reference retry scope")
     files = [
         "reference_preparation_cache.json", "reference_selection.json",
-        "reference_downloads.json", "manifests/generate_images.json",
+        "reference_downloads.json", "reference_generation_fallback.json", "manifests/generate_images.json",
     ]
     if scope == "candidates":
         files.extend([

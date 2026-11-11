@@ -39,7 +39,7 @@ class ProcessingDiagnosticsTests(TestCase):
             self.assertEqual(artifact["parsed_extraction"], payload)
             self.assertEqual(json.loads(artifact["raw_output_text"]), payload)
 
-    def test_action_sequence_failure_records_rule_step_and_original_data(self):
+    def test_action_sequence_quote_review_preserves_original_data_without_logging_content(self):
         for printed in (False, True):
             with self.subTest(printed=printed), TemporaryDirectory() as directory:
                 trace = Path(directory) / "trace.jsonl"
@@ -49,18 +49,19 @@ class ProcessingDiagnosticsTests(TestCase):
                     step["evidence"][0].update(kind="printed", text="private-unsupported-quote")
                 else:
                     step["caption"] = "private-unsupported-caption"
-                with diagnostic_context(trace_path=trace), self.assertRaises(ValueError):
-                    _validated_extraction({"id": "action-test", "output_text": json.dumps(payload)}, 1)
+                with diagnostic_context(trace_path=trace):
+                    facts = _validated_extraction({"id": "action-test", "output_text": json.dumps(payload)}, 1)
                 record = events(trace)[-1]
-                self.assertEqual(record["errors"][0]["field"], "action_sequences.0")
-                self.assertIn("step 0", record["errors"][0]["message"])
-                self.assertIn("exact excerpt", record["errors"][0]["message"])
+                self.assertEqual(record["event"], "recognition_review_required")
+                self.assertEqual(record["field"], "actions")
+                self.assertEqual(record["reason"], "source_quote_mismatch")
+                self.assertEqual(record["issue_count"], 1)
                 self.assertNotIn("private-unsupported", trace.read_text())
-                artifact = json.loads((trace.parent / record["failure_artifact"]).read_text(encoding="utf-8"))
-                self.assertEqual(artifact["parsed_extraction"]["action_sequences"][0], payload["action_sequences"][0])
-                self.assertEqual(artifact["errors"], record["errors"])
+                self.assertTrue(any("需人工确认" in issue.reason for issue in facts.review_issues))
+                self.assertEqual(facts.action_sequences[0].steps[0].caption, step["caption"])
+                self.assertEqual(facts.action_sequences[0].steps[0].evidence[0].text, step["evidence"][0]["text"])
 
-    def test_extraction_failure_preserves_action_rule_in_user_facing_error(self):
+    def test_extraction_returns_action_review_instead_of_user_facing_failure(self):
         with TemporaryDirectory() as directory:
             source = Path(directory) / "source.jpg"
             Image.new("RGB", (64, 64), "white").save(source)
@@ -68,16 +69,19 @@ class ProcessingDiagnosticsTests(TestCase):
             payload["action_sequences"][0]["steps"][0]["caption"] = "unsupported"
             with patch("app.product_processing.vision_request_slot"), patch(
                 "app.product_processing.http_json", return_value={"output_text": json.dumps(payload)},
-            ), self.assertRaisesRegex(ValueError, r"PRODUCT_EXTRACTION_FAILED: .*action_sequences\.0: .*step 0.*exact excerpt"):
-                extract_product([source], {"AIHUB_IMAGE_BASE_URL": "https://images.example/v1", "AIHUB_IMAGE_API_KEY": "test"})
+            ) as request:
+                result = extract_product([source], {"AIHUB_IMAGE_BASE_URL": "https://images.example/v1", "AIHUB_IMAGE_API_KEY": "test"})
+            request.assert_called_once()
+            self.assertEqual(result["facts"]["action_sequences"][0]["steps"][0]["caption"], "unsupported")
+            self.assertTrue(any("需人工确认" in issue["reason"] for issue in result["facts"]["review_issues"]))
 
     def test_validation_artifact_failure_does_not_hide_validation_error(self):
         with TemporaryDirectory() as directory:
             trace = Path(directory) / "trace.jsonl"
             payload = semantic_extraction()
-            payload["action_sequences"][0]["steps"][0]["caption"] = "unsupported"
+            payload["dominant_color"] = {}
             with diagnostic_context(trace_path=trace), patch("app.diagnostics.save_json", side_effect=OSError), self.assertRaisesRegex(
-                ValueError, "exact excerpt",
+                ValueError, "valid string",
             ):
                 _validated_extraction({"output_text": json.dumps(payload)}, 1)
             self.assertIsNone(events(trace)[-1]["failure_artifact"])

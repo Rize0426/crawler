@@ -201,7 +201,7 @@ class ProductDraft(BaseModel):
     title: SourceField[str] = Field(default_factory=SourceField[str])
     main_image_title: SourceField[str] = Field(default_factory=SourceField[str])
     main_image_subtitle: SourceField[str] = Field(
-        default_factory=lambda: SourceField[str](value="创意按压摆件"),
+        default_factory=lambda: SourceField[str](value="创意玩具"),
     )
     material: SourceField[str] = Field(default_factory=lambda: SourceField[str](value="PLA"))
     core_keyword: SourceField[str] = Field(default_factory=SourceField[str])

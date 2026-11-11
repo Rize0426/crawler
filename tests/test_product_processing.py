@@ -69,6 +69,7 @@ def semantic_extraction():
     story = previous["action_story"]
     return {
         **extraction(), "extraction_profile": EXTRACTION_VERSION,
+        "toy_type": "按压互动摆件", "main_image_subtitle": "创意按压摆件",
         "title_block": {**previous["title_block"], "selected_text": "小狗护食员", "confidence": .95},
         "regions": [
             {**extraction()["subject"], "role": "product_view"},
@@ -100,6 +101,139 @@ def semantic_extraction():
 
 
 class ProductProcessingTests(TestCase):
+    def test_processing_subtitle_uses_model_classification_and_preserves_user_values(self):
+        for toy_type, subtitle in (
+            ("按压互动摆件", "创意按压摆件"), ("旋钮玩具", "创意旋钮玩具"),
+            ("旋转摆件", "创意旋转摆件"), ("滑动玩具", "创意滑动玩具"),
+            ("类型待确认", "创意玩具"),
+        ):
+            with self.subTest(toy_type=toy_type):
+                facts = ProductExtraction.model_validate({
+                    **semantic_extraction(), "toy_type": toy_type, "main_image_subtitle": subtitle,
+                })
+                draft = build_draft(facts)
+                self.assertEqual(draft.main_image_subtitle.value, subtitle)
+                self.assertEqual(draft.main_image_subtitle.source, FieldSource.VISION)
+                self.assertEqual(draft.main_image_subtitle.source_file, "product_processing")
+                self.assertEqual(draft.form_data["toy_type"], toy_type)
+                self.assertEqual(draft.form_data["_processing_extraction"]["main_image_subtitle"], subtitle)
+                legacy_default = ProductDraft(main_image_subtitle=SourceField(value="创意按压摆件"))
+                self.assertEqual(build_draft(facts, legacy_default).main_image_subtitle.value, subtitle)
+                for value in ("手工副标题", "", None):
+                    manual = ProductDraft(main_image_subtitle=SourceField(value=value, source=FieldSource.MANUAL))
+                    self.assertEqual(build_draft(facts, manual).main_image_subtitle.value, value)
+                existing = ProductDraft(main_image_subtitle=SourceField(value="已有副标题", source=FieldSource.VISION))
+                self.assertEqual(build_draft(facts, existing).main_image_subtitle.value, "已有副标题")
+
+    def test_legacy_extraction_without_toy_type_has_no_invented_pressing_subtitle(self):
+        facts = ProductExtraction.model_validate(extraction())
+        draft = build_draft(facts)
+        self.assertEqual(facts.toy_type, "")
+        self.assertEqual(draft.main_image_subtitle.value, "创意玩具")
+        self.assertEqual(draft.main_image_subtitle.source, FieldSource.DEFAULT)
+
+    def test_action_quote_mismatch_preserves_fields_with_review_without_retry(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "reference.jpg"
+            Image.new("RGB", (100, 100), "white").save(source)
+            invalid = semantic_extraction()
+            invalid["action_sequences"][0]["steps"][0]["evidence"].append({
+                "image_index": 0, "bbox": [.5, .7, .98, .95], "kind": "printed",
+                "text": "动作原文之外的引用", "confidence": .95,
+            })
+            with patch("app.product_processing.vision_request_slot"), patch(
+                "app.product_processing.http_json", return_value={"id": "first", "output_text": json.dumps(invalid)},
+            ) as request:
+                result = extract_product([source], {
+                    "AIHUB_IMAGE_BASE_URL": "https://test.invalid/v1", "AIHUB_IMAGE_API_KEY": "test",
+                })
+            request.assert_called_once()
+            self.assertEqual(result["facts"]["dimensions_mm"], [75, 62, 65])
+            self.assertEqual(result["facts"]["main_image_subtitle"], "创意按压摆件")
+            self.assertEqual(result["facts"]["action_sequences"][0]["steps"][0]["evidence"][1]["text"],
+                             "动作原文之外的引用")
+            facts = ProductExtraction.model_validate(result["facts"])
+            draft = build_draft(facts)
+            self.assertIn("按压前方骨头造型按键", draft.form_data["attributes"])
+            self.assertIn("需人工确认", draft.form_data["attributes"])
+            self.assertTrue(any("原文引用" in issue.reason for issue in facts.review_issues))
+            self.assertEqual(len(facts.review_issues), 1)
+            self.assertEqual(len(result["diagnostics"]["requests"]), 1)
+
+    def test_action_caption_mismatch_is_pending_instead_of_blocking(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "reference.jpg"
+            Image.new("RGB", (100, 100), "white").save(source)
+            invalid = semantic_extraction()
+            invalid["action_sequences"][0]["steps"][0]["caption"] = "不是原文"
+            with patch("app.product_processing.vision_request_slot"), patch(
+                "app.product_processing.http_json", return_value={"output_text": json.dumps(invalid)},
+            ) as request:
+                result = extract_product([source], {
+                    "AIHUB_IMAGE_BASE_URL": "https://test.invalid/v1", "AIHUB_IMAGE_API_KEY": "test",
+                })
+            request.assert_called_once()
+            self.assertEqual(result["facts"]["action_sequences"][0]["steps"][0]["caption"], "不是原文")
+            self.assertIn("按压前方骨头造型按键", result["facts"]["function"])
+            self.assertTrue(any("需人工确认" in issue["reason"] for issue in result["facts"]["review_issues"]))
+
+    def test_round_dimensions_fill_equal_axes_and_choose_smallest_state_height(self):
+        for dimensions in ([None, 80, 95], [80, None, 95], [80, 80, 95]):
+            with self.subTest(dimensions=dimensions):
+                evidence = "圆形底座宽8cm；松开高度9.5cm；按压后高度6.2cm"
+                facts = ProductExtraction.model_validate({
+                    **semantic_extraction(), "dimensions_mm": dimensions,
+                    "footprint_shape": "round", "height_states_mm": [95, 62],
+                    "dimension_evidence": evidence,
+                })
+                self.assertEqual(facts.dimensions_mm, (80, 80, 62))
+                draft = build_draft(facts)
+                self.assertEqual([draft.product_length.value, draft.product_width.value,
+                                  draft.product_height.value], [80, 80, 62])
+                self.assertEqual(draft.form_data["dimension_details"], evidence)
+                self.assertEqual(facts.height_states_mm, [95, 62])
+                self.assertEqual(ProductExtraction.model_validate(facts.model_dump()).dimensions_mm, (80, 80, 62))
+
+    def test_dimension_normalization_never_invents_missing_nonround_axes_or_overwrites_manual(self):
+        for shape in ("other", "unknown"):
+            facts = ProductExtraction.model_validate({
+                **semantic_extraction(), "dimensions_mm": [None, 80, 95], "footprint_shape": shape,
+            })
+            self.assertEqual(facts.dimensions_mm, (None, 80, 95))
+        facts = ProductExtraction.model_validate({
+            **semantic_extraction(), "dimensions_mm": [None, 80, 95], "footprint_shape": "round",
+            "height_states_mm": [95, 62],
+        })
+        draft = ProductDraft(product_length=SourceField(value=90, source=FieldSource.MANUAL),
+                             product_height=SourceField(value=70, source=FieldSource.MANUAL))
+        build_draft(facts, draft)
+        self.assertEqual(draft.product_length.value, 90)
+        self.assertEqual(draft.product_width.value, 80)
+        self.assertEqual(draft.product_height.value, 70)
+        unsupported = ProductExtraction.model_validate({
+            **facts.model_dump(), "dimension_evidence": "",
+        })
+        self.assertEqual(unsupported.dimensions_mm, (None, None, None))
+
+    def test_model_round_dimensions_reach_form_with_complete_original_details(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "reference.jpg"
+            Image.new("RGB", (100, 100), "white").save(source)
+            payload = {
+                **semantic_extraction(), "dimensions_mm": [None, 80, 95], "footprint_shape": "round",
+                "height_states_mm": [95, 62], "dimension_evidence": "圆形，宽80mm；按压前高95mm，按压后高62mm",
+            }
+            with patch("app.product_processing.vision_request_slot"), patch(
+                "app.product_processing.http_json", return_value={"output_text": json.dumps(payload)},
+            ) as request:
+                result = extract_product([source], {
+                    "AIHUB_IMAGE_BASE_URL": "https://test.invalid/v1", "AIHUB_IMAGE_API_KEY": "test",
+                })
+            request.assert_called_once()
+            draft = build_draft(ProductExtraction.model_validate(result["facts"]))
+            self.assertEqual([draft.product_length.value, draft.product_width.value, draft.product_height.value], [80, 80, 62])
+            self.assertEqual(draft.form_data["dimension_details"], payload["dimension_evidence"])
+
     def test_action_crop_is_source_linked_and_removed_when_original_is_removed(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -279,6 +413,13 @@ class ProductProcessingTests(TestCase):
             image = Path(directory) / "reference.jpg"
             Image.new("RGB", (100, 100), "white").save(image)
             cases = [template_extraction(), {**semantic_extraction(), "regions": []}]
+            for key in ("toy_type", "main_image_subtitle"):
+                payload = semantic_extraction()
+                payload.pop(key)
+                cases.append(payload)
+            payload = semantic_extraction()
+            payload["dimensions_mm"] = [-1, 62, 65]
+            cases.append(payload)
             for key in ("title_block", "subject"):
                 payload = semantic_extraction()
                 payload[key]["image_index"] = 1
@@ -472,7 +613,9 @@ class ProductProcessingTests(TestCase):
             db = Mock()
             db.get.return_value = batch
             db.scalar.side_effect = [batch, record]
-            draft = build_draft(ProductExtraction.model_validate(semantic_extraction()), template_key="amazon-us-v1")
+            payload = semantic_extraction()
+            payload["action_sequences"][0]["steps"][0]["evidence"][0]["text"] = "需核对的动作原文"
+            draft = build_draft(ProductExtraction.model_validate(payload), template_key="amazon-us-v1")
             draft.form_data["_amazon_copy_error"] = "Amazon 英文文案待核对"
             with patch("app.product_processing.prepare_product", return_value=draft) as prepare, patch.object(
                 actors, "load_dotenv", return_value={},
@@ -485,6 +628,7 @@ class ProductProcessingTests(TestCase):
             self.assertEqual(adapt.call_args.args[1], "amazon-us-v1")
             self.assertEqual(record.status, "completed")
             self.assertIn("Amazon 英文文案待核对", record.summary["vision"]["warnings"])
+            self.assertTrue(any("需人工确认" in warning for warning in record.summary["vision"]["warnings"]))
             self.assertIn("类目 ID", record.summary["missing_fields"])
             db.commit.assert_called_once()
 

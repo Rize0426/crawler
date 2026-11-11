@@ -109,7 +109,7 @@ function cloneDraft(product: ProductDraft): ProductDraft {
     value, source: 'default' as const, source_file: null, confidence: 1, confirmed: false, warnings: [],
   })
   draft.main_image_title ??= defaultField(null)
-  draft.main_image_subtitle ??= defaultField('创意按压摆件')
+  draft.main_image_subtitle ??= defaultField('创意玩具')
   draft.material ??= defaultField('PLA')
   draft.component_colors ??= []
   draft.component_colors_source ??= 'default'
@@ -426,7 +426,8 @@ function imageSlotProgressLabel(productId: string, slot: GeneratedImageProduct['
     subject_review_passed: '主体复核通过',
     subject_review_uncertain: '主体复核不确定，已停止自动上传',
     subject_review_failed: '换策略重生后主体仍不一致',
-    subject_review_unavailable: '主体复核服务持续不可用',
+    subject_review_unavailable: '主体复核服务不可用，图片已保留，待人工确认',
+    awaiting_manual_subject_review: '图片已保留，待人工确认主体后继续',
     uploading_retry: '上传 OSS 并验证访问', rate_limit_wait: '图片服务繁忙，等待重试',
     vision_retry_wait: '视觉服务连接失败，等待重试',
   }

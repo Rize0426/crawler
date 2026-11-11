@@ -39,7 +39,8 @@ class ReferenceRetryTests(TestCase):
                     "manifests/generate_copy.json",
                     "manifests/generate_images.00_product_main_plain.checkpoint.json",
                 ]
-                invalidated = ["reference_preparation_cache.json", "reference_selection.json", "reference_downloads.json"]
+                invalidated = ["reference_preparation_cache.json", "reference_selection.json", "reference_downloads.json",
+                               "reference_generation_fallback.json"]
                 collection = ["manifests/collect_candidates.json", "manifests/rank_candidates.json", "reference_candidate_pool.json"]
                 for name in protected + invalidated + collection:
                     path = root / name

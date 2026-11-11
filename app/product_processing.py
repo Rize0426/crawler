@@ -254,17 +254,15 @@ class ActionSequence(ImageRegion):
     )
     steps: list[SemanticActionStep] = Field(min_length=1, max_length=8)
 
-    @model_validator(mode="after")
-    def require_caption_sources(self) -> "ActionSequence":
+    def quote_review_reasons(self) -> list[str]:
+        reasons = []
         for index, step in enumerate(self.steps):
             if step.caption.strip() and step.caption.strip() not in self.text:
-                raise ValueError(f"Action step {index}: caption must be an exact excerpt of the sequence text")
+                reasons.append(f"第{index + 1}步动作标题与动作文本不一致")
             for evidence_index, item in enumerate(step.evidence):
                 if item.kind == "printed" and item.text not in self.text:
-                    raise ValueError(
-                        f"Action step {index}, evidence {evidence_index}: printed quote must be an exact excerpt of the sequence text"
-                    )
-        return self
+                    reasons.append(f"第{index + 1}步第{evidence_index + 1}条原文引用与动作文本不一致")
+        return reasons
 
 
 EvidenceField = Literal["title", "dimensions", "colors", "features", "functions", "actions"]
@@ -295,12 +293,27 @@ class ProductExtraction(BaseModel):
         max_length=200,
         description="Exact supported product name; empty when no readable, unambiguous product name exists.",
     )
+    toy_type: str = Field(
+        default="", max_length=40,
+        description="Chinese toy category based on the supported interaction/usage, not merely the character's shape.",
+    )
+    main_image_subtitle: str = Field(
+        default="", max_length=30,
+        description="Short Chinese subtitle: 创意 + supported toy/interaction type + 摆件 or 玩具. Never assume pressing.",
+    )
     title_block: TitleTextBlock | None = Field(
         default=None,
         description="Product-name source region and selected_text. Font spans are optional legacy evidence.",
     )
     dimensions_mm: tuple[float | None, float | None, float | None]
     dimension_evidence: str = Field(default="", max_length=1500)
+    footprint_shape: Literal["round", "other", "unknown"] = Field(
+        default="unknown", description="round only for an evidenced circular assembled-product footprint.",
+    )
+    height_states_mm: list[float] = Field(
+        default_factory=list, max_length=12,
+        description="All explicitly labelled overall heights in millimeters across pressing/released states, never part heights.",
+    )
     dominant_color: str = Field(min_length=1, max_length=40)
     component_colors: list[str] = Field(default_factory=list, max_length=20)
     colors: list[ProductColor] = Field(default_factory=list, max_length=20)
@@ -331,6 +344,18 @@ class ProductExtraction(BaseModel):
     def valid_dimensions(self) -> "ProductExtraction":
         if any(v is not None and (not math.isfinite(v) or v <= 0) for v in self.dimensions_mm):
             raise ValueError("Dimensions must be positive or null")
+        if any(not math.isfinite(v) or v <= 0 for v in self.height_states_mm):
+            raise ValueError("State heights must be positive finite millimeters")
+        if self.dimension_evidence.strip():
+            length, width, height = self.dimensions_mm
+            if self.footprint_shape == "round":
+                if length is None and width is not None:
+                    length = width
+                elif width is None and length is not None:
+                    width = length
+            if self.height_states_mm:
+                height = min(self.height_states_mm)
+            self.dimensions_mm = (length, width, height)
         if not self.dominant_color.strip():
             raise ValueError("Product name and dominant color are required")
         if self.extraction_profile in SEMANTIC_PROFILES:
@@ -380,6 +405,10 @@ class ProductExtraction(BaseModel):
                     issue("colors", f"颜色标签不清楚，暂不采用：{item.name}")
         self._select_features()
         self.action_story = None
+        for sequence_index, sequence in enumerate(self.action_sequences):
+            reasons = sequence.quote_review_reasons()
+            if reasons:
+                issue("actions", f"动作序列{sequence_index + 1}：{_fact_summary(reasons)}，已保留识别字段，需人工确认")
         accepted_sequences = [
             sequence for sequence in self.action_sequences if all(step.accepted for step in sequence.steps)
         ]
@@ -464,6 +493,14 @@ class ProductExtraction(BaseModel):
 
 class SemanticProductExtraction(ProductExtraction):
     extraction_profile: Literal["semantic-evidence-v4"]
+    toy_type: str = Field(
+        min_length=1, max_length=40,
+        description="Chinese category based on evidenced user interaction; 类型待确认 if unsupported.",
+    )
+    main_image_subtitle: str = Field(
+        min_length=1, max_length=30,
+        description="创意 + evidenced type + 摆件/玩具, or 创意玩具 when the type is uncertain.",
+    )
     colors: list[ProductColor] = Field(max_length=20)
     regions: list[LayoutRegion] = Field(min_length=1, max_length=24)
 
@@ -492,6 +529,18 @@ an exact excerpt containing ONLY the product name. Ignore standalone numeric iss
 but keep numbers intrinsic to a name (3D, 360 etc.). Font spans are optional. Distinguish repeated
 names from conflicting names. If unreadable or ambiguous, use title_block=null, product_name=""
 and add a title review_issue instead of inventing a name.
+
+TOY TYPE AND SUBTITLE: fill toy_type and main_image_subtitle in this SAME extraction request.
+Determine toy_type from explicit usage text and supported action/structure evidence: distinguish
+pressing, knob-turning, rotation, sliding, articulated play, static ornaments and other actual
+types. Identify what the USER operates: a knob-driven rotating figure is not a pressing toy.
+Do not infer a mechanism from the product name, character shape, an exploded diagram alone or
+the mere presence of a base. main_image_subtitle is concise Chinese copy in the form
+"创意 + supported type + 摆件/玩具", e.g. 创意按压摆件, 创意旋钮玩具, 创意旋转摆件,
+创意滑动玩具 or 创意关节玩具. Choose 摆件 for an ornament/display product and 玩具 for
+a play-focused product, based on evidence. These examples are NOT defaults. Without enough
+evidence for a specific interaction, use toy_type="类型待确认" and main_image_subtitle="创意玩具";
+never automatically call it 按压. This classification is copy, not a verbatim source quote.
 
 FEATURES: list concrete appearance, structure, material and detail facts separately in features.
 Each fact requires evidence with image_index, bbox, confidence and either a verbatim printed quote
@@ -523,6 +572,12 @@ ACTIONS: use action_sequences for ordered usage/action evidence anywhere in the 
 before/after figures WITHOUT A HEADING. A literal heading is NOT required. Record heading if any,
 exact text, the full sequence bbox, and ordered steps. Each step has a supported fact, caption
 (exact excerpt or empty), trigger, affected_part, movement, before_state, after_state, and evidence.
+sequence.text must contain EVERY nonempty step caption and EVERY printed evidence.text EXACTLY,
+including punctuation and whitespace. Copy these strings from that transcription; never paraphrase
+inside printed evidence or combine separate excerpts into a fabricated quote. Each sequence's
+printed quotes must come from its source region. Put interpretations in fact/trigger/movement,
+not in printed quotes. For figure-only evidence use kind="visual" with an observation and an empty
+caption; never invent printed words to support a visual observation.
 Leave unsupported step components empty. Identify actual trigger and movement using captions AND
 figures. Describe release/return only when stated or shown; do not invent hidden mechanisms or
 movement from a single static photo. Before/after evidence can establish only the change shown.
@@ -531,9 +586,17 @@ capability from a humorous story. Set legacy action_story=null; function and fun
 are summaries only and will be rebuilt from accepted structured evidence.
 
 DIMENSIONS: use explicit overall assembled-product length, width, height in millimeters. Keep
-printed dimension_evidence, null for missing/ambiguous axes. Never use component dimensions as
-overall size or estimate from hands. If contradictory, leave the affected axis null and add a
-review_issue. Determine ONE dominant color by the assembled product's visible area, excluding
+the COMPLETE printed dimension_evidence, including ALL sizes, units, labels and pressing/released
+states, for the editable dimension_details field; never shorten it to the chosen form dimensions.
+Set footprint_shape="round" ONLY when the assembled product's footprint is clearly circular.
+For a circular product with only a diameter or width, use that value for BOTH length and width;
+do not invent a second measurement. Non-circular/uncertain products keep missing axes null.
+When overall height varies between pressing/released or other explicit states, fill height_states_mm
+with ALL stated overall heights (converted to mm) and set dimensions_mm height to the SMALLEST.
+These labelled state heights are not contradictions. Preserve every original state label and value
+in dimension_evidence. Leave height_states_mm=[] for a single height or absent state information.
+Never use component dimensions as overall size or estimate from hands. If genuinely contradictory,
+leave the affected axis null and add a review_issue. Determine ONE dominant color by visible area, excluding
 background/text/hands/swatches.
 
 COLORS: fill colors with named color observations and source evidence. name contains ONLY a color
@@ -642,6 +705,12 @@ def _validated_extraction(response: dict, image_count: int) -> SemanticProductEx
             logger, "recognition_validation_failed", reason="image_index_out_of_range", response_id=response.get("id"),
         )
         raise ValueError("Evidence refers to an image outside the upload range")
+    quote_review_count = sum(len(sequence.quote_review_reasons()) for sequence in facts.action_sequences)
+    if quote_review_count:
+        diagnostic_event(
+            logger, "recognition_review_required", response_id=response.get("id"),
+            field="actions", reason="source_quote_mismatch", issue_count=quote_review_count,
+        )
     return facts
 
 
@@ -752,7 +821,7 @@ def extract_product(paths: list[Path], config: dict[str, str], progress=None, ca
                     fields = {region.field for region in refinements}
                     mapping = {
                         "title": ("product_name", "title_block"),
-                        "dimensions": ("dimensions_mm", "dimension_evidence"),
+                        "dimensions": ("dimensions_mm", "dimension_evidence", "footprint_shape", "height_states_mm"),
                         "colors": ("colors", "component_colors", "dominant_color"),
                         "features": ("features", "design_inspiration"),
                         "functions": ("functions",),
@@ -823,7 +892,9 @@ def build_draft(
     name = facts.product_name.strip() if amazon else "3D打印" + bare_name if bare_name else ""
     draft.spu = fill(draft.spu, "SPU-" + uuid4().hex[:20].upper())
     draft.title = fill(draft.title, name)
-    fill_main_image_fields(draft, {"product_name": facts.product_name}, source=FieldSource.VISION, source_file=PROCESSING_KIND)
+    fill_main_image_fields(draft, {
+        "product_name": facts.product_name, "main_image_subtitle": facts.main_image_subtitle,
+    }, source=FieldSource.VISION, source_file=PROCESSING_KIND)
     for field, value in zip(("product_length", "product_width", "product_height"), facts.dimensions_mm):
         setattr(draft, field, fill(getattr(draft, field), value))
     fill_component_colors(draft, facts.component_colors)
@@ -834,8 +905,11 @@ def build_draft(
         if details:
             attributes.append(f"特点细节：{details}")
     attributes.append(f"功能：{facts.function}")
+    action_reviews = [item.reason for item in facts.review_issues if item.field == "actions"]
+    if action_reviews:
+        attributes.append("需人工确认：" + "；".join(action_reviews))
     defaults = {
-        "title_zh": name, "product_name": facts.product_name.strip(),
+        "title_zh": name, "product_name": facts.product_name.strip(), "toy_type": facts.toy_type.strip(),
         "attributes": "\n".join(attributes),
         "dimension_details": facts.dimension_evidence,
         "product_processing_profile": profile,

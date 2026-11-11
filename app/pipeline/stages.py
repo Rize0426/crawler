@@ -631,7 +631,8 @@ def generate_images(context: PipelineContext) -> StageResult:
                     for item in selection.get("selected_sources", [])
                     if isinstance(item, dict) and item.get("candidate_id") and item.get("url")
                 ]
-                if not external or not prepared or any(not path.is_file() for path in external):
+                input_only = not prepared and selection.get("selection_mode") == "input_main_only"
+                if not input_only and (not external or not prepared or any(not path.is_file() for path in external)):
                     raise ExternalReferenceUnavailable("参考图选择结果中没有有效外部商品图片")
                 reference_paths = prepared
                 external_reference_paths = external

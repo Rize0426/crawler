@@ -37,7 +37,10 @@ def optional_generation_references(destination: Path, input_images: list[Path], 
     """Keep acquisition failures auditable without requiring an unrelated reference product."""
     try:
         yield
-        (destination / "reference_generation_fallback.json").unlink(missing_ok=True)
+        selection_path = destination / "reference_selection.json"
+        selection = json.loads(selection_path.read_text(encoding="utf-8")) if selection_path.is_file() else {}
+        if selection.get("selection_mode") != "input_main_only":
+            (destination / "reference_generation_fallback.json").unlink(missing_ok=True)
     except (
         ExternalReferenceUnavailable, TaobaoCollectionError, VisionRateLimited,
         VisionTransientFailure, HttpRequestError,
@@ -175,7 +178,7 @@ def _reference_cache_fingerprint(
     payload = {
         "version": REFERENCE_CACHE_VERSION,
         "source": ProductSourceKind(source).value,
-        "candidate_pool_sha256": _file_sha256(candidate_file),
+        "candidate_pool_sha256": _file_sha256(candidate_file) if candidate_file.is_file() else None,
         "retrieval_intent_sha256": _file_sha256(intent_path) if intent_path.is_file() else None,
         "input_images": evidence(input_images),
         "explicit_paths": evidence(explicit_paths),
@@ -222,10 +225,52 @@ def ensure_generation_references(
     with product_image_generation_lock(
         f"reference-preparation:{identity}", timeout=1800, cancel_check=cancel_check,
     ):
-        return _ensure_generation_references(
-            explicit_paths=explicit_paths, candidate_file=candidate_file, destination=destination,
-            config=config, source=source, input_images=input_images,
+        if cancel_check and cancel_check():
+            from app.generation.rate_limit import ImageGenerationCancelled
+
+            raise ImageGenerationCancelled("任务已取消")
+        fingerprint = _reference_cache_fingerprint(
+            explicit_paths=explicit_paths, candidate_file=candidate_file,
+            source=source, input_images=input_images or [],
         )
+        fallback_path = destination / "reference_generation_fallback.json"
+        if fallback_path.is_file():
+            try:
+                fallback = json.loads(fallback_path.read_text(encoding="utf-8"))
+                reusable = (
+                    fallback.get("version") == REFERENCE_CACHE_VERSION
+                    and fallback.get("fingerprint") == fingerprint
+                )
+                # Bind pre-cache fallback decisions only when all original evidence is unchanged.
+                if not fallback.get("fingerprint"):
+                    audit = json.loads((destination / "image_input_audit.json").read_text(encoding="utf-8"))
+                    evidence = [*(input_images or []), *explicit_paths, candidate_file,
+                                candidate_file.parent / "retrieval_intent.json"]
+                    reusable = bool(
+                        input_images and Path(str(audit.get("main") or "")).resolve() == input_images[0].resolve()
+                        and audit.get("reference_role") == "input_main_only"
+                        and audit.get("product_source") == ProductSourceKind(source).value
+                        and all(path.stat().st_mtime_ns <= fallback_path.stat().st_mtime_ns
+                                for path in evidence if path.is_file())
+                    )
+                if reusable and fallback.get("selection_mode") == "input_main_only" and input_images and input_images[0].is_file():
+                    fallback.update(version=REFERENCE_CACHE_VERSION, fingerprint=fingerprint)
+                    save_json(fallback_path, fallback)
+                    save_json(destination / "reference_selection.json", fallback)
+                    return []
+            except (OSError, TypeError, ValueError, AttributeError):
+                pass
+        prepared: list[Path] = []
+        with optional_generation_references(destination, input_images or [], cancel_check=cancel_check):
+            prepared = _ensure_generation_references(
+                explicit_paths=explicit_paths, candidate_file=candidate_file, destination=destination,
+                config=config, source=source, input_images=input_images,
+            )
+        if not prepared and fallback_path.is_file():
+            fallback = json.loads(fallback_path.read_text(encoding="utf-8"))
+            fallback.update(version=REFERENCE_CACHE_VERSION, fingerprint=fingerprint)
+            save_json(fallback_path, fallback)
+        return prepared
 
 
 def _ensure_generation_references(

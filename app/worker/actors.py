@@ -1185,13 +1185,29 @@ def _dispatch_image_generation_tasks(db, product, step, attempt_record, context)
             )
             db.add(task)
             db.flush()
+        elif (
+            task.status == "failed"
+            and (task.result or {}).get("error_code") == "IMAGE_SUBJECT_REVIEW_UNAVAILABLE"
+            and (task.result or {}).get("ok") is True
+            and Path(str((task.result or {}).get("output") or "")).is_file()
+        ):
+            # A service outage is not an image defect; retain the human-review gate.
+            pass
         elif task.status != "succeeded":
             task.status = "blocked"
             task.dispatch_token = None
             task.error_message = None
         ordered_tasks.append(task)
     dispatches: list[tuple[str, str]] = []
-    next_task = next((item for item in ordered_tasks if item.status != "succeeded"), None)
+    next_task = next((item for item in ordered_tasks if item.status == "blocked"), None)
+    if next_task is None:
+        review_dispatch = _queue_product_subject_review(db, product, step, ordered_tasks)
+        if review_dispatch is None:
+            _finish_image_generation_stage(db, product, step, ordered_tasks)
+        db.commit()
+        if review_dispatch is not None:
+            review_product_generated_subjects.send(*review_dispatch)
+        return
     if next_task is not None:
         next_task.status = "queued"
         next_task.dispatch_token = uuid4().hex
@@ -1766,8 +1782,14 @@ def _finish_image_generation_stage(db, product, step, tasks) -> bool:
         draft.status = ProductStatus.FAILED
         draft.last_error = step.error_message
         product.draft = draft.model_dump(mode="json")
+        manual_review = all(
+            (task.result or {}).get("error_code") in {
+                "IMAGE_SUBJECT_REVIEW_UNAVAILABLE", "IMAGE_SUBJECT_VALIDATION_UNCERTAIN",
+            } for task in failed
+        )
         product.stage_snapshot = {
-            **(product.stage_snapshot or {}), "state": "failed",
+            **(product.stage_snapshot or {}),
+            "state": "awaiting_manual_subject_review" if manual_review else "failed",
             "last_error": step.error_message, "updated_at": now.isoformat(),
         }
         db.flush()
@@ -1994,14 +2016,31 @@ def review_product_generated_subjects(step_id: str, dispatch_token: str) -> None
             from app.vision.generated_subject import review_generated_product_subjects
 
             audit_path = output_dir / "audits" / f"product-subject-review.{review_round}.json"
-            audit = review_generated_product_subjects(
-                original_image=context.seed_images[0] if context.seed_images else Path(""),
-                generated_images=generated, reference_images=reference_images,
-                config=load_dotenv(Path(__file__).resolve().parents[2] / ".env"),
-                destination=audit_path,
-                action_reference_images=context.action_reference_images,
-                action_reference_facts=context.action_reference_facts,
-            )
+            with diagnostic_context(
+                trace_path=output_dir / "audits" / "subject-review-diagnostics.jsonl",
+                batch_id=str(product.batch_id), product_id=str(product.id),
+                review_round=review_round,
+                service_attempt=int(snapshot.get("subject_review_transient_retries") or 0) + 1,
+            ), diagnostic_phase(logger, "product_subject_review"):
+                try:
+                    audit = review_generated_product_subjects(
+                        original_image=context.seed_images[0] if context.seed_images else Path(""),
+                        generated_images=generated, reference_images=reference_images,
+                        config=load_dotenv(Path(__file__).resolve().parents[2] / ".env"),
+                        destination=audit_path,
+                        action_reference_images=context.action_reference_images,
+                        action_reference_facts=context.action_reference_facts,
+                    )
+                finally:
+                    if audit_path.is_file():
+                        attempt_audit = json.loads(audit_path.read_text(encoding="utf-8"))
+                        attempt_audit.update(
+                            review_round=review_round,
+                            service_attempt=int(snapshot.get("subject_review_transient_retries") or 0) + 1,
+                        )
+                        save_json(audit_path.with_name(
+                            f"{audit_path.stem}.service-{attempt_audit['service_attempt']}.json",
+                        ), attempt_audit)
             audit["review_round"] = review_round
             audit["subject_retry_counts"] = {
                 task.slot: int((task.progress or {}).get("subject_retry_count") or 0)
@@ -2035,20 +2074,25 @@ def review_product_generated_subjects(step_id: str, dispatch_token: str) -> None
             else:
                 for task in _detail_subject_tasks(tasks):
                     task.status = "failed"
-                    task.error_message = "商品主体复核服务持续不可用，已停止上传"
+                    task.error_message = "商品主体复核服务不可用，已保留生成图片，请人工确认主体后继续上传"
                     task.result = {
                         **(task.result or {}),
                         "error_code": "IMAGE_SUBJECT_REVIEW_UNAVAILABLE",
                         "subject_review": {
                             **((task.result or {}).get("subject_review") or {}),
                             "available": False, "decision": "unavailable", "passed": False,
-                            "reason": task.error_message,
+                            "reason": task.error_message, "service_error": str(error)[:500],
+                            "audit_file": str(audit_path),
                         },
                     }
                     task.progress = {
                         **(task.progress or {}), "state": "subject_review_unavailable",
                         "updated_at": _utc_now().isoformat(),
                     }
+                product.stage_snapshot = {
+                    **(product.stage_snapshot or {}), "subject_review_token": None,
+                    "subject_review_started_at": None, "subject_review_retry_at": None,
+                }
                 _finish_image_generation_stage(db, product, step, tasks)
             db.commit()
         else:

@@ -36,6 +36,7 @@ class MainImageFieldsTests(TestCase):
     def test_processing_uses_raw_name_and_preserves_manual_blanks(self):
         facts = ProductExtraction.model_validate({
             "product_name": "河狸盖个章", "dimensions_mm": [86, 66, 72],
+            "toy_type": "按压摆件", "main_image_subtitle": "创意按压摆件",
             "dominant_color": "棕", "component_colors": ["棕", "白"],
             "design_inspiration": "河狸", "function": "按压",
             "same_product": True,

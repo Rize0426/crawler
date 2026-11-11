@@ -19,7 +19,7 @@ from app.pipeline.retrieval_seed import RetrievalSeedError
 from app.product_sources import TaobaoCollectionError
 from app.single_image_generation import service
 from app.vision.contracts import ExternalReferenceUnavailable, VisionRateLimited, VisionTransientFailure
-from app.vision.reference_service import optional_generation_references
+from app.vision.reference_service import optional_generation_references, ensure_generation_references
 from tests.test_reference_retry_limits import _Session
 
 
@@ -64,7 +64,64 @@ def test_acquisition_failure_records_empty_selection_and_real_reason(tmp_path, e
     assert not cache.exists()
     with optional_generation_references(tmp_path, [main]):
         pass
+    assert (tmp_path / "reference_generation_fallback.json").exists()
+    (tmp_path / "reference_selection.json").write_text('{"selected_files":["external.jpg"]}', encoding="utf-8")
+    with optional_generation_references(tmp_path, [main]):
+        pass
     assert not (tmp_path / "reference_generation_fallback.json").exists()
+
+
+@pytest.mark.parametrize("change", ["none", "main", "candidates", "intent", "explicit", "source", "refresh"])
+def test_reference_fallback_reused_until_evidence_changes(tmp_path, change):
+    from contextlib import nullcontext
+    from app.pipeline.reference_retry import invalidate_reference_retry
+
+    main = original_image(tmp_path)
+    candidate_file = tmp_path / "reference_candidate_pool.json"
+    candidate_file.write_text("[]", encoding="utf-8")
+    options = dict(explicit_paths=[], candidate_file=candidate_file, destination=tmp_path,
+                   config={}, source="amazon", input_images=[main])
+    with patch("app.generation.rate_limit.product_image_generation_lock", return_value=nullcontext()), patch(
+        "app.vision.reference_service._ensure_generation_references",
+        side_effect=ExternalReferenceUnavailable("all candidates rejected"),
+    ) as acquire:
+        assert ensure_generation_references(**options) == []
+        assert ensure_generation_references(**options) == []
+        acquire.assert_called_once()
+        if change == "main":
+            Image.new("RGB", (80, 80), "green").save(main)
+        elif change == "candidates":
+            candidate_file.write_text('[{"id":"NEW"}]', encoding="utf-8")
+        elif change == "intent":
+            (tmp_path / "retrieval_intent.json").write_text('{"queries":["new"]}', encoding="utf-8")
+        elif change == "explicit":
+            options["explicit_paths"] = [main]
+        elif change == "source":
+            options["source"] = "taobao"
+        elif change == "refresh":
+            invalidate_reference_retry(tmp_path, "references")
+        assert ensure_generation_references(**options) == []
+        assert acquire.call_count == (1 if change == "none" else 2)
+    fallback = json.loads((tmp_path / "reference_generation_fallback.json").read_text(encoding="utf-8"))
+    assert fallback["fingerprint"]
+    assert fallback["fallback_reason"] == "all candidates rejected"
+
+
+def test_batch_retry_and_other_slots_do_not_repeat_failed_reference_acquisition(tmp_path):
+    context, _main = batch_context(tmp_path)
+    with patch("app.config.load_dotenv", return_value={}), patch(
+        "app.vision.reference_service._ensure_generation_references",
+        side_effect=ExternalReferenceUnavailable("empty candidate pool"),
+    ) as acquire, patch("app.generation.images.generate_detail_image", return_value={"ok": True}):
+        assert stages.generate_images(context).status == StepStatus.SUCCEEDED
+        context.requested_image_slot = "02_detail_closeup"
+        assert stages.generate_images(context).status == StepStatus.SUCCEEDED
+        context.requested_image_slot = "01_lifestyle_atmosphere"
+        assert stages.generate_images(context).status == StepStatus.SUCCEEDED
+    acquire.assert_called_once()
+    audit = json.loads((context.output_dir / "image_input_audit.json").read_text(encoding="utf-8"))
+    assert audit["reference_role"] == "input_main_only"
+    assert audit["reference_fallback_reason"] == "empty candidate pool"
 
 
 def test_fallback_requires_original_and_preserves_cancellation_and_storage_errors(tmp_path):

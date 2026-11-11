@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import time
 from pathlib import Path
@@ -11,6 +12,7 @@ from typing import Any
 from PIL import Image, ImageDraw, ImageOps
 
 from app.config import image_api_connection, vision_description_models
+from app.diagnostics import diagnostic_context, diagnostic_phase
 from app.generation.images import data_url
 from app.http_client import HttpRequestError, http_json
 from app.io_utils import save_json
@@ -25,6 +27,7 @@ DETAIL_SUBJECT_SLOTS = (
 )
 SUBJECT_PASS_CONFIDENCE = 0.78
 SUBJECT_CLEAR_FAIL_CONFIDENCE = 0.45
+logger = logging.getLogger(__name__)
 
 
 def _response_text(response: dict[str, Any]) -> str:
@@ -235,6 +238,9 @@ def review_generated_product_subjects(
         return audit
     base_url, api_key = image_api_connection(config)
     if not base_url or not api_key:
+        save_json(destination, {
+            "available": False, "reason": "商品级主体复核缺少视觉服务配置", "attempts": [],
+        })
         raise VisionTransientFailure("商品级主体复核缺少视觉服务配置", retry_after=30)
     audit_dir = destination.parent
     original_upload = _compressed_review_image(original_image, audit_dir / "subject-review-original.jpg")
@@ -301,7 +307,9 @@ def review_generated_product_subjects(
         for retry_index in range(retry_count + 1):
             started = time.monotonic()
             try:
-                with vision_request_slot("generated-product-subject-review"):
+                with diagnostic_context(model=model, model_retry=retry_index), diagnostic_phase(
+                    logger, "subject_review_model", timeout_seconds=timeout,
+                ), vision_request_slot("generated-product-subject-review"):
                     response = http_json(
                         f"{base_url.rstrip('/')}/responses",
                         payload={"model": model, "input": [{"role": "user", "content": content}]},
@@ -319,14 +327,25 @@ def review_generated_product_subjects(
                 })
                 save_json(destination, audit)
                 return audit
-            except VisionRateLimited:
+            except VisionRateLimited as error:
+                attempts.append({
+                    "model": model, "retry": retry_index, "ok": False,
+                    "duration_seconds": round(time.monotonic() - started, 3),
+                    "error": str(error)[:500], "error_type": type(error).__name__,
+                })
+                save_json(destination, {
+                    "available": False, "reason": "主体复核并发限流", "attempts": attempts,
+                })
                 raise
             except Exception as error:
                 if isinstance(error, HttpRequestError) and error.retry_after:
                     retry_after = max(retry_after, error.retry_after)
                 attempts.append({"model": model, "retry": retry_index, "ok": False,
                                  "duration_seconds": round(time.monotonic() - started, 3),
-                                 "error": str(error)[:500]})
+                                 "error": str(error)[:500], "error_type": type(error).__name__,
+                                 "status_code": getattr(error, "status_code", None),
+                                 "upstream_error_code": getattr(error, "upstream_error_code", None),
+                                 "timeout_seconds": timeout})
     save_json(destination, {
         "available": False,
         "reason": "商品级主体复核主备模型均失败",
