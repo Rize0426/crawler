@@ -353,7 +353,7 @@ def test_amazon_extraction_requests_atomic_facts_and_listing_in_one_call(tmp_pat
     raw["preparation"] = amazon_bundle()
     with patch("app.product_processing.vision_request_slot", return_value=nullcontext()), patch(
         "app.product_processing.http_json", return_value=response(raw),
-    ) as request:
+    ) as request, patch("app.product_processing.verify_printed_title", return_value={"status": "matched"}):
         extracted = extract_product([source.path], CONFIG, template_key=TEMPLATE)
     request.assert_called_once()
     assert extracted["facts"]["design_inspiration"] == ""

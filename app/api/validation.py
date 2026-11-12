@@ -9,6 +9,14 @@ from app.export.templates import get_platform_template
 def validate_product(product: ProductDraft, template_key: str = "amazon-us-v1") -> list[ValidationIssue]:
     template = get_platform_template(template_key)
     preparation_issues = []
+    from app.importers.title_ocr import title_review_pending
+
+    if title_review_pending(product):
+        preparation_issues.append(ValidationIssue(
+            level=IssueLevel.ERROR, code="TITLE_SOURCE_REVIEW_REQUIRED",
+            message="商品名称原图文字核验存在分歧或未完成，请对照原图确认商品标题和主标题",
+            product_id=product.id, field="main_image_title",
+        ))
     saved = product.form_data.get("_preparation")
     if isinstance(saved, dict):
         from app.product_preparation import preparation_current

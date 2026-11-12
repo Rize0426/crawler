@@ -249,7 +249,9 @@ class ProductProcessingTests(TestCase):
             })
             with patch("app.product_processing.vision_request_slot"), patch(
                 "app.product_processing.http_json", return_value={"id": "first", "output_text": json.dumps(invalid)},
-            ) as request:
+            ) as request, patch(
+                "app.product_processing.verify_printed_title", return_value={"status": "matched"},
+            ):
                 result = extract_product([source], {
                     "AIHUB_IMAGE_BASE_URL": "https://test.invalid/v1", "AIHUB_IMAGE_API_KEY": "test",
                 })
@@ -505,7 +507,7 @@ class ProductProcessingTests(TestCase):
             }
             with patch("app.product_processing.vision_request_slot"), patch(
                 "app.product_processing.http_json", return_value={"output_text": json.dumps(payload)},
-            ):
+            ), patch("app.product_processing.verify_printed_title", return_value={"status": "matched"}):
                 result = extract_product([image], {
                     "AIHUB_IMAGE_BASE_URL": "https://test.invalid/v1", "AIHUB_IMAGE_API_KEY": "test",
                 })

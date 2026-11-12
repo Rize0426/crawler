@@ -26,6 +26,9 @@ from app.generation.images import generate_product_main_image
 from app.generation.rate_limit import ImageGenerationCancelled
 from app.http_client import HttpRequestError, http_json
 from app.importers.vision import _response_text
+from app.importers.title_ocr import (
+    TITLE_OCR_VERSION, TITLE_REVIEW_STATUSES, verify_printed_title,
+)
 from app.io_utils import atomic_output_path, save_json
 from app.vision.contracts import VisionRateLimited
 from app.vision.rate_limit import vision_request_slot
@@ -309,6 +312,7 @@ def _fact_summary(values: list[str], limit: int = 400) -> str:
 
 class ProductExtraction(BaseModel):
     preparation: dict[str, Any] | None = None
+    title_verification: dict[str, Any] = Field(default_factory=dict)
     weight_kg: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     weight_evidence: str = Field(default="", max_length=1000)
     extraction_profile: Literal["legacy-template", "semantic-evidence-v3", "semantic-evidence-v4"] = "legacy-template"
@@ -404,7 +408,10 @@ class ProductExtraction(BaseModel):
             if not any(item.field == field and item.reason == reason for item in self.review_issues):
                 self.review_issues.append(ExtractionIssue(field=field, reason=reason))
 
-        if self.title_block and self.title_block.selected_text and self.title_block.confidence >= EVIDENCE_CONFIDENCE:
+        if self.title_verification.get("status") in TITLE_REVIEW_STATUSES:
+            self.product_name = ""
+            issue("title", self.title_verification.get("reason") or "商品名称原图文字待确认")
+        elif self.title_block and self.title_block.selected_text and self.title_block.confidence >= EVIDENCE_CONFIDENCE:
             self.product_name = _without_title_number(self.title_block.selected_text)
         else:
             self.product_name = ""
@@ -546,7 +553,10 @@ products. If they depict different products, same_product=false; do not mix thei
 
 TITLE: choose the actual printed product name by meaning, product association and text hierarchy.
 The largest text may be a brand or advertising slogan; font size is only a clue. Preserve the
-source's name exactly; do not rename the product using an inferred category. A playful but clearly
+source's name exactly; do not rename the product using an inferred category. Read each character
+from the original pixels, not from a plausible-sounding word or your own generated quotation.
+Cross-check repeated name characters elsewhere on the page. A confidence score is not independent
+proof that a transcription is correct. A playful but clearly
 presented product name is still its name. title_block.text is raw source text; selected_text is
 an exact excerpt containing ONLY the product name. Ignore standalone numeric issue/date prefixes,
 but keep numbers intrinsic to a name (3D, 360 etc.). Font spans are optional. Distinguish repeated
@@ -657,7 +667,7 @@ Schema:
 def extraction_prompt_schema(template_key: str = "douyin-miaoshou-v1") -> dict[str, Any]:
     """Exclude compatibility and derived fields from model output, not validation."""
     schema = SemanticProductExtraction.model_json_schema(mode="validation")
-    for name in ("action_story", "feature_selection", "function_evidence"):
+    for name in ("action_story", "feature_selection", "function_evidence", "title_verification"):
         schema["properties"].pop(name, None)
     if template_key == "amazon-us-v1":
         for name in ("design_inspiration", "function"):
@@ -772,6 +782,8 @@ def _validated_extraction(response: dict, image_count: int, *,
             parsed = wrapped
     if parsed.get("same_product") is False:
         raise ValueError("MULTIPLE_PRODUCTS: 参考图包含不同商品，请改用每张图一个商品")
+    # Only the local verifier may produce this evidence; never trust model self-certification.
+    parsed.pop("title_verification", None)
     if template_key == "amazon-us-v1":
         # Amazon requests atomic evidence, not the legacy model-written summaries.
         # The semantic validator still derives supported action/function facts locally.
@@ -814,6 +826,22 @@ def _validated_extraction(response: dict, image_count: int, *,
             field="actions", reason="source_quote_mismatch", issue_count=quote_review_count,
         )
     return facts
+
+
+def _verify_extraction_title(facts: ProductExtraction, paths: list[Path]) -> ProductExtraction:
+    block = facts.title_block
+    if facts.extraction_profile not in SEMANTIC_PROFILES or block is None or not block.selected_text:
+        return facts
+    path = Path(paths[block.image_index])
+    previous = facts.title_verification
+    if (previous.get("version") == TITLE_OCR_VERSION
+            and previous.get("selected_text") == block.selected_text
+            and previous.get("source_sha256") == hashlib.sha256(path.read_bytes()).hexdigest()):
+        return facts
+    verified = verify_printed_title(path, block.bbox, block.selected_text)
+    diagnostic_event(logger, "recognition_title_verified", status=verified.get("status"),
+                     verifier=TITLE_OCR_VERSION)
+    return ProductExtraction.model_validate({**facts.model_dump(), "title_verification": verified})
 
 
 def extract_product(paths: list[Path], config: dict[str, str], progress=None, cancel_check=None,
@@ -977,6 +1005,7 @@ def extract_product(paths: list[Path], config: dict[str, str], progress=None, ca
                     diagnostic_event(logger, "recognition_refinement_unavailable", error_type=type(error).__name__)
                     for field in dict.fromkeys(region.field for region in refinements):
                         facts.review_issues.append(ExtractionIssue(field=field, reason="局部精读未完成，保留首轮结果供确认"))
+            facts = _verify_extraction_title(facts, paths)
             return {
                 "facts": facts.model_dump(mode="json"), "model": model, "fallback_from": failures,
                 "extraction_version": EXTRACTION_VERSION,
@@ -1204,8 +1233,15 @@ def _prepare_product(
     check_cancelled()
     extraction = json.loads(extraction_path.read_text(encoding="utf-8"))
     facts = ProductExtraction.model_validate(extraction["facts"])
+    verified = _verify_extraction_title(facts, paths)
+    if verified is not facts:
+        facts = verified
+        extraction["facts"] = facts.model_dump(mode="json")
+        save_json(extraction_path, extraction)
     with diagnostic_phase(logger, "draft_build"):
         draft = ProductDraft.model_validate_json(draft_path.read_text(encoding="utf-8")) if draft_path.is_file() else build_draft(facts, template_key=template_key)
+        if facts.title_verification:
+            draft.form_data["_processing_extraction"] = facts.model_dump(mode="json")
         if template_key == "amazon-us-v1":
             from app.generation.detail_content import discard_amazon_attributes
 

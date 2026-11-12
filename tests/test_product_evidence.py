@@ -112,7 +112,7 @@ def test_one_refinement_pass_preserves_unrequested_fields_and_original_indices()
         with patch("app.product_processing.vision_request_slot"), patch(
             "app.product_processing.http_json",
             side_effect=[{"output_text": json.dumps(first)}, {"output_text": json.dumps(refined)}],
-        ) as request:
+        ) as request, patch("app.product_processing.verify_printed_title", return_value={"status": "matched"}):
             result = extract_product([image], CONFIG, progress=messages.append)
         assert request.call_count == 2
         facts = result["facts"]

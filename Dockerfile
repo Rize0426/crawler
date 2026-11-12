@@ -24,6 +24,11 @@ RUN pip install -i https://pypi.tuna.tsinghua.edu.cn/simple --default-timeout=10
 # 4. Playwright 只安裝 Python 包不會攜帶 Chromium；淘寶與 Amazon 採集需要鏡像內的無頭瀏覽器。
 RUN python -m playwright install --with-deps chromium
 
+# Printed product names are checked locally, independently of model confidence.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-chi-sim \
+    && rm -rf /var/lib/apt/lists/*
+
 RUN mkdir -p /data/storage
 COPY . .
 

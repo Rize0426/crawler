@@ -379,9 +379,29 @@ def apply_prepared_content(draft: ProductDraft, raw: Any, template_key: str, *,
             if not publication.get(name):
                 publication[name] = retrieval_title.strip()
     if target_language == "zh-CN":
+        from app.importers.title_ocr import title_review_pending
+
+        if title_review_pending(draft):
+            # A second field from the same response must not restore a disputed name.
+            for name in ("title", "main_image_title"):
+                publication.pop(name, None)
+            errors.setdefault("publication", []).append("商品名称原图文字待确认，文案生成不能代替确认")
+        else:
+            main = draft.main_image_title
+            name = str(
+                (main.value if main.source == FieldSource.MANUAL or main.confirmed else "")
+                or draft.form_data.get("product_name") or main.value or ""
+            ).strip()
+            if re.search(r"[\u3400-\u9fff]", name):
+                publication["main_image_title"] = name
+                if name not in str(publication.get("title") or ""):
+                    existing = str(draft.form_data.get("title_zh") or draft.title.value or "")
+                    publication["title"] = existing if name in existing else name
         # Never let an English publication block overwrite Chinese source fields.
         # The same response already owns Chinese retrieval copy for missing names.
         for name in ("title", "main_image_title", "main_image_subtitle"):
+            if name != "main_image_subtitle" and title_review_pending(draft):
+                continue
             if re.search(r"[\u3400-\u9fff]", str(publication.get(name) or "")):
                 continue
             candidates = [getattr(draft, name).value]
@@ -620,7 +640,9 @@ def prepare_import_product(
     # Image-only uploads need the same evidence extraction as product processing.
     # Keep original assets here; this entry does not generate a white main image.
     if paths and not text.strip() and not draft.title.value and not draft.form_data:
-        from app.product_processing import ProductExtraction, build_draft, extract_product, image_asset
+        from app.product_processing import (
+            ProductExtraction, _verify_extraction_title, build_draft, extract_product, image_asset,
+        )
 
         cache_path = destination / "image-extraction.json"
         fingerprint = _digest({"version": PREPARATION_VERSION, "template": template_key,
@@ -639,6 +661,11 @@ def prepare_import_product(
             extraction = extract_product(paths, config, cancel_check=cancel_check, template_key=template_key)
             save_json(cache_path, {"fingerprint": fingerprint, "extraction": extraction})
         facts = ProductExtraction.model_validate(extraction["facts"])
+        verified = _verify_extraction_title(facts, paths)
+        if verified is not facts:
+            facts = verified
+            extraction["facts"] = facts.model_dump(mode="json")
+            save_json(cache_path, {"fingerprint": fingerprint, "extraction": extraction})
         draft = build_draft(facts, draft=draft, template_key=template_key)
         from PIL import Image, ImageOps
         from app.domain.contracts import AssetRole
