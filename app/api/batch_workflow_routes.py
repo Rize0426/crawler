@@ -47,7 +47,9 @@ def run_batch(batch_id: UUID, payload: BatchRunRequest, db: Db, user_id: User) -
     ).order_by(ProductRecord.created_at, ProductRecord.id).with_for_update().execution_options(populate_existing=True)).all()
     if not records or any(record.status != ProductStatus.READY.value for record in records):
         raise HTTPException(status_code=422, detail="所有商品必须先通过校验并确认")
-    run_issues = validate_products([product_from_record(record) for record in records], batch.template_key)
+    run_issues = validate_products(
+        [product_from_record(record) for record in records], batch.template_key, defer_preparation=True,
+    )
     if any(issue.level.value == "error" for issue in run_issues):
         raise HTTPException(
             status_code=422,
@@ -297,7 +299,7 @@ def validate_batch(batch_id: UUID, db: Db, user_id: User) -> ValidationResponse:
         .execution_options(populate_existing=True)
     ).all()
     drafts = [product_from_record(record) for record in records]
-    issues = validate_products(drafts, batch.template_key)
+    issues = validate_products(drafts, batch.template_key, defer_preparation=True)
     for issue in issues:
         db.add(ValidationIssueRecord(
             batch_id=batch_id,

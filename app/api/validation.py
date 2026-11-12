@@ -16,7 +16,7 @@ def validate_product(product: ProductDraft, template_key: str = "amazon-us-v1") 
         if not preparation_current(product, template_key) or "publication" in saved.get("errors", {}):
             preparation_issues.append(ValidationIssue(
                 level=IssueLevel.ERROR, code="PREPARATION_PUBLICATION_PENDING",
-                message="导入准备文案缺失、不合规或已过期，请保存修复或重试文案后再执行",
+                message="发布文案需要更新，确认运行后将后台修复；也可手动重译",
                 product_id=product.id, field="title",
             ))
     if template_key == "miaoshou-crossborder-v1":
@@ -166,6 +166,14 @@ def validate_product(product: ProductDraft, template_key: str = "amazon-us-v1") 
                 level=IssueLevel.ERROR, code="STOCK_FORMAT", message=f"第 {index + 1} 个变体的库存须为 0-99999 的整数",
                 product_id=product.id, spu=product.spu.value, sku=sku_value, field=f"skus.{index}.stock",
             ))
+        for field_name in ("sku_spec_name", "spec_1", "spec_2", "spec_3"):
+            if re.search(r"[\u3400-\u9fff]", str(getattr(sku, field_name).value or "")):
+                issues.append(ValidationIssue(
+                    level=IssueLevel.ERROR, code="SPEC_LANGUAGE",
+                    message=f"第 {index + 1} 个变体的规格名称和值必须转换为英文，例如 color:Caramel Brown",
+                    product_id=product.id, spu=product.spu.value, sku=sku_value,
+                    field=f"skus.{index}.{field_name}",
+                ))
         # 规格2、规格3是可选项：为空时不阻断导出，有值时仍严格校验键值格式。
         for field_name, value, label in (
             ("spec_1", sku.spec_1.value, "规格 1"),
@@ -207,7 +215,9 @@ def validate_product(product: ProductDraft, template_key: str = "amazon-us-v1") 
     return issues
 
 
-def validate_products(products: list[ProductDraft], template_key: str = "amazon-us-v1") -> list[ValidationIssue]:
+def validate_products(
+    products: list[ProductDraft], template_key: str = "amazon-us-v1", *, defer_preparation: bool = False,
+) -> list[ValidationIssue]:
     """校验整批商品，并阻止跨商品 SPU/SKU 冲突进入同一导出表。"""
 
     issues = [
@@ -215,6 +225,22 @@ def validate_products(products: list[ProductDraft], template_key: str = "amazon-
         for product in products
         for issue in validate_product(product, template_key)
     ]
+    if defer_preparation:
+        prepared_ids = {
+            product.id for product in products if isinstance(product.form_data.get("_preparation"), dict)
+        }
+        copy_codes = {
+            "PREPARATION_PUBLICATION_PENDING", "CROSSBORDER_TRANSLATION_FAILED",
+            "CROSSBORDER_COPY_REVIEW", "CROSSBORDER_TITLE_REQUIRED", "TITLE_FORMAT",
+            "LISTING_LANGUAGE", "SPEC_LANGUAGE", "SPEC_FORMAT", "TITLE_TOO_LONG",
+        }
+        for issue in issues:
+            if issue.product_id in prepared_ids and (
+                issue.code in copy_codes
+                or (issue.code == "REQUIRED_FIELD" and issue.field in {"title", "listing.english_title"})
+            ):
+                issue.level = IssueLevel.WARNING
+                issue.message += "（确认运行后在后台修复，生图前仍须通过校验）"
     spu_owners: dict[str, list[ProductDraft]] = {}
     sku_owners: dict[str, list[tuple[ProductDraft, int, str]]] = {}
     for product in products:
@@ -303,12 +329,14 @@ def _validate_douyin_miaoshou(product: ProductDraft) -> list[ValidationIssue]:
         sku_values.add(sku_value)
         if sku.price.value in (None, "") or isinstance(sku.price.value, bool) or float(sku.price.value) < 0:
             issues.append(ValidationIssue(
-                level=IssueLevel.ERROR, code="PRICE_FORMAT", message=f"第 {index + 1} 个 SKU 价格必须为非负数",
+                level=IssueLevel.ERROR, code="REQUIRED_FIELD" if sku.price.value in (None, "") else "PRICE_FORMAT",
+                message=f"第 {index + 1} 个 SKU 价格不能为空" if sku.price.value in (None, "") else f"第 {index + 1} 个 SKU 价格必须为非负数",
                 product_id=product.id, spu=str(product.spu.value or ""), sku=sku_value, field=f"{prefix}.price",
             ))
         if sku.stock.value in (None, "") or isinstance(sku.stock.value, bool) or int(sku.stock.value) != sku.stock.value or int(sku.stock.value) < 0:
             issues.append(ValidationIssue(
-                level=IssueLevel.ERROR, code="STOCK_FORMAT", message=f"第 {index + 1} 个 SKU 库存必须为非负整数",
+                level=IssueLevel.ERROR, code="REQUIRED_FIELD" if sku.stock.value in (None, "") else "STOCK_FORMAT",
+                message=f"第 {index + 1} 个 SKU 库存不能为空" if sku.stock.value in (None, "") else f"第 {index + 1} 个 SKU 库存必须为非负整数",
                 product_id=product.id, spu=str(product.spu.value or ""), sku=sku_value, field=f"{prefix}.stock",
             ))
         specs = [str(getattr(sku, name).value or "").strip() for name in ("spec_1", "spec_2", "spec_3")]

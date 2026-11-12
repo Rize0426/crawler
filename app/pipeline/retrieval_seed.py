@@ -302,11 +302,11 @@ def resolve_retrieval_seed(
     fingerprint = _fingerprint(context, route)
     draft = _load_draft(getattr(context, "product_draft_path", None))
     if draft and "_preparation" in draft.form_data:
-        from app.product_preparation import preparation_current
+        from app.product_preparation import preparation_block_current
 
         saved = draft.form_data["_preparation"]
         value = (saved.get("retrieval") or {}).get(route.language.value) or {}
-        if (not preparation_current(draft, context.template_key)
+        if (not preparation_block_current(draft, f"retrieval.{route.language.value}", context.template_key)
                 or not all(_usable(value.get(key), route.language) for key in ("title", "core_phrase", "search_terms"))):
             raise RetrievalSeedError("导入准备的检索字段缺失或已过期，请在商品中修复；本次不重复调用翻译模型")
         resolved = {**value, "status": "resolved", "input_fingerprint": fingerprint,

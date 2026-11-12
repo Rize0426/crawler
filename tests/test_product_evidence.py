@@ -124,10 +124,11 @@ def test_one_refinement_pass_preserves_unrequested_fields_and_original_indices()
         assert len(result["diagnostics"]["requests"]) == 2
         assert "局部精读" in messages[0]
         content = request.call_args.kwargs["payload"]["input"][0]["content"]
-        assert len([item for item in content if item["type"] == "input_image"]) == 3
-        assert "width=1000px, height=6000px" in content[2]["text"]
-        assert "ORIGINAL image_index" in content[4]["text"]
-        assert '"image_index":0' in content[5]["text"]
+        assert len([item for item in content if item["type"] == "input_image"]) == 2
+        texts = [item["text"] for item in content if item["type"] == "input_text"]
+        assert any("width=1000px, height=6000px" in text for text in texts)
+        assert any("CROP REFINEMENT PASS" in text and "ORIGINAL image_index" in text for text in texts)
+        assert any(text.startswith("Crop mapping:") and '"image_index":0' in text for text in texts)
 
 
 def test_refinement_outage_keeps_first_pass_as_pending_and_does_not_retry():

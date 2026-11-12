@@ -186,24 +186,34 @@ def _save_product_patch(
             draft.form_data[name] = record.draft["form_data"][name]
     try:
         draft.refresh_processing_price()
-        if "_preparation" in draft.form_data:
+        from app.domain.main_image import normalize_primary_sku_color
+
+        template_key = _owned_batch(db, record.batch_id, user_id).template_key
+        normalize_primary_sku_color(draft, template_key)
+        if not force_translation and "_preparation" not in draft.form_data and template_key == "miaoshou-crossborder-v1":
+            from app.export.crossborder import copy_fields, publication_issues
+
+            previous = ProductDraft.model_validate(record.draft)
+            if copy_fields(previous) != copy_fields(draft) or publication_issues(draft):
+                draft.form_data["_preparation"] = {
+                    "status": "needs_review", "errors": {"publication": ["等待确认运行后更新文案"]},
+                    "refresh_pending": True,
+                }
+        if force_translation and "_preparation" in draft.form_data:
             from app.config import load_dotenv
             from app.paths import ROOT
-            from app.product_preparation import preparation_current, preparation_signature, refresh_prepared_content
+            from app.product_preparation import preparation_signature, refresh_prepared_content
             from app.http_client import HttpRequestError
 
-            template_key = _owned_batch(db, record.batch_id, user_id).template_key
             saved = draft.form_data["_preparation"]
             signature = preparation_signature(draft)
-            if force_translation or (not preparation_current(draft, template_key)
-                                     and saved.get("attempted_signature") != signature):
-                try:
-                    refresh_prepared_content(draft, load_dotenv(ROOT / ".env"),
-                                             template_key=template_key, force=force_translation)
-                except (HttpRequestError, ValueError) as error:
-                    saved.update(status="needs_review", attempted_signature=signature,
-                                 repair_error=str(error)[:500])
-        elif draft.form_data.get("publication_template") == "miaoshou-crossborder-v1":
+            try:
+                refresh_prepared_content(draft, load_dotenv(ROOT / ".env"),
+                                         template_key=template_key, force=True)
+            except (HttpRequestError, ValueError) as error:
+                saved.update(status="needs_review", attempted_signature=signature,
+                             repair_error=str(error)[:500])
+        elif force_translation and draft.form_data.get("publication_template") == "miaoshou-crossborder-v1":
             from app.config import load_dotenv
             from app.export.crossborder import adapt_crossborder_copy
             from app.paths import ROOT
@@ -217,6 +227,13 @@ def _save_product_patch(
 
             draft, audit = adapt_listing_for_template(draft, "amazon-us-v1", load_dotenv(ROOT / ".env"))
             draft.form_data["_publication_copy_audit"] = audit
+        elif "_preparation" in draft.form_data:
+            from app.product_preparation import preparation_current
+
+            saved = draft.form_data["_preparation"]
+            saved["refresh_pending"] = (
+                not preparation_current(draft) or "publication" in saved.get("errors", {})
+            )
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     draft.id = record.id
@@ -279,8 +296,8 @@ def confirm_product(product_id: UUID, db: Db, user_id: User) -> ProductDraft:
         ).all()
     ]
     issues = [
-        issue for issue in validate_products(batch_drafts, batch.template_key)
-        if issue.product_id == draft.id
+        issue for issue in validate_products(batch_drafts, batch.template_key, defer_preparation=True)
+        if issue.product_id == draft.id and issue.level.value == "error"
     ]
     if issues:
         raise HTTPException(status_code=422, detail=[issue.model_dump(mode="json") for issue in issues])

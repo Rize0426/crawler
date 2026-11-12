@@ -54,7 +54,7 @@ def test_printed_palette_preserves_shades_and_never_adds_visual_aliases():
     assert facts.dominant_color == "霁蓝"
     draft = build_draft(facts)
     assert draft.component_colors == facts.component_colors
-    assert draft.skus[0].spec_1.value == "霁蓝"
+    assert draft.skus[0].spec_1.value == "橘黄"
     assert facts.colors[3].parts == ["底座", "笔"]
     assert len(facts.colors) == 6  # Audit retains excluded observations.
 

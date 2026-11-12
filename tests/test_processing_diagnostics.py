@@ -23,6 +23,70 @@ def events(path):
 
 
 class ProcessingDiagnosticsTests(TestCase):
+    def test_complete_json_can_have_prose_or_fences_without_another_request(self):
+        for wrapper in ("Here is the result:\n{}\nDone.", "```JSON\n{}\n```"):
+            with self.subTest(wrapper=wrapper):
+                raw = wrapper.format(json.dumps(semantic_extraction(), ensure_ascii=False))
+                facts = _validated_extraction({"output_text": raw}, 1)
+                self.assertEqual(facts.product_name, semantic_extraction()["product_name"])
+
+    def test_malformed_json_is_saved_but_never_repaired_by_guessing(self):
+        with TemporaryDirectory() as directory:
+            trace = Path(directory) / "trace.jsonl"
+            raw = '{"product_name":"private-product",'
+            with diagnostic_context(trace_path=trace), self.assertRaisesRegex(ValueError, "EXTRACTION_JSON_INVALID"):
+                _validated_extraction({"id": "invalid-json", "output_text": raw}, 1)
+            record = events(trace)[-1]
+            self.assertEqual(record["reason"], "invalid_json")
+            self.assertNotIn("private-product", trace.read_text())
+            artifact = json.loads((trace.parent / record["failure_artifact"]).read_text(encoding="utf-8"))
+            self.assertEqual(artifact["raw_output_text"], raw)
+            self.assertGreater(artifact["errors"][0]["column"], 0)
+
+    def test_truncated_json_has_a_specific_user_error(self):
+        with self.assertRaisesRegex(ValueError, "输出被截断"):
+            _validated_extraction({"choices": [{"finish_reason": "length",
+                "message": {"content": '{"same_product":'}}]}, 1)
+
+    def test_evidence_aliases_do_not_weaken_required_evidence(self):
+        for kind, printed in (("OCR", True), ("text", True), ("image", False), ("visual_observation", False)):
+            with self.subTest(kind=kind):
+                raw = semantic_extraction()
+                evidence = raw["features"][0]["evidence"][0]
+                evidence["kind"] = kind
+                evidence["text"] = "底座包含骨头造型按键" if printed else ""
+                facts = _validated_extraction({"output_text": json.dumps(raw)}, 1)
+                self.assertEqual(facts.features[0].evidence[0].kind, "printed" if printed else "visual")
+                evidence["text" if printed else "observation"] = ""
+                with self.assertRaises(ValueError):
+                    _validated_extraction({"output_text": json.dumps(raw)}, 1)
+
+    def test_json_mode_compatibility_fallback_is_narrow(self):
+        config = {"PRODUCT_AI_BASE_URL": "https://product.invalid/v1/chat/completions",
+                  "PRODUCT_AI_API_KEY": "test", "PRODUCT_AI_API_STYLE": "chat_completions"}
+        for message, status, fallback in (
+            ("Unsupported response_format json_object", 400, True),
+            ("unsupported text.format json_object", 422, True),
+            ("invalid model", 400, False), ("Unauthorized response_format", 401, False),
+        ):
+            with self.subTest(message=message), TemporaryDirectory() as directory:
+                path = Path(directory) / "source.jpg"
+                Image.new("RGB", (32, 32), "white").save(path)
+                with patch("app.product_processing.vision_request_slot"), patch(
+                    "app.product_processing.http_json",
+                    side_effect=[HttpRequestError(message, status_code=status),
+                                 {"output_text": json.dumps(semantic_extraction())}],
+                ) as request:
+                    if fallback:
+                        extract_product([path], config)
+                        self.assertEqual(request.call_count, 2)
+                        self.assertIn("response_format", request.call_args_list[0].kwargs["payload"])
+                        self.assertNotIn("response_format", request.call_args_list[1].kwargs["payload"])
+                    else:
+                        with self.assertRaises(ValueError):
+                            extract_product([path], config)
+                        request.assert_called_once()
+
     def test_recognition_schema_diagnostics_preserve_field_paths_without_response_content(self):
         with TemporaryDirectory() as directory:
             trace = Path(directory) / "trace.jsonl"

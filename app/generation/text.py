@@ -15,8 +15,8 @@ from app.domain.contracts import ImageTextLanguage
 
 _PACKAGE_DIMENSION_PATTERN = re.compile(
     r"(?:package|packaging|shipping|carton|包装|包裹|外箱|运输)"
-    r".{0,24}(?:dimensions?|size|length|width|height|尺寸|长度|宽度|高度)",
-    re.I | re.S,
+    r"[^\r\n.!?。！？]{0,24}(?:dimensions?|size|length|width|height|尺寸|长度|宽度|高度)",
+    re.I,
 )
 _COLOR_CHOICE_PATTERNS = (
     re.compile(r"(?:choose|select|pick)\s+(?:a\s+)?(?:color|colour|colorway)", re.I),
@@ -78,14 +78,21 @@ def generation_contract_violations(
     copy = _listing_text(listing)
     if _PACKAGE_DIMENSION_PATTERN.search(copy):
         violations.append("文案将商品本体尺寸表述为包装、外箱或运输尺寸")
-    if single_sku_fixed_colors and any(pattern.search(copy) for pattern in _COLOR_CHOICE_PATTERNS):
+    # Explicit absence of options must not be mistaken for an offer of options.
+    choice_copy = re.sub(
+        r"\bno\s+(?:selectable\s+)?colou?r(?:way)?s?\s+options?\b"
+        r"|\bwithout\s+(?:selectable\s+)?colou?r(?:way)?s?\s+options?\b"
+        r"|(?:无|没有|不提供)(?:可选)?(?:颜色|配色)(?:选项)?",
+        "", copy, flags=re.I,
+    )
+    if single_sku_fixed_colors and any(pattern.search(choice_copy) for pattern in _COLOR_CHOICE_PATTERNS):
         violations.append("文案暗示消费者可以选择颜色或配色")
     if single_sku_fixed_colors:
         lowered = copy.casefold()
         missing_colors = [color for color in colors if color.casefold() not in lowered]
         if all(color.isascii() for color in colors) and missing_colors:
             violations.append("文案未完整描述组成色：" + "、".join(missing_colors))
-        if not _FIXED_COLOR_COMBINATION_PATTERN.search(copy):
+        if len(colors) > 1 and not _FIXED_COLOR_COMBINATION_PATTERN.search(copy):
             violations.append("文案未明确说明这些颜色属于同一商品的固定组合")
     return list(dict.fromkeys(violations))
 

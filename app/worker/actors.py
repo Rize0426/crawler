@@ -360,6 +360,11 @@ def _prepare_uploaded_product_impl(db, record: ImportRecord, source: Path, conte
     db.commit()
 
 
+def _import_lock_key(batch_id: UUID, kind: str, content_sha256: str) -> int:
+    scope = f"{batch_id}:{'processing' if kind == 'product_processing' else 'import'}:{content_sha256}"
+    return int.from_bytes(hashlib.sha256(scope.encode()).digest()[:8], byteorder="big", signed=True)
+
+
 @dramatiq.actor(queue_name="imports", max_retries=2, min_backoff=5000)
 def parse_import(import_id: str) -> None:
     """解析上传文件。校验失败只标记当前导入，不影响同批其他文件。"""
@@ -376,7 +381,7 @@ def parse_import(import_id: str) -> None:
         lock_acquired = False
         lock_connection = None
         if db.bind and db.bind.dialect.name == "postgresql":
-            lock_key = int.from_bytes(bytes.fromhex(content_sha256[:16]), byteorder="big", signed=True)
+            lock_key = _import_lock_key(record.batch_id, record.kind, content_sha256)
             # ORM commit 会归还连接池；锁必须固定在独立 Connection 上才能跨完整导入流程。
             lock_connection = db.bind.connect()
             lock_acquired = bool(lock_connection.scalar(
@@ -429,6 +434,11 @@ def parse_import(import_id: str) -> None:
 
             if getattr(record, "kind", "") == "product_processing":
                 _prepare_uploaded_product(db, record, source, content_sha256)
+                db.refresh(record)
+                record.summary = {**(record.summary or {}), "timings": {
+                    **timings, "total_seconds": round(time.monotonic() - started_at, 3),
+                }}
+                db.commit()
                 return
 
             suffix = source.suffix.lower()
@@ -491,10 +501,12 @@ def parse_import(import_id: str) -> None:
 
                 for asset, filename in zip(draft.assets, image_filenames):
                     asset.filename = filename
+                phase_started = time.monotonic()
                 draft, prepared_vision, preparation_audit = prepare_import_product(
                     draft, txt_content_for_vision or draft.listing.raw_text or "", vision_config,
-                    template_key=template_key, destination=source.parent / "prepared",
+                    template_key=template_key, destination=(source if source.is_dir() else source.parent) / "prepared",
                 )
+                timings["preparation_seconds"] = round(time.monotonic() - phase_started, 3)
                 light_model_audit = {"called": False, "reason": "shared_with_preparation",
                                      "preparation": preparation_audit}
             sku_candidates = _draft_sku_candidates(draft)
@@ -719,7 +731,14 @@ def _apply_stage_data(db, product: ProductRecord, stage_name: str, data: dict) -
 
     draft = ProductDraft.model_validate(product.draft)
     changed = False
-    if stage_name == "generate_copy":
+    if stage_name == "collect_candidates" and data.get("prepared_draft"):
+        updated = ProductDraft.model_validate(data["prepared_draft"])
+        if updated.id != draft.id or updated.version != draft.version:
+            raise ValueError("后台文案版本与确认版本不一致")
+        updated.status = draft.status
+        draft = updated
+        changed = True
+    elif stage_name == "generate_copy":
         if "_preparation" in draft.form_data:
             # Prepared publication is already validated; do not rewrite it from a seed rendering.
             return
@@ -1440,6 +1459,7 @@ def run_product(product_id: str, dispatch_token: str | None = None) -> None:
                     template_key=template_key,
                     progress_callback=report_progress if stage_name in {"collect_candidates", "generate_images"} else None,
                     cancel_check=cancellation_requested if stage_name in {"collect_candidates", "generate_images"} else None,
+                    allow_pending_preparation=stage_name == "collect_candidates",
                 )
                 if stage_name == "generate_images" and db.bind and db.bind.dialect.name == "postgresql":
                     _dispatch_image_generation_tasks(db, product, step, attempt_record, context)
@@ -1453,16 +1473,20 @@ def run_product(product_id: str, dispatch_token: str | None = None) -> None:
                     finalize_batch_if_terminal(db, batch_id)
                     db.commit()
                     break
+                if stage_name == "collect_candidates" and result.data.get("prepared_draft"):
+                    _apply_stage_data(db, product, stage_name, result.data)
                 if result.status == StepStatus.FAILED:
                     messages = "; ".join(issue.message for issue in result.issues) or "阶段执行失败"
                     permanent_codes = {
                         "TOP10_INCOMPLETE", "INPUT_FILE_MISSING", "INVALID_IMAGE",
                         "IMAGE_GENERATION_FAILED", "IMAGE_MODEL_UNAVAILABLE", "IMAGE_GENERATION_REQUEST_FAILED",
                         "IMAGE_ENDPOINT_NOT_FOUND",
+                        "PREPARATION_PUBLICATION_PENDING",
                     }
                     error_type = PermanentPipelineError if any(issue.code in permanent_codes for issue in result.issues) else RuntimeError
                     raise error_type(messages)
-                _apply_stage_data(db, product, stage_name, result.data)
+                if stage_name != "collect_candidates" or not result.data.get("prepared_draft"):
+                    _apply_stage_data(db, product, stage_name, result.data)
                 if stage_name == "generate_images":
                     product.stage_snapshot = {
                         **(getattr(product, "stage_snapshot", None) or {}),
@@ -2565,7 +2589,7 @@ def _fail_interrupted_product_imports(db) -> None:
         digest = (record.summary or {}).get("content_sha256")
         if not digest:
             continue
-        lock_key = int.from_bytes(bytes.fromhex(digest[:16]), byteorder="big", signed=True)
+        lock_key = _import_lock_key(record.batch_id, record.kind, digest)
         if not db.scalar(text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": lock_key}):
             continue
         db.refresh(record, with_for_update=True)

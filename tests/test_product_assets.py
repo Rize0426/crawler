@@ -59,7 +59,7 @@ class ProductAssetTests(unittest.TestCase):
             storage_root=self.storage, max_product_images=50,
             max_upload_bytes=1024 * 1024, max_image_pixels=40_000_000,
         )
-        self.batch = SimpleNamespace(id=uuid4(), owner_id="owner", status="draft")
+        self.batch = SimpleNamespace(id=uuid4(), owner_id="owner", status="draft", template_key="amazon-us-v1")
         draft = ProductDraft(batch_id=self.batch.id)
         draft.title.value = "Existing product title"
         self.original_path = self.storage / "import" / "main.png"

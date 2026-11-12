@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import re
+import shutil
 from contextlib import ExitStack
 from io import BytesIO
 from pathlib import Path
@@ -25,7 +26,7 @@ from app.generation.images import generate_product_main_image
 from app.generation.rate_limit import ImageGenerationCancelled
 from app.http_client import HttpRequestError, http_json
 from app.importers.vision import _response_text
-from app.io_utils import save_json
+from app.io_utils import atomic_output_path, save_json
 from app.vision.contracts import VisionRateLimited
 from app.vision.rate_limit import vision_request_slot
 
@@ -166,6 +167,18 @@ class FieldEvidence(ImageRegion):
     observation: str = Field(default="", max_length=600)
     confidence: float = Field(ge=0, le=1, allow_inf_nan=False)
 
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_kind(cls, value: Any) -> Any:
+        if not isinstance(value, dict) or not isinstance(value.get("kind"), str):
+            return value
+        aliases = {
+            "text": "printed", "ocr": "printed", "printed_text": "printed", "source_text": "printed",
+            "visual_observation": "visual", "observation": "visual", "image": "visual", "appearance": "visual",
+        }
+        kind = value["kind"].strip().lower()
+        return {**value, "kind": aliases.get(kind, kind)}
+
     @model_validator(mode="after")
     def require_evidence(self) -> "FieldEvidence":
         if self.kind == "printed" and not self.text.strip():
@@ -196,6 +209,13 @@ class ProductFeature(SupportedFact):
         description="One concise, evidence-supported product detail without introductory or layout narration.",
     )
     priority: int = Field(default=2, ge=1, le=3, description="1 is the most useful distinctive detail.")
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_purpose(cls, value: Any) -> Any:
+        if isinstance(value, dict) and value.get("purpose") in ("detail", "distinctive_detail"):
+            return {**value, "purpose": "distinctive"}
+        return value
 
 
 class ProductColor(BaseModel):
@@ -634,6 +654,33 @@ Schema:
 """
 
 
+def extraction_prompt_schema() -> dict[str, Any]:
+    """Exclude compatibility and derived fields from model output, not validation."""
+    schema = SemanticProductExtraction.model_json_schema(mode="validation")
+    for name in ("action_story", "feature_selection", "function_evidence"):
+        schema["properties"].pop(name, None)
+    definitions = schema.get("$defs", {})
+    referenced: set[str] = set()
+
+    def visit(value: Any) -> None:
+        if isinstance(value, dict):
+            reference = value.get("$ref", "")
+            if reference.startswith("#/$defs/"):
+                name = reference.rsplit("/", 1)[-1]
+                if name not in referenced:
+                    referenced.add(name)
+                    visit(definitions[name])
+            for item in value.values():
+                visit(item)
+        elif isinstance(value, list):
+            for item in value:
+                visit(item)
+
+    visit(schema["properties"])
+    schema["$defs"] = {name: value for name, value in definitions.items() if name in referenced}
+    return schema
+
+
 def _encoded_image(path: Path, bbox=None, *, coordinate_guide=False) -> tuple[dict, int]:
     with Image.open(path) as source:
         image = ImageOps.exif_transpose(source).convert("RGB")
@@ -667,15 +714,56 @@ def _encoded_image(path: Path, bbox=None, *, coordinate_guide=False) -> tuple[di
 
 def _validated_extraction(response: dict, image_count: int) -> SemanticProductExtraction:
     raw_text = _response_text(response)
-    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text.strip())
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text.strip(), flags=re.I)
     try:
         parsed = json.loads(text)
-    except json.JSONDecodeError:
-        diagnostic_event(logger, "recognition_validation_failed", reason="invalid_json", response_id=response.get("id"))
-        raise
+    except json.JSONDecodeError as error:
+        from app.generation.text import extract_json_object
+
+        parsed = extract_json_object(text)
+        if parsed is None:
+            choices = response.get("choices") or []
+            truncated = response.get("status") == "incomplete" or (
+                bool(choices) and isinstance(choices[0], dict) and choices[0].get("finish_reason") == "length"
+            )
+            artifact = save_diagnostic_artifact("recognition-validation-failure", {
+                "response_id": response.get("id"), "extraction_version": EXTRACTION_VERSION,
+                "raw_output_text": raw_text, "reason": "truncated_json" if truncated else "invalid_json",
+                "errors": [{"line": error.lineno, "column": error.colno, "message": error.msg}],
+            })
+            diagnostic_event(
+                logger, "recognition_validation_failed", reason="invalid_json", response_id=response.get("id"),
+                line=error.lineno, column=error.colno, truncated=truncated, failure_artifact=artifact,
+            )
+            reason = "模型输出被截断" if truncated else "模型返回了不合法的 JSON"
+            diagnostic_note = "原始响应已保留供排查" if artifact else "请查看商品处理诊断日志"
+            raise ValueError(
+                f"EXTRACTION_JSON_INVALID: {reason}（第 {error.lineno} 行，第 {error.colno} 列）；"
+                f"未创建不完整商品，请重试解析，{diagnostic_note}"
+            ) from error
     if not isinstance(parsed, dict):
         diagnostic_event(logger, "recognition_validation_failed", reason="expected_object", response_id=response.get("id"))
         raise ValueError("Extraction must be a JSON object")
+    if "extraction_profile" not in parsed:
+        containers = [parsed.get(name) for name in ("extraction", "facts", "preparation")]
+        preparation = parsed.get("preparation")
+        if isinstance(preparation, dict):
+            containers.append(preparation.get("detail_plans"))
+        candidates = [value for value in containers if isinstance(value, dict)
+                      and all(key in value for key in ("extraction_profile", "subject", "dimensions_mm"))]
+        if len(candidates) == 1:
+            wrapped = dict(candidates[0])
+            if all(key in wrapped for key in ("publication", "retrieval", "detail_plans")):
+                wrapped["preparation"] = {key: wrapped.pop(key) for key in ("publication", "retrieval", "detail_plans")}
+            elif "preparation" not in wrapped and isinstance(preparation, dict):
+                wrapped["preparation"] = {key: preparation[key] for key in (
+                    "publication", "retrieval", "detail_plans",
+                ) if key in preparation}
+                if preparation.get("detail_plans") is candidates[0]:
+                    wrapped["preparation"]["detail_plans"] = {
+                        key: candidates[0][key] for key in ("en", "zh-CN") if key in candidates[0]
+                    }
+            parsed = wrapped
     if parsed.get("same_product") is False:
         raise ValueError("MULTIPLE_PRODUCTS: 参考图包含不同商品，请改用每张图一个商品")
     try:
@@ -742,17 +830,22 @@ def extract_product(paths: list[Path], config: dict[str, str], progress=None, ca
     else:
         endpoint = base + suffix
     with diagnostic_phase(logger, "recognition_preprocess", image_count=len(paths)) as preprocess:
-        content = [{"type": "input_text", "text": EXTRACTION_PROMPT + json.dumps(SemanticProductExtraction.model_json_schema())}]
+        content = [{"type": "input_text", "text": EXTRACTION_PROMPT
+                    + json.dumps(extraction_prompt_schema(), separators=(",", ":"))
+                    + "\nReturn ONE complete valid JSON object only, with no prose or Markdown fences. "
+                    "Evidence kind MUST be exactly printed (exact text quote) or visual (observation). "
+                    "Do not output legacy action_story or computed feature_selection/function_evidence. "
+                    "Use short exact quotes, avoid repeating full paragraphs, and keep all evidence lists concise."}]
         if unified_preparation_enabled(config):
             from app.product_preparation import preparation_instructions
 
             content[0]["text"] += preparation_instructions(template_key)
+            content[0]["text"] += (
+                " Extraction facts (extraction_profile, product_name, subject, dimensions_mm, etc.) MUST remain at "
+                "the ROOT. Only publication/retrieval/detail_plans belong inside preparation. Do not wrap all facts in preparation."
+            )
             content[0]["text"] += " Read weight_kg only from printed weight_evidence containing the measured number; otherwise null."
         encoded_bytes = 0
-        for path in paths:
-            item, size = _encoded_image(path)
-            encoded_bytes += size
-            content.append(item)
         for index, path in enumerate(paths):
             with Image.open(path) as source:
                 original = ImageOps.exif_transpose(source)
@@ -760,9 +853,9 @@ def extract_product(paths: list[Path], config: dict[str, str], progress=None, ca
             content.append({
                 "type": "input_text",
                 "text": (
-                    f"Coordinate guide for ORIGINAL image_index={index}, width={width}px, height={height}px. "
+                    f"ORIGINAL image_index={index} with coordinate guide, width={width}px, height={height}px. "
                     f"Convert x_pixels/{width} and y_pixels/{height} separately. This is a guide COPY "
-                    "of that original, not an additional reference. Ignore cyan coordinate labels as product text."
+                    "of that original. Ignore cyan coordinate labels as product text."
                 ),
             })
             guide, size = _encoded_image(path, coordinate_guide=True)
@@ -792,12 +885,25 @@ def extract_product(paths: list[Path], config: dict[str, str], progress=None, ca
                     with ExitStack() as slots:
                         with diagnostic_phase(logger, "recognition_slot_wait"):
                             slots.enter_context(vision_request_slot("product_processing"))
-                        response = http_json(
-                            endpoint, api_key=key,
-                            payload={"model": model, "messages" if style == "chat_completions" else "input":
-                                     [{"role": "user", "content": items}]},
-                            timeout=240, retries=0,
+                        payload = {"model": model, "messages" if style == "chat_completions" else "input":
+                                   [{"role": "user", "content": items}]}
+                        format_key = "response_format" if style == "chat_completions" else "text"
+                        payload[format_key] = (
+                            {"type": "json_object"} if style == "chat_completions"
+                            else {"format": {"type": "json_object"}}
                         )
+                        try:
+                            response = http_json(endpoint, api_key=key, payload=payload, timeout=240, retries=0)
+                        except HttpRequestError as error:
+                            # Compatibility fallback only for an explicitly rejected JSON-mode parameter.
+                            message = str(error).lower()
+                            format_named = "response_format" in message or "text.format" in message or "json_object" in message
+                            rejected = any(word in message for word in ("unsupported", "not supported", "unknown parameter", "unrecognized"))
+                            if error.status_code not in {400, 422} or not format_named or not rejected:
+                                raise
+                            diagnostic_event(logger, "recognition_json_mode_unavailable")
+                            payload = {name: value for name, value in payload.items() if name != format_key}
+                            response = http_json(endpoint, api_key=key, payload=payload, timeout=240, retries=0)
                     audit["response_id"] = response.get("id")
                 if cancel_check and cancel_check():
                     raise ImageGenerationCancelled("商品处理已取消")
@@ -875,6 +981,8 @@ def extract_product(paths: list[Path], config: dict[str, str], progress=None, ca
                     f"{'.'.join(str(part) for part in item['loc'])}: {item['msg']}"
                     for item in error.errors(include_input=False, include_context=False, include_url=False)[:3]
                 )[:700]
+            elif str(error).startswith("EXTRACTION_JSON_INVALID:"):
+                detail = str(error)
             failures.append({"model": model, "error": detail})
     summary = "; ".join(f"{failure['model']}: {failure['error']}" for failure in failures)
     raise ValueError("PRODUCT_EXTRACTION_FAILED: " + summary)
@@ -951,8 +1059,9 @@ def build_draft(
             draft.form_data[field] = value
     sku = draft.skus[0]
     sku.sku = fill(sku.sku, "SKU-" + uuid4().hex[:20].upper())
-    sku.sku_spec_name = fill(sku.sku_spec_name, "颜色")
-    sku.spec_1 = fill(sku.spec_1, ("color:" if amazon else "") + facts.dominant_color.strip())
+    sku.sku_spec_name = fill(sku.sku_spec_name, "Color" if amazon else "颜色")
+    first_color = next((color.strip() for color in facts.component_colors if color.strip()), facts.dominant_color.strip())
+    sku.spec_1 = fill(sku.spec_1, ("color:" if amazon else "") + first_color)
     if not amazon:
         sku.stock = fill(sku.stock, 100)
     if facts.preparation is not None:
@@ -971,6 +1080,72 @@ def image_asset(path: Path, role: AssetRole, position: int = 0) -> InputAsset:
         width=width, height=height, sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
         position=position, origin=PROCESSING_KIND, white_background=role == AssetRole.MAIN,
     )
+
+
+def reuse_clean_main(paths: list[Path], facts: ProductExtraction, output: Path) -> dict[str, Any] | None:
+    """Reuse an existing clean product view only when semantic and pixel checks agree."""
+    if len(paths) != 1 or facts.extraction_profile not in SEMANTIC_PROFILES or not facts.same_product:
+        return None
+    if (len(facts.regions) != 1 or facts.regions[0].role != "product_view"
+            or facts.subject.image_index != 0 or facts.refinement_requests):
+        return None
+    from app.generation.images import _white_background_check
+
+    with Image.open(paths[0]) as source:
+        image = ImageOps.exif_transpose(source).convert("RGB")
+        check = _white_background_check(image)
+        if not check["passed"]:
+            return None
+        image.thumbnail((1500, 1500), Image.Resampling.LANCZOS)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        image.save(output, "JPEG", quality=95)
+    return {"ok": True, "attempts": 0, "provider": "verified_original",
+            "background_check": check, "output": str(output)}
+
+
+def shared_main_cache(folder: Path, paths: list[Path], facts: ProductExtraction,
+                      config: dict[str, str]) -> Path | None:
+    """A main product photograph does not depend on publication language/template."""
+    storage = next((parent.parent for parent in folder.parents if parent.name == "batches"), None)
+    if storage is None or not facts.same_product:
+        return None
+    config = normalize_model_config(config)
+    identity = {
+        "version": "source-main-v1",
+        "source_sha256": hashlib.sha256(paths[facts.subject.image_index].read_bytes()).hexdigest(),
+        "endpoint": config.get("AIHUB_IMAGE_BASE_URL") or config.get("AIHUB_BASE_URL"),
+        "model": config.get("AIHUB_IMAGE_MODEL"), "fallback": config.get("AIHUB_IMAGE_FALLBACK_MODEL"),
+        "quality": config.get("AIHUB_IMAGE_QUALITY"),
+    }
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    return storage / ".derived-cache" / "product-main" / digest
+
+
+def cache_product_main(cache: Path | None, image: Path) -> None:
+    if cache is None:
+        return
+    cache.mkdir(parents=True, exist_ok=True)
+    with atomic_output_path(cache / "main.jpg") as temporary:
+        shutil.copyfile(image, temporary)
+    save_json(cache / "result.json", {"version": "source-main-v1", "ok": True,
+              "sha256": hashlib.sha256(image.read_bytes()).hexdigest()})
+
+
+def restore_product_main(cache: Path | None, output: Path) -> dict[str, Any] | None:
+    if cache is None:
+        return None
+    try:
+        metadata = json.loads((cache / "result.json").read_text(encoding="utf-8"))
+        image = cache / "main.jpg"
+        if metadata.get("ok") is not True or metadata.get("sha256") != hashlib.sha256(image.read_bytes()).hexdigest():
+            return None
+        with Image.open(image) as decoded:
+            decoded.verify()
+        with atomic_output_path(output) as temporary:
+            shutil.copyfile(image, temporary)
+        return {"ok": True, "attempts": 0, "provider": "same_source_cache", "output": str(output)}
+    except (OSError, ValueError, KeyError):
+        return None
 
 
 def prepare_product(
@@ -1018,6 +1193,19 @@ def _prepare_product(
     image_ready = white.is_file() and image_result_path.is_file() and json.loads(
         image_result_path.read_text(encoding="utf-8")
     ).get("ok") is True
+    main_cache = shared_main_cache(folder, paths, facts, config)
+    if not image_ready:
+        reused = restore_product_main(main_cache, white)
+        if reused:
+            save_json(image_result_path, reused)
+            image_ready = True
+            diagnostic_event(logger, "white_main_same_source_reused")
+    if not image_ready:
+        reused = reuse_clean_main(paths, facts, white)
+        if reused:
+            save_json(image_result_path, reused)
+            image_ready = True
+            diagnostic_event(logger, "white_main_original_reused")
     if not image_ready:
         if progress:
             progress("提取完整主体并生成白底主图")
@@ -1064,6 +1252,7 @@ def _prepare_product(
             raise ValueError(f"PRODUCT_MAIN_FAILED: 白底主图生成失败，已保留识别字段；{code}: {detail}{address}")
     else:
         diagnostic_event(logger, "white_main_cache_hit")
+    cache_product_main(main_cache, white)
     check_cancelled()
     if not draft.assets:
         draft.assets = [image_asset(white, AssetRole.MAIN)] + [
@@ -1110,7 +1299,9 @@ def _prepare_product(
             "facts": list(dict.fromkeys(action_facts)),
         }
     from app.product_preparation import bind_preparation
+    from app.domain.main_image import normalize_primary_sku_color
 
+    normalize_primary_sku_color(draft, template_key)
     bind_preparation(draft)
     save_json(draft_path, draft.model_dump(mode="json"))
     return draft

@@ -93,6 +93,7 @@ def _snapshot_generation_inputs(batch: BatchRecord, draft: ProductDraft) -> None
         product_source=getattr(batch, "product_source", ProductSourceKind.AMAZON.value),
         image_text_language=batch.image_text_language,
         template_key=batch.template_key,
+        **({"allow_pending_preparation": True} if "_preparation" in draft.form_data else {}),
     )
 
 

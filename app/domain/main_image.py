@@ -52,3 +52,37 @@ def fill_import_sku_colors(draft: ProductDraft) -> ProductDraft:
             # 沿用已存草稿的来源标记，后续显式组成色仍可覆盖自动回填。
             draft.component_colors_source = "sku_spec_name"
     return draft
+
+
+def single_sku_color(draft: ProductDraft) -> bool:
+    """Component palettes are not selectable SKU variants."""
+    if len(draft.skus) != 1:
+        return False
+    sku = draft.skus[0]
+    name = str(sku.sku_spec_name.value or "").strip().casefold()
+    spec = str(sku.spec_1.value or "").strip().casefold()
+    return name in {"color", "colour", "颜色", "颜色分类"} or spec.startswith(("color:", "colour:"))
+
+
+def apply_primary_sku_color(draft: ProductDraft, color: str, template_key: str) -> None:
+    if not color.strip() or not single_sku_color(draft):
+        return
+    target = draft.skus[0].spec_1
+    if target.source == FieldSource.MANUAL or target.confirmed:
+        return
+    value = ("color:" if template_key == "amazon-us-v1" else "") + color.strip()
+    draft.skus[0].spec_1 = target.model_copy(update={"value": value})
+
+
+def normalize_primary_sku_color(draft: ProductDraft, template_key: str) -> None:
+    """Repair an old automatic palette spec locally; manual fields remain authoritative."""
+    if not single_sku_color(draft):
+        return
+    value = str(draft.skus[0].spec_1.value or "").strip()
+    color = draft.component_colors[0] if draft.component_colors else ""
+    if template_key in {"amazon-us-v1", "miaoshou-crossborder-v1"}:
+        if re.search(r"[\u3400-\u9fff]", color) or not color:
+            color = re.split(r"[,，、;/；|]+", value.split(":", 1)[-1])[0].strip()
+        if re.search(r"[\u3400-\u9fff]", color):
+            return
+    apply_primary_sku_color(draft, color, template_key)

@@ -101,6 +101,112 @@ def semantic_extraction():
 
 
 class ProductProcessingTests(TestCase):
+    def test_detail_purpose_alias_still_requires_accepted_feature_evidence(self):
+        raw = semantic_extraction()
+        raw["features"][0]["purpose"] = "detail"
+        facts = ProductExtraction.model_validate(raw)
+        self.assertEqual(facts.features[0].purpose, "distinctive")
+        self.assertTrue(facts.feature_selection[0].selected)
+        raw["features"][0]["evidence"][0]["confidence"] = .2
+        facts = ProductExtraction.model_validate(raw)
+        self.assertFalse(facts.feature_selection[0].selected)
+
+    def test_import_lock_does_not_block_other_batches_or_the_other_entry(self):
+        batch = uuid4()
+        digest = "a" * 64
+        key = actors._import_lock_key(batch, "loose_group", digest)
+        self.assertEqual(key, actors._import_lock_key(batch, "zip", digest))
+        self.assertNotEqual(key, actors._import_lock_key(uuid4(), "loose_group", digest))
+        self.assertNotEqual(key, actors._import_lock_key(batch, "product_processing", digest))
+        self.assertNotEqual(key, actors._import_lock_key(batch, "loose_group", "b" * 64))
+
+    def test_shared_main_cache_reuses_same_source_but_rejects_corruption_and_model_change(self):
+        from app.product_processing import shared_main_cache, cache_product_main, restore_product_main
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.png"
+            Image.new("RGB", (50, 50), "white").save(source)
+            facts = ProductExtraction.model_validate(extraction())
+            config = {"IMAGE_AI_MODEL": "image-primary", "IMAGE_AI_BASE_URL": "https://image.invalid/v1"}
+            cache = shared_main_cache(root / "batches/a/imports/one/prepared", [source], facts, config)
+            same = shared_main_cache(root / "batches/b/imports/two/prepared", [source], facts, config)
+            self.assertEqual(cache, same)
+            changed = shared_main_cache(root / "batches/b/imports/two/prepared", [source], facts,
+                                        {**config, "IMAGE_AI_MODEL": "image-next"})
+            self.assertNotEqual(cache, changed)
+            cache_product_main(cache, source)
+            self.assertEqual(restore_product_main(same, root / "copy.jpg")["attempts"], 0)
+            (cache / "main.jpg").write_bytes(b"broken")
+            self.assertIsNone(restore_product_main(same, root / "copy.jpg"))
+            self.assertIsNone(shared_main_cache(root / "isolated/prepared", [source], facts, config))
+
+    def test_valid_extraction_in_preparation_envelope_keeps_all_fact_validation(self):
+        from app.product_processing import _validated_extraction
+        from tests.test_unified_preparation import bundle
+
+        raw = semantic_extraction()
+        wrapped = {"preparation": {**raw, **bundle()}}
+        response = {"choices": [{"message": {"content": json.dumps(wrapped, ensure_ascii=False)}}]}
+        facts = _validated_extraction(response, 1)
+        self.assertEqual(facts.product_name, "小狗护食员")
+        self.assertIn("publication", facts.preparation)
+        wrapped["preparation"]["subject"]["image_index"] = 5
+        with self.assertRaises(ValueError):
+            _validated_extraction({"choices": [{"message": {"content": json.dumps(wrapped)}}]}, 1)
+
+    def test_prompt_schema_omits_derived_fields_and_unreferenced_legacy_types(self):
+        from app.product_processing import extraction_prompt_schema
+
+        schema = extraction_prompt_schema()
+        self.assertFalse({"action_story", "feature_selection", "function_evidence"} & schema["properties"].keys())
+        self.assertNotIn("ActionStoryBlock", schema["$defs"])
+        self.assertIn("action_sequences", schema["properties"])
+        self.assertIn("FieldEvidence", schema["$defs"])
+
+    def test_facts_misnested_in_detail_plans_require_unique_complete_valid_extraction(self):
+        from app.product_processing import _validated_extraction
+        from tests.test_unified_preparation import bundle
+
+        raw = semantic_extraction()
+        preparation = bundle()
+        preparation["detail_plans"].update(raw)
+        wrapped = {"preparation": preparation}
+
+        def validate():
+            return _validated_extraction({"choices": [{"message": {"content": json.dumps(wrapped)}}]}, 1)
+
+        facts = validate()
+        self.assertEqual(facts.product_name, raw["product_name"])
+        self.assertEqual(set(facts.preparation["detail_plans"]), {"en", "zh-CN"})
+        wrapped["facts"] = raw
+        with self.assertRaises(ValidationError):
+            validate()
+        wrapped.pop("facts")
+        preparation["detail_plans"]["subject"]["image_index"] = 5
+        with self.assertRaises(ValueError):
+            validate()
+        preparation["detail_plans"]["subject"]["image_index"] = 0
+        preparation["detail_plans"].pop("product_name")
+        with self.assertRaises(ValidationError):
+            validate()
+
+    def test_clean_original_reuse_requires_single_view_and_white_background(self):
+        from app.product_processing import reuse_clean_main
+
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "input.png"
+            output = Path(directory) / "white.jpg"
+            Image.new("RGB", (100, 100), "white").save(source)
+            raw = semantic_extraction()
+            raw["regions"] = [raw["regions"][0]]
+            facts = ProductExtraction.model_validate(raw)
+            self.assertEqual(reuse_clean_main([source], facts, output)["attempts"], 0)
+            self.assertTrue(output.is_file())
+            self.assertIsNone(reuse_clean_main([source], ProductExtraction.model_validate(semantic_extraction()), output))
+            Image.new("RGB", (100, 100), "black").save(source)
+            self.assertIsNone(reuse_clean_main([source], facts, output))
+
     def test_processing_subtitle_uses_model_classification_and_preserves_user_values(self):
         for toy_type, subtitle in (
             ("按压互动摆件", "创意按压摆件"), ("旋钮玩具", "创意旋钮玩具"),
@@ -529,10 +635,16 @@ class ProductProcessingTests(TestCase):
         for held in (False, True):
             db = Mock()
             db.bind.dialect.name = "postgresql"
-            record = SimpleNamespace(status="parsing", summary={"content_sha256": "a" * 64})
+            record = SimpleNamespace(
+                batch_id=uuid4(), kind="product_processing", status="parsing",
+                summary={"content_sha256": "a" * 64},
+            )
             db.scalars.return_value.all.return_value = [record]
             db.scalar.return_value = not held
             actors._fail_interrupted_product_imports(db)
+            self.assertEqual(db.scalar.call_args.args[1], {
+                "key": actors._import_lock_key(record.batch_id, record.kind, "a" * 64),
+            })
             self.assertEqual(record.status, "parsing" if held else "failed")
             if not held:
                 self.assertEqual(record.error_code, "PRODUCT_PROCESSING_INTERRUPTED")
@@ -559,7 +671,7 @@ class ProductProcessingTests(TestCase):
         draft = build_draft(facts, template_key="amazon-us-v1")
         self.assertEqual(draft.form_data["product_processing_profile"], "amazon-us-v1")
         self.assertEqual(draft.title.value, facts.product_name)
-        self.assertEqual(draft.skus[0].spec_1.value, "color:" + facts.dominant_color)
+        self.assertEqual(draft.skus[0].spec_1.value, "color:" + facts.component_colors[0])
         self.assertEqual(draft.product_length.value, 75)
         self.assertIn(facts.function, draft.form_data["description_zh"])
         for value in (draft.category_id.value, draft.brand_id.value, draft.weight.value,
@@ -772,7 +884,7 @@ class ProductProcessingTests(TestCase):
             self.assertEqual(draft.product_length.value, 75)
             self.assertEqual(len(draft.skus), 1)
             self.assertEqual(draft.skus[0].sku_spec_name.value, "颜色")
-            self.assertEqual(draft.skus[0].spec_1.value, "焦糖棕")
+            self.assertEqual(draft.skus[0].spec_1.value, "奶油白")
             self.assertEqual(draft.skus[0].stock.value, 100)
             self.assertIn("待打样验证", draft.form_data["attributes"])
 
@@ -866,9 +978,11 @@ class ProductProcessingTests(TestCase):
                         self.assertNotIn("input", payload)
                         content = payload["messages"][0]["content"]
                         self.assertEqual(content[0]["type"], "text")
-                        self.assertEqual(content[1]["type"], "image_url")
-                        self.assertEqual(content[1]["image_url"]["detail"], "high")
-                        self.assertTrue(content[1]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+                        images = [item for item in content if item["type"] == "image_url"]
+                        self.assertEqual(len(images), 1)
+                        self.assertEqual(images[0]["image_url"]["detail"], "high")
+                        self.assertTrue(images[0]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+                        self.assertEqual(payload["response_format"], {"type": "json_object"})
 
     def test_independent_service_rejects_incomplete_or_conflicting_config(self):
         shared = {"AIHUB_IMAGE_BASE_URL": "https://images.invalid/v1", "AIHUB_IMAGE_API_KEY": "image-key"}

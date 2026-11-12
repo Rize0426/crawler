@@ -137,6 +137,7 @@ def context_from_product(
     subject_retry_strategy: bool = False,
     subject_review_reason: str = "",
     image_task_attempt: int = 1,
+    allow_pending_preparation: bool = False,
 ) -> PipelineContext:
     """把数据库商品快照物化为 worker 与生成阶段使用的商品级输入文件。"""
 
@@ -237,6 +238,10 @@ def context_from_product(
         and previous_facts.get("image_text_language") == language.value
         and previous_facts.get("product_source") == source.value
         and previous_facts.get("template_key") == template_key
+        and (previous_facts.get("preparation") or {}).get("signature")
+            == (form_data.get("_preparation") or {}).get("signature")
+        and (previous_facts.get("preparation") or {}).get("current")
+            == (preparation_current(draft, template_key) if "_preparation" in form_data else None)
     )
     amazon_listing_details = template_key == "amazon-us-v1" and not any(
         field in form_data for field in ("attributes", "design_inspiration", "feature_details", "function")
@@ -360,7 +365,7 @@ def context_from_product(
         from app.export.crossborder import publication_description, publication_issues
 
         issues = publication_issues(draft)
-        if issues:
+        if issues and not allow_pending_preparation:
             raise ValueError("跨境英文文案未通过检查：" + "；".join(issue.message for issue in issues))
         description = publication_description(draft)
         english_copy = "\n".join(filter(None, (

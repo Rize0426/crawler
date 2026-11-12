@@ -159,6 +159,121 @@ def validate_input(context: PipelineContext) -> StageResult:
     return _run_stage(context, StepName.VALIDATE_INPUT, handler)
 
 
+def _collect_with_preparation(
+    current: PipelineContext,
+    collect: Callable[[PipelineContext], tuple[dict[str, Any], list[ValidationIssue]]],
+) -> tuple[dict[str, Any], list[ValidationIssue]]:
+    """Run deferred copy work beside collection without sharing the worker DB session."""
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+    from contextvars import copy_context
+    from app.config import external_references_enabled, load_dotenv
+    from app.http_client import HttpRequestError
+    from app.pipeline.context import context_from_product
+    from app.product_preparation import (
+        preparation_block_current, preparation_needs_refresh, preparation_signature, refresh_prepared_content,
+    )
+    from app.product_sources import source_route_for_source
+
+    path = current.product_draft_path
+    if not path or not path.is_file() or current.service_options.offline:
+        return collect(current)
+    draft = ProductDraft.model_validate_json(path.read_text(encoding="utf-8"))
+    if not isinstance(draft.form_data.get("_preparation"), dict):
+        return collect(current)
+    config = load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+    route = source_route_for_source(current.product_source)
+    references_enabled = external_references_enabled(config)
+    checkpoint_path = current.output_dir / "reference-collection-checkpoint.json"
+
+    def collect_once(context: PipelineContext) -> tuple[dict[str, Any], list[ValidationIssue]]:
+        # The collector reads the frozen input, while the other thread owns the mutable draft.
+        collection_draft = ProductDraft.model_validate_json(context.product_draft_path.read_text(encoding="utf-8"))
+        saved = collection_draft.form_data.get("_preparation") or {}
+        fingerprint = hashlib.sha256(json.dumps({
+            "product": str(draft.id), "version": draft.version, "config": current.config_version,
+            "source": route.source.value, "enabled": references_enabled,
+            "retrieval": saved.get("retrieval", {}).get(route.language.value),
+            "dependencies": saved.get("dependencies", {}).get(f"retrieval.{route.language.value}"),
+        }, sort_keys=True).encode()).hexdigest()
+        query_current = preparation_block_current(collection_draft, f"retrieval.{route.language.value}", current.template_key)
+        reusable = query_current or not references_enabled
+        try:
+            checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+            if (reusable and checkpoint.get("fingerprint") == fingerprint
+                    and all(_file_fingerprint(Path(item["path"])) == item for item in checkpoint.get("files", []))):
+                return dict(checkpoint["data"]), []
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        data, issues = collect(context)
+        if reusable and not issues:
+            files = [_file_fingerprint(candidate) for filename in (
+                "es_candidates.json", "es_relevant.json", "browser_audits.json", "ecom_query_audit.json",
+                "relevant_candidates.json", "all_candidates.json", "rejected_candidates.json",
+            ) if (candidate := current.output_dir / filename).is_file()]
+            save_json(checkpoint_path, {"fingerprint": fingerprint, "data": data, "files": files})
+        return data, issues
+
+    if not preparation_needs_refresh(draft, current.template_key):
+        return collect_once(current)
+    query_ready = preparation_block_current(draft, f"retrieval.{route.language.value}", current.template_key)
+    parallel = query_ready or not references_enabled
+    _report_progress(current, {
+        "state": "preparing_copy", "reference_message": (
+            "后台更新文案，同时采集参考商品" if parallel else "先更新已过期检索词，再采集参考商品"
+        ),
+    })
+
+    def refresh() -> None:
+        try:
+            refresh_prepared_content(draft, config, template_key=current.template_key,
+                                     ensure_publication=True)
+        except (HttpRequestError, ValueError) as error:
+            draft.form_data["_preparation"].update(
+                status="needs_review", attempted_signature=preparation_signature(draft),
+                repair_error=str(error)[:500],
+            )
+
+    def updated_context() -> PipelineContext:
+        return context_from_product(
+            draft, current.output_dir, config_version=current.config_version,
+            product_source=current.product_source, image_text_language=current.image_text_language,
+            template_key=current.template_key, options=current.service_options,
+            progress_callback=current.progress_callback, cancel_check=current.cancel_check,
+            allow_pending_preparation=True,
+        )
+
+    if parallel:
+        # Only the main thread reports progress, since its callback owns a SQLAlchemy session.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(copy_context().run, refresh)
+            data, issues = collect_once(current)
+            while True:
+                try:
+                    future.result(timeout=10)
+                    break
+                except FutureTimeout:
+                    if future.done():
+                        future.result()
+                        break
+                    _report_progress(current, {
+                        "state": "preparing_copy", "reference_message": "参考采集已完成，正在更新发布文案",
+                    })
+        updated_context()
+    else:
+        refresh()
+        data, issues = collect_once(updated_context())
+    data["prepared_draft"] = draft.model_dump(mode="json")
+    if preparation_needs_refresh(draft, current.template_key):
+        saved = draft.form_data["_preparation"]
+        reason = saved.get("repair_error") or str(saved.get("errors", {}).get("publication", "文案未通过校验"))
+        issues.append(ValidationIssue(
+            level=IssueLevel.ERROR, code="PREPARATION_PUBLICATION_PENDING",
+            message=f"后台文案更新失败，已保留草稿及参考采集结果：{reason}",
+            product_id=draft.id, field="title",
+        ))
+    return data, issues
+
+
 def collect_candidates(context: PipelineContext) -> StageResult:
     """执行 Elasticsearch 采集，并在不足时调用既有浏览器回退。"""
 
@@ -400,7 +515,10 @@ def collect_candidates(context: PipelineContext) -> StageResult:
             "combined_count": len(combined),
         }, issues
 
-    return _run_stage(context, StepName.COLLECT_CANDIDATES, handler)
+    return _run_stage(
+        context, StepName.COLLECT_CANDIDATES,
+        lambda current: _collect_with_preparation(current, handler),
+    )
 
 
 def rank_candidates(context: PipelineContext) -> StageResult:
