@@ -94,7 +94,7 @@ class ProcessingDetailReuseTests(TestCase):
         image = root / "main.jpg"
         image.write_bytes(b"verified-main")
         draft.form_data["_processing_detail_image_sha256"] = hashlib.sha256(image.read_bytes()).hexdigest()
-        context = context_from_product(draft, root / "context")
+        context = context_from_product(draft, root / "context", template_key="douyin-miaoshou-v1")
         frozen = json.loads(context.product_facts_path.read_text(encoding="utf-8"))
         self.assertEqual(frozen["detail_facts"], detail_sources_from_fields(draft.form_data))
         return {

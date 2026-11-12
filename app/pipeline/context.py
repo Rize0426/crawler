@@ -14,7 +14,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.domain.contracts import ImageTextLanguage, ProductDraft
 from app.io_utils import atomic_write_text, save_json
-from app.generation.detail_content import detail_sources_from_fields
+from app.generation.detail_content import (
+    AMAZON_DETAIL_SOURCE_VERSION, detail_sources_for_product, detail_sources_from_fields,
+)
 from app.product_sources.contracts import ProductSourceKind
 
 
@@ -228,7 +230,7 @@ def context_from_product(
     dimension_details = source_text("dimension_details")
     from app.product_preparation import preparation_current
 
-    detail_facts = detail_sources_from_fields(form_data)
+    detail_facts = detail_sources_for_product(draft, template_key)
     seed_path = input_dir / "seed_listing.txt"
     facts_path = input_dir / "product_facts.json"
     draft_path = input_dir / "product_draft.json"
@@ -243,19 +245,12 @@ def context_from_product(
         and (previous_facts.get("preparation") or {}).get("current")
             == (preparation_current(draft, template_key) if "_preparation" in form_data else None)
     )
-    amazon_listing_details = template_key == "amazon-us-v1" and not any(
-        field in form_data for field in ("attributes", "design_inspiration", "feature_details", "function")
-    )
+    amazon_listing_details = template_key == "amazon-us-v1"
     if amazon_listing_details:
-        if same_generation_input and previous_facts.get("detail_facts_source") == "amazon-listing-v1":
+        if same_generation_input and previous_facts.get("detail_facts_source") == AMAZON_DETAIL_SOURCE_VERSION:
             detail_facts = previous_facts["detail_facts"]
-        else:
-            english_details = "\n".join(filter(None, (*bullets, str(draft.listing.description.value or ""))))
-            chinese_details = "\n".join(filter(None, (*bullets_zh, description_zh)))
-            listing_details = (english_details or chinese_details) if language == ImageTextLanguage.EN else (chinese_details or english_details)
-            detail_facts = dict.fromkeys(detail_facts, listing_details)
     prepared = form_data.get("_preparation")
-    if isinstance(prepared, dict) and preparation_current(draft, template_key):
+    if not amazon_listing_details and isinstance(prepared, dict) and preparation_current(draft, template_key):
         detail_facts = prepared.get("source_details") or detail_facts
     # 同一确认版本固定生图事实，避免后续文案阶段的 LLM 回写污染本次输入。
     reuse_generation_input = (
@@ -317,11 +312,11 @@ def context_from_product(
             "extraction": form_data["_processing_extraction"],
             "sources": form_data["_processing_detail_sources"],
             "image_sha256": form_data["_processing_detail_image_sha256"],
-        }} if all(form_data.get(key) for key in (
+        }} if not amazon_listing_details and all(form_data.get(key) for key in (
             "_processing_extraction", "_processing_detail_sources", "_processing_detail_image_sha256",
         )) else {}),
         **({"detail_product_copy": detail_product_copy} if template_key == "amazon-us-v1" else {}),
-        **({"detail_facts_source": "amazon-listing-v1"} if amazon_listing_details else {}),
+        **({"detail_facts_source": AMAZON_DETAIL_SOURCE_VERSION} if amazon_listing_details else {}),
         "action_reference": {"policy": "processing-action-03-v1", "sha256": evidence.get("sha256"), "facts": action_facts} if action_images else None,
         "component_colors": draft.component_colors,
         **({

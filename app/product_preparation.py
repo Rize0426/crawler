@@ -11,7 +11,10 @@ from typing import Any
 
 from app.config import product_processing_connection, product_processing_payload
 from app.domain.contracts import FieldSource, ProductDraft, SourceField
-from app.generation.detail_content import DETAIL_SLOTS, detail_sources_from_fields, normalize_content_plan
+from app.generation.detail_content import (
+    AMAZON_ATTRIBUTE_FIELDS, AMAZON_DETAIL_SOURCE_VERSION, DETAIL_SLOTS, amazon_listing_source_fields,
+    detail_sources_for_product, detail_sources_from_fields, discard_amazon_attributes, normalize_content_plan,
+)
 from app.generation.rate_limit import ImageGenerationCancelled, product_image_generation_lock
 from app.generation.text import _response_text, extract_json_object, generation_contract_violations
 from app.http_client import http_json
@@ -22,6 +25,16 @@ PREPARATION_VERSION = "unified-ingestion-v1"
 AMAZON_SKU_COPY_VERSION = "amazon-sku-en-primary-color-v2"
 PRIMARY_COLOR_VERSION = "first-component-v1"
 SKU_COPY_FIELDS = ("sku_spec_name", "spec_1", "spec_2", "spec_3")
+
+
+def _template_key(draft: ProductDraft, template_key: str | None = None) -> str:
+    return template_key or draft.form_data.get("publication_template") or (
+        draft.form_data.get("_preparation") or {}
+    ).get("template_key", "")
+
+
+def _amazon_source_version(template_key: str) -> dict[str, str]:
+    return {"detail_source_version": AMAZON_DETAIL_SOURCE_VERSION} if template_key == "amazon-us-v1" else {}
 
 
 def _digest(value: Any) -> str:
@@ -76,7 +89,7 @@ def _preparation_inputs(draft: ProductDraft) -> dict[str, Any]:
         "fields": {key: draft.form_data.get(key) for key in (
             "attributes", "design_inspiration", "feature_details", "function", "dimension_details",
             "title_zh", "product_name", "product_info", "description_zh",
-        )},
+        ) if _template_key(draft) != "amazon-us-v1" or key not in AMAZON_ATTRIBUTE_FIELDS},
         "dimensions": [draft.product_length.value, draft.product_width.value, draft.product_height.value],
         "weight": draft.weight.value,
         "colors": draft.component_colors,
@@ -92,10 +105,14 @@ def preparation_signature(draft: ProductDraft) -> str:
     return _digest(_preparation_inputs(draft))
 
 
-def _dependency_signatures(draft: ProductDraft) -> dict[str, str]:
+def _dependency_signatures(draft: ProductDraft, template_key: str | None = None) -> dict[str, str]:
+    template_key = _template_key(draft, template_key)
     inputs = _preparation_inputs(draft)
     retrieval = {key: value for key, value in inputs.items() if key not in {"listing", "sku_copy", "images"}}
-    details = {"sources": detail_sources_from_fields(draft.form_data), "images": inputs["images"]}
+    details = {"sources": detail_sources_for_product(draft, template_key), "images": inputs["images"],
+               **_amazon_source_version(template_key)}
+    if template_key == "amazon-us-v1":
+        details["source_fields"] = amazon_listing_source_fields(draft)
     return {"publication": _digest(inputs),
             **{f"retrieval.{language}": _digest(retrieval) for language in ("en", "zh-CN")},
             **{f"detail_plans.{language}": _digest(details) for language in ("en", "zh-CN")}}
@@ -105,6 +122,8 @@ def preparation_current(draft: ProductDraft, template_key: str | None = None) ->
     saved = draft.form_data.get("_preparation")
     return bool(isinstance(saved, dict) and saved.get("version") == PREPARATION_VERSION
                 and (template_key is None or saved.get("template_key") == template_key)
+                and all(saved.get(key) == value for key, value in
+                        _amazon_source_version(_template_key(draft, template_key)).items())
                 and saved.get("signature") == preparation_signature(draft))
 
 
@@ -112,7 +131,9 @@ def preparation_block_current(draft: ProductDraft, block: str, template_key: str
     saved = draft.form_data.get("_preparation") or {}
     return bool(saved.get("version") == PREPARATION_VERSION and saved.get("template_key") == template_key
                 and block not in saved.get("errors", {})
-                and saved.get("dependencies", {}).get(block) == _dependency_signatures(draft).get(block))
+                and (not block.startswith("detail_plans") or all(
+                    saved.get(key) == value for key, value in _amazon_source_version(template_key).items()))
+                and saved.get("dependencies", {}).get(block) == _dependency_signatures(draft, template_key).get(block))
 
 
 def preparation_needs_refresh(draft: ProductDraft, template_key: str) -> bool:
@@ -177,6 +198,36 @@ def preparation_instructions(template_key: str, draft: ProductDraft | None = Non
         if template_key == "amazon-us-v1" else
         "Use only the publication keys shown for this template; do not generate Amazon listing fields. "
     )
+    detail_instruction = (
+        "For Amazon, FIRST finalize publication.bullet_points and publication.description in English, preserving "
+        "all manual/confirmed fields (including intentionally empty ones). THEN plan both detail languages from "
+        "that FINAL actual Listing only, not original Chinese facts or a separate attribute summary. "
+        "Do NOT generate attributes, design_inspiration, feature_details or function summaries in preparation "
+        "or source_fields. Atomic extraction features/functions and their evidence are retained for audit. "
+        "Each item MUST include source_field='listing.bullet_points.N' (N is zero-based, 0-4) or "
+        "'listing.description'. source_quote must exactly occur inside that final field, and source_label "
+        "must be an exact continuous excerpt within source_quote. Never join quotes across fields. "
+        "Select content by meaning across ALL bullets and description, not by bullet position: 02 takes "
+        "visibly evidenced appearance/structure details; 03 takes supported uses, operations or storage. "
+        "English labels equal source_label (at most 6 words/60 characters). Chinese labels are faithful "
+        "translations of source_label (at most 12 characters); retain English quotes for audit. "
+        "No suitable evidence means an empty list; never invent functions to fill a slot. "
+        if template_key == "amazon-us-v1" else
+        "Quotes MUST exactly occur in that slot's ORIGINAL source facts, before publication translation; "
+        "English labels translate the quoted source phrase. source_label MUST itself be an EXACT continuous "
+        "excerpt within source_quote. Chinese labels equal source_label and have at most 12 characters; "
+        "English translations at most 6 words. On extraction, source facts are selected concise feature facts "
+        "with design_inspiration for 02, and accepted action step facts/functions for 03. "
+        "When existing detail_sources are supplied use them verbatim. "
+    )
+    confirmed_listing = {}
+    if template_key == "amazon-us-v1" and draft is not None:
+        confirmed_listing = {
+            **{f"listing.bullet_points.{i}": item.value or "" for i, item in enumerate(draft.listing.bullet_points)
+               if item.source == FieldSource.MANUAL or item.confirmed},
+            **({"listing.description": draft.listing.description.value or ""}
+               if draft.listing.description.source == FieldSource.MANUAL or draft.listing.description.confirmed else {}),
+        }
     return (
         "\nUNIFIED PREPARATION: in the SAME response also return preparation matching this shape: "
         + json.dumps(shape, ensure_ascii=False)
@@ -203,14 +254,12 @@ def preparation_instructions(template_key: str, draft: ProductDraft | None = Non
         "Keep distinguishing subject; do not broaden to unrelated accessories. Return both retrieval languages. "
         "Every populated zh-CN retrieval field must be Chinese, not a copy of the English queries. "
         "For each detail_plans language, provide 0-3 items per slot with label, source_label, source_quote, kind, "
-        "visible_in_input, visual_evidence. Quotes MUST exactly occur in that slot's ORIGINAL source facts, "
-        "before publication translation; English labels translate the quoted source phrase. "
-        "source_label MUST itself be an EXACT continuous excerpt within source_quote. "
-        "Chinese labels equal source_label and have at most 12 characters; English translations at most 6 words. "
-        "02 requires visible_detail and actual visible evidence in the original subject; exclude material inference. "
+        "visible_in_input, visual_evidence. "
+        + detail_instruction
+        + ("Manual/confirmed Listing DATA: " + json.dumps(confirmed_listing, ensure_ascii=False) + ". "
+           if confirmed_listing else "")
+        + "02 requires visible_detail and actual visible evidence in the original subject; exclude material inference. "
         "03 uses usage/operation/storage, preserving negation, restrictions and action order. Empty source means empty list. "
-        "On extraction, source facts are selected concise feature facts with design_inspiration for 02, and the "
-        "accepted action step facts/functions for 03. When existing detail_sources are supplied use them verbatim. "
         "For a single SKU with multiple component colors, the DESCRIPTION must explicitly describe one fixed color combination "
         "and name every component color, with no selectable color options. A single-color product needs no combination claim."
     )
@@ -222,7 +271,8 @@ def _write_field(target: Any, value: str) -> SourceField:
     return SourceField(value=value.strip(), source=FieldSource.LLM, source_file=PREPARATION_VERSION, confirmed=False)
 
 
-def _prepared_plan_payload(value: Any, sources: dict[str, str], language: str) -> Any:
+def _prepared_plan_payload(value: Any, sources: dict[str, str], language: str, *,
+                           listing_sources: bool = False) -> Any:
     """Normalize harmless model aliases; exact evidence and restriction checks still apply."""
     if not isinstance(value, dict) or not isinstance(value.get("slots"), dict):
         return value
@@ -248,9 +298,9 @@ def _prepared_plan_payload(value: Any, sources: dict[str, str], language: str) -
                 item["source_quote"] = quote = quote.rstrip("。.!！?？ \r\n")
             if quote not in sources[slot] or excerpt not in quote:
                 continue
-            if language == "zh-CN" and label in excerpt and len(label) <= 12:
+            if language == "zh-CN" and not listing_sources and label in excerpt and len(label) <= 12:
                 item["source_label"] = excerpt = label
-            elif language == "zh-CN" and len(excerpt) <= 12:
+            elif language == "zh-CN" and not listing_sources and len(excerpt) <= 12:
                 # Prefer the verified exact phrase over a model's shortened paraphrase.
                 item["label"] = excerpt
             # Keep the complete source sentence, including any conditions or negation,
@@ -309,6 +359,10 @@ def apply_prepared_content(draft: ProductDraft, raw: Any, template_key: str, *,
     """Validate blocks independently; preserve successes and expose missing blocks."""
     from app.export.crossborder import COPY_VERSION, copy_fields, copy_problems, publication_issues
     errors: dict[str, Any] = {}
+    amazon = template_key == "amazon-us-v1"
+    if amazon:
+        discard_amazon_attributes(draft)
+        draft.form_data["publication_template"] = template_key
     raw = raw if isinstance(raw, dict) else {}
     publication = raw.get("publication")
     publication = dict(publication) if isinstance(publication, dict) else {}
@@ -489,25 +543,30 @@ def apply_prepared_content(draft: ProductDraft, raw: Any, template_key: str, *,
         except (ValueError, TypeError) as error:
             errors[f"retrieval.{language}"] = str(error)
 
-    sources = original_sources
-    validation_sources = _detail_validation_sources(draft, sources)
+    sources = detail_sources_for_product(draft, template_key) if amazon else original_sources
+    source_fields = amazon_listing_source_fields(draft) if amazon else None
+    validation_sources = sources if amazon else _detail_validation_sources(draft, sources)
     plans = {}
     for language in ("en", "zh-CN"):
         value = _language_block(raw.get("detail_plans"), language)
         try:
             slots, rejected = normalize_content_plan(
-                _prepared_plan_payload(value or {}, validation_sources, language), validation_sources, language)
+                _prepared_plan_payload(value or {}, validation_sources, language, listing_sources=amazon),
+                validation_sources, language, source_fields=source_fields)
             if rejected and not any(slots.values()):
                 raise ValueError(str(rejected)[:600])
             plans[language] = {"mode": "verified_source_excerpts", "slots": slots,
                                "sources": sources, "provider": "product_processing",
+                               **({"source_fields": source_fields,
+                                   "detail_source_version": AMAZON_DETAIL_SOURCE_VERSION} if amazon else {}),
                                **({"evidence_sources": validation_sources} if validation_sources != sources else {}),
                                **({"rejected_items": rejected} if rejected else {})}
         except (ValueError, TypeError) as error:
             errors[f"detail_plans.{language}"] = str(error)
     audit = {"version": PREPARATION_VERSION, "template_key": template_key, "primary_color_version": PRIMARY_COLOR_VERSION,
              "status": "ready" if not errors else "needs_review", "errors": errors, "refresh_pending": False,
-             "retrieval": retrieval, "detail_plans": plans, "source_details": original_sources}
+             "retrieval": retrieval, "detail_plans": plans, "source_details": sources,
+             **_amazon_source_version(template_key)}
     draft.form_data["_preparation"] = audit
     audit["signature"] = preparation_signature(draft)
     audit["dependencies"] = _dependency_signatures(draft)
@@ -525,9 +584,22 @@ def bind_preparation(draft: ProductDraft) -> None:
 
 def prepared_detail_plan(saved: dict[str, Any], sources: dict[str, str], language: str) -> dict[str, Any]:
     value = (saved.get("detail_plans") or {}).get(language) or {}
-    if saved.get("current", True) and value.get("sources") == sources:
+    amazon = saved.get("template_key") == "amazon-us-v1"
+    source_fields = value.get("source_fields") if amazon else None
+    listing_valid = not amazon or (
+        saved.get("detail_source_version") == value.get("detail_source_version") == AMAZON_DETAIL_SOURCE_VERSION
+        and isinstance(source_fields, dict)
+        and all(key == "listing.description" or re.fullmatch(r"listing\.bullet_points\.[0-4]", key)
+                for key in source_fields)
+        and all(isinstance(text, str) for text in source_fields.values())
+        and sources == dict.fromkeys(DETAIL_SLOTS, "\n".join(source_fields[key] for key in sorted(source_fields)))
+    )
+    if saved.get("current", True) and listing_valid and value.get("sources") == sources:
         try:
-            slots, rejected = normalize_content_plan(value, value.get("evidence_sources") or sources, language)
+            slots, rejected = normalize_content_plan(
+                value, sources if amazon else value.get("evidence_sources") or sources,
+                language, source_fields=source_fields,
+            )
             if not rejected:
                 return {**value, "slots": slots}
         except (ValueError, TypeError):
@@ -552,6 +624,7 @@ def prepare_import_product(
 
         cache_path = destination / "image-extraction.json"
         fingerprint = _digest({"version": PREPARATION_VERSION, "template": template_key,
+                               **_amazon_source_version(template_key),
                                "images": [hashlib.sha256(path.read_bytes()).hexdigest() for path in paths],
                                "connection": product_processing_connection(config)[::2]})
         cached = {}
@@ -609,13 +682,17 @@ def prepare_import_product(
         "description": draft.listing.description.value, "search_terms": draft.listing.search_terms.value}
     draft_source["skus"] = [{name: getattr(sku, name).value for name in ("sku_spec_name", "spec_1", "spec_2", "spec_3")} for sku in draft.skus]
     draft_source["component_colors"] = draft.component_colors
+    if template_key == "amazon-us-v1":
+        discard_amazon_attributes(draft)
+        draft.form_data["publication_template"] = template_key
     draft_source["form_data"] = {k: draft.form_data[k] for k in (
         "title_zh", "product_name", "attributes", "design_inspiration", "feature_details",
         "function", "dimension_details", "description_zh", "bullets_zh", "search_terms_zh",
     ) if k in draft.form_data}
-    facts = {"draft": draft_source, "original_text": text, "detail_sources": detail_sources_from_fields(draft.form_data),
+    facts = {"draft": draft_source, "original_text": text, "detail_sources": detail_sources_for_product(draft, template_key),
              "image_files": [asset.filename for asset in assets]}
     fingerprint = _digest({"version": PREPARATION_VERSION, "template": template_key, "facts": facts,
+                           **_amazon_source_version(template_key),
                            "images": [hashlib.sha256(path.read_bytes()).hexdigest() for path in paths],
                            **({"sku_copy_version": AMAZON_SKU_COPY_VERSION} if template_key == "amazon-us-v1" else {}),
                            "endpoint": endpoint, "model": model})
@@ -639,8 +716,9 @@ def prepare_import_product(
             prompt = (
                 "Read this ONE product's structured input, original documents and images once. "
                 "Return JSON with source_fields, fact_evidence, analysis, preparation. "
-                "source_fields may fill only missing product_name/title_zh/attributes/design_inspiration/feature_details/function/"
-                "dimension_details/weight/product_length/product_width/product_height/component_colors. "
+                "source_fields may fill only missing product_name/title_zh/"
+                + ("" if template_key == "amazon-us-v1" else "attributes/design_inspiration/feature_details/function/")
+                + "dimension_details/weight/product_length/product_width/product_height/component_colors. "
                 "Do not generate or modify IDs, SKU codes, price or stock. Numeric facts require an exact quote in "
                 "fact_evidence[field]={quote,image_index}; image_index is zero-based or null for document text. "
                 "Only read printed measurements; do not estimate from appearance. Weight uses kg, dimensions mm. "
@@ -685,6 +763,8 @@ def prepare_import_product(
                 numeric[field] = source.get(field)
         apply_fact_fields(draft, numeric, source_file=PREPARATION_VERSION)
         for field in ("product_name", "title_zh", "attributes", "design_inspiration", "feature_details", "function", "dimension_details"):
+            if template_key == "amazon-us-v1" and field in AMAZON_ATTRIBUTE_FIELDS:
+                continue
             if field not in draft.form_data and isinstance(source.get(field), str) and source[field].strip():
                 draft.form_data[field] = source[field]
         if not draft.title.value and draft.title.source != FieldSource.MANUAL and source.get("title_zh"):
@@ -714,18 +794,24 @@ def refresh_prepared_content(draft: ProductDraft, config: dict[str, str], *, tem
     """Explicit repair or changed dependencies; never re-extract source facts."""
     previous = draft.form_data.get("_preparation") or {}
     current = preparation_current(draft, template_key)
-    dependencies = _dependency_signatures(draft)
+    dependencies = _dependency_signatures(draft, template_key)
     blocks = (list((previous.get("errors") or {}).keys()) or (["publication"] if force else [])) if current else [
         block for block, fingerprint in dependencies.items()
         if (previous.get("dependencies") or {}).get(block) != fingerprint
     ]
     if ensure_publication:
         blocks = list(dict.fromkeys([*blocks, "publication"]))
+    if template_key == "amazon-us-v1" and previous.get("detail_source_version") != AMAZON_DETAIL_SOURCE_VERSION:
+        blocks = list(dict.fromkeys([*blocks, "detail_plans.en", "detail_plans.zh-CN"]))
+    if template_key == "amazon-us-v1" and "publication" in blocks:
+        # Publication may change the exact evidence even when this is a manual retranslation.
+        blocks = list(dict.fromkeys([*blocks, "detail_plans.en", "detail_plans.zh-CN"]))
     if not blocks:
         return {"called": False, "reused": True, "ok": True}
     endpoint, key, model, style = product_processing_connection(config)
     sources = (previous.get("source_details") if not any(block.startswith("detail_plans") for block in blocks) or current else None)
-    sources = sources if sources is not None else detail_sources_from_fields(draft.form_data)
+    sources = (detail_sources_for_product(draft, template_key) if template_key == "amazon-us-v1"
+               else sources if sources is not None else detail_sources_from_fields(draft.form_data))
     facts = {"title": draft.title.value, "name": draft.main_image_title.value,
         "subtitle": draft.main_image_subtitle.value, "material": draft.material.value,
         "attributes": draft.form_data.get("attributes"), "dimension_details": draft.form_data.get("dimension_details"),
@@ -735,6 +821,13 @@ def refresh_prepared_content(draft: ProductDraft, config: dict[str, str], *, tem
         "detail_sources": sources}
     from app.export.crossborder import copy_fields
     facts["current_copy"] = copy_fields(draft)
+    if template_key == "amazon-us-v1":
+        facts.pop("attributes", None)
+        facts["current_copy"] = {
+            "title": draft.listing.english_title.value, "bullet_points": [b.value for b in draft.listing.bullet_points],
+            "description": draft.listing.description.value, "search_terms": draft.listing.search_terms.value,
+            **_amazon_sku_copy(draft),
+        }
     content = [{"type": "input_text", "text": (
         "Repair only these preparation blocks: " + json.dumps(blocks)
         + ". Return {preparation:{...}}. Do not return source_fields or change source facts. "

@@ -654,11 +654,16 @@ Schema:
 """
 
 
-def extraction_prompt_schema() -> dict[str, Any]:
+def extraction_prompt_schema(template_key: str = "douyin-miaoshou-v1") -> dict[str, Any]:
     """Exclude compatibility and derived fields from model output, not validation."""
     schema = SemanticProductExtraction.model_json_schema(mode="validation")
     for name in ("action_story", "feature_selection", "function_evidence"):
         schema["properties"].pop(name, None)
+    if template_key == "amazon-us-v1":
+        for name in ("design_inspiration", "function"):
+            schema["properties"].pop(name, None)
+            if name in schema.get("required", []):
+                schema["required"].remove(name)
     definitions = schema.get("$defs", {})
     referenced: set[str] = set()
 
@@ -712,7 +717,8 @@ def _encoded_image(path: Path, bbox=None, *, coordinate_guide=False) -> tuple[di
     }, buffer.tell()
 
 
-def _validated_extraction(response: dict, image_count: int) -> SemanticProductExtraction:
+def _validated_extraction(response: dict, image_count: int, *,
+                          template_key: str = "douyin-miaoshou-v1") -> SemanticProductExtraction:
     raw_text = _response_text(response)
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text.strip(), flags=re.I)
     try:
@@ -766,6 +772,11 @@ def _validated_extraction(response: dict, image_count: int) -> SemanticProductEx
             parsed = wrapped
     if parsed.get("same_product") is False:
         raise ValueError("MULTIPLE_PRODUCTS: 参考图包含不同商品，请改用每张图一个商品")
+    if template_key == "amazon-us-v1":
+        # Amazon requests atomic evidence, not the legacy model-written summaries.
+        # The semantic validator still derives supported action/function facts locally.
+        parsed["design_inspiration"] = ""
+        parsed["function"] = ""
     try:
         facts = SemanticProductExtraction.model_validate(parsed)
     except ValidationError as error:
@@ -830,8 +841,14 @@ def extract_product(paths: list[Path], config: dict[str, str], progress=None, ca
     else:
         endpoint = base + suffix
     with diagnostic_phase(logger, "recognition_preprocess", image_count=len(paths)) as preprocess:
-        content = [{"type": "input_text", "text": EXTRACTION_PROMPT
-                    + json.dumps(extraction_prompt_schema(), separators=(",", ":"))
+        prompt = EXTRACTION_PROMPT
+        if template_key == "amazon-us-v1":
+            prompt = prompt.replace(
+                "design_inspiration is a brief grounded summary, never an invented backstory.",
+                "Do not generate design_inspiration or other attribute summaries for Amazon.",
+            ).replace("will NOT enter product attributes", "are not selected as distinctive image details")
+        content = [{"type": "input_text", "text": prompt
+                    + json.dumps(extraction_prompt_schema(template_key), separators=(",", ":"))
                     + "\nReturn ONE complete valid JSON object only, with no prose or Markdown fences. "
                     "Evidence kind MUST be exactly printed (exact text quote) or visual (observation). "
                     "Do not output legacy action_story or computed feature_selection/function_evidence. "
@@ -911,7 +928,7 @@ def extract_product(paths: list[Path], config: dict[str, str], progress=None, ca
 
             response = request(content, "recognition_request")
             with diagnostic_phase(logger, "recognition_validate"):
-                facts = _validated_extraction(response, len(paths))
+                facts = _validated_extraction(response, len(paths), template_key=template_key)
             refinements = list(facts.refinement_requests)
             if refinements:
                 if progress:
@@ -932,7 +949,8 @@ def extract_product(paths: list[Path], config: dict[str, str], progress=None, ca
                     item, _ = _encoded_image(paths[region.image_index], region.bbox)
                     refined_content.append(item)
                 try:
-                    refined = _validated_extraction(request(refined_content, "recognition_refinement"), len(paths))
+                    refined = _validated_extraction(request(refined_content, "recognition_refinement"), len(paths),
+                                                    template_key=template_key)
                     # Only requested fields may change; preserve the first pass's subject and other facts.
                     fields = {region.field for region in refinements}
                     mapping = {
@@ -1023,23 +1041,15 @@ def build_draft(
     if facts.weight_kg is not None and measurement_supported(facts.weight_kg, facts.weight_evidence, "weight"):
         draft.weight = fill(draft.weight, facts.weight_kg)
     fill_component_colors(draft, facts.component_colors)
-    inspiration = facts.design_inspiration[:200] if facts.extraction_profile in SEMANTIC_PROFILES else facts.design_inspiration
-    attributes = [f"设计灵感：{inspiration}"]
-    if facts.extraction_profile in SEMANTIC_PROFILES:
-        details = _fact_summary(facts.selected_feature_copy(), limit=300)
-        if details:
-            attributes.append(f"特点细节：{details}")
-    attributes.append(f"功能：{facts.function}")
-    action_reviews = [item.reason for item in facts.review_issues if item.field == "actions"]
-    if action_reviews:
-        attributes.append("需人工确认：" + "；".join(action_reviews))
     defaults = {
         "title_zh": name, "product_name": facts.product_name.strip(), "toy_type": facts.toy_type.strip(),
-        "attributes": "\n".join(attributes),
         "dimension_details": facts.dimension_evidence,
         "product_processing_profile": profile,
     }
     if amazon:
+        from app.generation.detail_content import discard_amazon_attributes
+
+        discard_amazon_attributes(draft)
         # Evidence is source copy, not approved English publication data.
         details = facts.selected_feature_copy() if facts.extraction_profile in SEMANTIC_PROFILES else []
         source_facts = [text for text in [*details, facts.function] if text.strip()]
@@ -1049,11 +1059,24 @@ def build_draft(
             "description_zh": "\n".join(filter(None, [facts.product_name, *source_facts, facts.dimension_evidence])),
             "search_terms_zh": facts.product_name,
         })
+    else:
+        inspiration = facts.design_inspiration[:200] if facts.extraction_profile in SEMANTIC_PROFILES else facts.design_inspiration
+        attributes = [f"设计灵感：{inspiration}"]
+        if facts.extraction_profile in SEMANTIC_PROFILES:
+            details = _fact_summary(facts.selected_feature_copy(), limit=300)
+            if details:
+                attributes.append(f"特点细节：{details}")
+        attributes.append(f"功能：{facts.function}")
+        action_reviews = [item.reason for item in facts.review_issues if item.field == "actions"]
+        if action_reviews:
+            attributes.append("需人工确认：" + "；".join(action_reviews))
+        defaults["attributes"] = "\n".join(attributes)
     if facts.extraction_profile in SEMANTIC_PROFILES:
         defaults["_processing_extraction"] = facts.model_dump(mode="json")
-        from app.generation.detail_content import detail_sources_from_fields
+        if not amazon:
+            from app.generation.detail_content import detail_sources_from_fields
 
-        defaults["_processing_detail_sources"] = detail_sources_from_fields(defaults)
+            defaults["_processing_detail_sources"] = detail_sources_from_fields(defaults)
     for field, value in defaults.items():
         if draft.form_data.get(field) in (None, ""):
             draft.form_data[field] = value
@@ -1183,6 +1206,11 @@ def _prepare_product(
     facts = ProductExtraction.model_validate(extraction["facts"])
     with diagnostic_phase(logger, "draft_build"):
         draft = ProductDraft.model_validate_json(draft_path.read_text(encoding="utf-8")) if draft_path.is_file() else build_draft(facts, template_key=template_key)
+        if template_key == "amazon-us-v1":
+            from app.generation.detail_content import discard_amazon_attributes
+
+            discard_amazon_attributes(draft)
+            draft.form_data["publication_template"] = template_key
         if unified_preparation_enabled(config) and "_preparation" not in draft.form_data:
             from app.product_preparation import apply_prepared_content
 

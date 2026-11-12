@@ -670,6 +670,10 @@ class ProductProcessingTests(TestCase):
         facts = ProductExtraction.model_validate(semantic_extraction())
         draft = build_draft(facts, template_key="amazon-us-v1")
         self.assertEqual(draft.form_data["product_processing_profile"], "amazon-us-v1")
+        for key in ("attributes", "design_inspiration", "feature_details", "function", "_processing_detail_sources"):
+            self.assertNotIn(key, draft.form_data)
+        self.assertTrue(draft.form_data["_processing_extraction"]["features"])
+        self.assertTrue(draft.form_data["_processing_extraction"]["action_sequences"])
         self.assertEqual(draft.title.value, facts.product_name)
         self.assertEqual(draft.skus[0].spec_1.value, "color:" + facts.component_colors[0])
         self.assertEqual(draft.product_length.value, 75)

@@ -189,6 +189,11 @@ def _save_product_patch(
         from app.domain.main_image import normalize_primary_sku_color
 
         template_key = _owned_batch(db, record.batch_id, user_id).template_key
+        if template_key == "amazon-us-v1":
+            from app.generation.detail_content import discard_amazon_attributes
+
+            discard_amazon_attributes(draft)
+            draft.form_data["publication_template"] = template_key
         normalize_primary_sku_color(draft, template_key)
         if not force_translation and "_preparation" not in draft.form_data and template_key == "miaoshou-crossborder-v1":
             from app.export.crossborder import copy_fields, publication_issues

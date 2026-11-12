@@ -22,6 +22,31 @@ from app.vision.rate_limit import vision_request_slot
 CONTENT_PLAN_VERSION = "source-bound-detail-copy-v3"
 DETAIL_SLOTS = ("02_detail_closeup", "03_features_function")
 SOURCE_FIELDS = dict(zip(DETAIL_SLOTS, ("design_details", "function")))
+AMAZON_DETAIL_SOURCE_VERSION = "amazon-listing-v2"
+AMAZON_ATTRIBUTE_FIELDS = ("attributes", "design_inspiration", "feature_details", "function")
+
+
+def amazon_listing_source_fields(draft) -> dict[str, str]:
+    """Only current publication copy can supply Amazon image labels."""
+    return {
+        key: str(value) for key, value in [
+            *[(f"listing.bullet_points.{index}", item.value)
+              for index, item in enumerate(draft.listing.bullet_points)],
+            ("listing.description", draft.listing.description.value),
+        ] if value and str(value).strip()
+    }
+
+
+def detail_sources_for_product(draft, template_key: str) -> dict[str, str]:
+    if template_key == "amazon-us-v1":
+        return dict.fromkeys(DETAIL_SLOTS, "\n".join(amazon_listing_source_fields(draft).values()))
+    return detail_sources_from_fields(draft.form_data)
+
+
+def discard_amazon_attributes(draft) -> None:
+    """Drop obsolete summaries, retaining raw documents and structured evidence."""
+    for key in (*AMAZON_ATTRIBUTE_FIELDS, "_processing_detail_sources"):
+        draft.form_data.pop(key, None)
 
 
 def detail_sources_from_fields(fields: dict[str, Any]) -> dict[str, str]:
@@ -47,6 +72,7 @@ def detail_sources_from_fields(fields: dict[str, Any]) -> dict[str, str]:
 
 def normalize_content_plan(
     payload: dict[str, Any], sources: dict[str, str], language: ImageTextLanguage | str,
+    *, source_fields: dict[str, str] | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
     """Require extractive labels and exact, slot-specific evidence quotes."""
     if not isinstance(payload, dict):
@@ -62,17 +88,26 @@ def normalize_content_plan(
             raise ValueError(f"Detail content plan is missing {slot}")
         accepted = []
         seen: set[str] = set()
-        source = sources.get(slot, "")
         for value in values[:12]:
             try:
                 if not isinstance(value, dict):
                     raise ValueError("Invalid content item")
+                source = sources.get(slot, "")
+                source_field = SOURCE_FIELDS[slot]
                 label = value.get("label")
                 quote = value.get("source_quote")
                 source_label = value.get("source_label", label)
                 if not all(isinstance(item, str) for item in (label, quote, source_label)):
                     raise ValueError("Label and evidence must be strings")
                 label, quote, source_label = label.strip(), quote.strip(), source_label.strip()
+                if source_fields is not None:
+                    source_field = value.get("source_field")
+                    if source_field is None:
+                        matches = [key for key, text in source_fields.items() if quote and quote in text]
+                        source_field = matches[0] if len(matches) == 1 else None
+                    if not isinstance(source_field, str) or source_field not in source_fields:
+                        raise ValueError("Amazon evidence requires a specific current Listing field")
+                    source = source_fields[source_field]
                 if not label or not quote or not source_label or quote not in source or source_label not in quote:
                     raise ValueError("Label must be an exact excerpt of its own source field")
                 if len(quote) > 500 or re.search(r"[\r\n]", label):
@@ -80,7 +115,10 @@ def normalize_content_plan(
                 if ImageTextLanguage(language) == ImageTextLanguage.ZH_CN:
                     if len(label) > 12:
                         raise ValueError("Chinese label exceeds 12 characters")
-                    if label != source_label:
+                    translated_listing = source_fields is not None and not re.search(r"[\u3400-\u9fff]", source_label)
+                    if translated_listing and not re.search(r"[\u3400-\u9fff]", label):
+                        raise ValueError("Chinese Listing labels require a Chinese translation")
+                    if not translated_listing and label != source_label:
                         raise ValueError("Chinese label must retain the selected source phrase")
                 elif re.search(r"[\u3400-\u9fff]", label) or len(label.split()) > 6 or len(label) > 60:
                     raise ValueError("English label must be short English source text")
@@ -109,7 +147,7 @@ def normalize_content_plan(
                 seen.add(label)
                 accepted.append({
                     "label": label, "source_label": source_label,
-                    "source_quote": quote, "source_field": SOURCE_FIELDS[slot],
+                    "source_quote": quote, "source_field": source_field,
                     "source_start": start, "source_end": start + len(quote),
                     "kind": kind, "visible_in_input": value.get("visible_in_input") is True,
                     "visual_evidence": str(value.get("visual_evidence") or "")[:300],

@@ -1068,9 +1068,10 @@ def _describe_prepared_single(path, config, language, *, product_source, product
     template = "amazon-us-v1" if language == ImageTextLanguage.EN else "douyin-miaoshou-v1"
     prompt = _description_prompt(route, language, product_title=product_title, product_name=product_name, product_info=product_info)
     prompt += preparation_instructions(template)
-    prompt += ("\nFor single-image detail plans use these exact source strings when supplied; otherwise use your "
-               "product_info as attributes and use only visibly supported facts: "
-               + json.dumps(detail_sources_from_fields({"attributes": product_info}), ensure_ascii=False))
+    if template != "amazon-us-v1":
+        prompt += ("\nFor single-image detail plans use these exact source strings when supplied; otherwise use your "
+                   "product_info as attributes and use only visibly supported facts: "
+                   + json.dumps(detail_sources_from_fields({"attributes": product_info}), ensure_ascii=False))
     content = [{"type": "input_text", "text": prompt},
                {"type": "input_image", "image_url": data_url(path), "detail": "high"}]
     with vision_request_slot("product_processing"):
@@ -1080,7 +1081,8 @@ def _describe_prepared_single(path, config, language, *, product_source, product
     normalized = _normalize_description(raw, route, image_text_language=language,
         product_title=product_title, product_name=product_name, product_info=product_info)
     draft = ProductDraft()
-    draft.form_data["attributes"] = normalized["product_info"]
+    if template != "amazon-us-v1":
+        draft.form_data["attributes"] = normalized["product_info"]
     audit = apply_prepared_content(draft, raw.get("preparation"), template)
     return {**normalized, "available": True, "provider": "product_processing", "model": model,
         "source": route.source.value, "vision_schema_version": VISION_SCHEMA_VERSION,

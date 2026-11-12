@@ -50,14 +50,20 @@ class DetailContentTests(unittest.TestCase):
             cleared = context_from_product(product, root)
             self.assertFalse(any(json.loads(cleared.product_facts_path.read_text(encoding="utf-8"))["detail_facts"].values()))
 
-    def test_amazon_explicit_detail_fields_do_not_restore_listing_copy(self):
+    def test_amazon_ignores_obsolete_attributes_and_always_uses_current_listing(self):
         from app.domain.contracts import ProductDraft
         from app.pipeline.context import context_from_product
 
-        for fields in ({"attributes": ""}, {"design_inspiration": "", "function": ""}):
+        for fields in ({"attributes": ""}, {"design_inspiration": "Hidden old shell", "function": "Hidden old use"}):
             with self.subTest(fields=fields), tempfile.TemporaryDirectory() as temporary:
                 product = ProductDraft(form_data=fields)
-                product.listing.description.value = "Old listing storage function"
+                product.listing.description.value = "Current listing storage function"
+                product.form_data["description_zh"] = "旧的中文商品描述"
+                context = context_from_product(product, Path(temporary))
+                facts = json.loads(context.product_facts_path.read_text(encoding="utf-8"))
+                self.assertEqual(set(facts["detail_facts"].values()), {"Current listing storage function"})
+                product.version += 1
+                product.listing.description.value = ""
                 context = context_from_product(product, Path(temporary))
                 facts = json.loads(context.product_facts_path.read_text(encoding="utf-8"))
                 self.assertFalse(any(facts["detail_facts"].values()))
