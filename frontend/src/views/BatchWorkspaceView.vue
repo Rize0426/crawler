@@ -1134,7 +1134,9 @@ async function confirmAndRun() {
       ElMessage.error(`存在 ${validation.issues.length} 个阻塞项，请先修正`)
       return
     }
-    for (const product of currentProducts.filter((item) => item.status === 'draft')) await api.confirmProduct(product.id)
+    for (const product of currentProducts.filter((item) => ['draft', 'failed', 'completed_with_blockers'].includes(item.status))) {
+      await api.confirmProduct(product.id)
+    }
     await api.runBatch(batchId.value)
     await batch.refetch()
     await refreshResults()

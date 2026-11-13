@@ -261,9 +261,22 @@ def _collect_with_preparation(
         updated_context()
     else:
         refresh()
-        data, issues = collect_once(updated_context())
+        refreshed = updated_context()
+        if preparation_block_current(draft, f"retrieval.{route.language.value}", current.template_key):
+            data, issues = collect_once(refreshed)
+        else:
+            data, issues = {}, []
     data["prepared_draft"] = draft.model_dump(mode="json")
-    if preparation_needs_refresh(draft, current.template_key):
+    query_block = f"retrieval.{route.language.value}"
+    if references_enabled and not preparation_block_current(draft, query_block, current.template_key):
+        saved = draft.form_data["_preparation"]
+        reason = saved.get("repair_error") or str(saved.get("errors", {}).get(query_block, "检索词未通过校验"))
+        issues.append(ValidationIssue(
+            level=IssueLevel.ERROR, code="PREPARATION_RETRIEVAL_PENDING",
+            message=f"后台检索词更新失败，已保留草稿及原结果：{reason}",
+            product_id=draft.id, field="core_keyword",
+        ))
+    elif preparation_needs_refresh(draft, current.template_key):
         saved = draft.form_data["_preparation"]
         reason = saved.get("repair_error") or str(saved.get("errors", {}).get("publication", "文案未通过校验"))
         issues.append(ValidationIssue(

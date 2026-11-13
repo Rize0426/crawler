@@ -643,6 +643,46 @@ describe('workspace navigation and import monitor', () => {
 })
 
 describe('live result updates', () => {
+  it.each(['failed', 'completed_with_blockers'] as const)('reconfirms a %s product before running the batch again', async (status) => {
+    server.status = 'completed_with_blockers'
+    server.products[0].status = status
+    const ready = product()
+    ready.id = 'product-ready'
+    ready.status = 'ready'
+    server.products.push(ready)
+    await mountPage()
+    vi.mocked(api.validateBatch).mockResolvedValue({
+      valid: true, product_count: 2, sku_count: 2, import_ready_count: 0, issues: [],
+    })
+    vi.mocked(api.confirmProduct).mockImplementation(async (id) => {
+      const current = server.products.find((item) => item.id === id)!
+      current.status = 'ready'
+      return copy(current)
+    })
+    vi.mocked(api.runBatch).mockImplementation(async () => {
+      expect(server.products.every((item) => item.status === 'ready')).toBe(true)
+      return { message: 'Queued' }
+    })
+    await wrapper.find('#workspace-run').trigger('click')
+    await flushPromises()
+    expect(api.confirmProduct).toHaveBeenCalledExactlyOnceWith('product-1')
+    expect(api.runBatch).toHaveBeenCalledExactlyOnceWith('batch-1')
+  })
+
+  it('does not queue a failed product when reconfirmation is rejected', async () => {
+    server.status = 'completed_with_blockers'
+    server.products[0].status = 'failed'
+    await mountPage()
+    vi.mocked(api.validateBatch).mockResolvedValue({
+      valid: true, product_count: 1, sku_count: 1, import_ready_count: 0, issues: [],
+    })
+    vi.mocked(api.confirmProduct).mockRejectedValueOnce(new Error('Validation failed'))
+    await wrapper.find('#workspace-run').trigger('click')
+    await flushPromises()
+    expect(api.confirmProduct).toHaveBeenCalledWith('product-1')
+    expect(api.runBatch).not.toHaveBeenCalled()
+  })
+
   it('starts result polling after confirmation without reloading the page', async () => {
     await mountPage()
     vi.useFakeTimers()

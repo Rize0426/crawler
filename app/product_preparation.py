@@ -143,7 +143,7 @@ def preparation_needs_refresh(draft: ProductDraft, template_key: str) -> bool:
 
     issues = validate_product(draft, template_key)
     return (not preparation_current(draft, template_key)
-            or "publication" in draft.form_data["_preparation"].get("errors", {})
+            or bool(draft.form_data["_preparation"].get("errors"))
             or any(issue.code in {
                 "CROSSBORDER_TRANSLATION_FAILED", "CROSSBORDER_COPY_REVIEW", "CROSSBORDER_TITLE_REQUIRED",
                 "TITLE_FORMAT", "TITLE_TOO_LONG", "LISTING_LANGUAGE", "SPEC_LANGUAGE", "SPEC_FORMAT",
@@ -151,7 +151,8 @@ def preparation_needs_refresh(draft: ProductDraft, template_key: str) -> bool:
                 for issue in issues))
 
 
-def preparation_instructions(template_key: str, draft: ProductDraft | None = None) -> str:
+def preparation_instructions(template_key: str, draft: ProductDraft | None = None, *,
+                             blocks: list[str] | None = None) -> str:
     from app.export.crossborder import RISK_PATTERNS, copy_fields
     publication = (copy_fields(draft or ProductDraft()) if template_key == "miaoshou-crossborder-v1" else {
         "title": "", "main_image_title": "", "main_image_subtitle": "",
@@ -192,6 +193,15 @@ def preparation_instructions(template_key: str, draft: ProductDraft | None = Non
                                    "alternate_queries": [], "subtitle_query": ""} for language in ("en", "zh-CN")},
         "detail_plans": {language: {"slots": {slot: [] for slot in DETAIL_SLOTS}} for language in ("en", "zh-CN")},
     }
+    if blocks is not None:
+        requested = {}
+        for block in blocks:
+            group, _, language = block.partition(".")
+            if language:
+                requested.setdefault(group, {})[language] = shape[group][language]
+            else:
+                requested[group] = shape[group]
+        shape = {"preparation": requested}
     platform_instruction = (
         "Amazon needs title (30-150 ASCII characters), up to 5 supported bullet strings, description and search_terms; "
         "never fabricate claims to fill five bullets. "
@@ -229,7 +239,10 @@ def preparation_instructions(template_key: str, draft: ProductDraft | None = Non
                if draft.listing.description.source == FieldSource.MANUAL or draft.listing.description.confirmed else {}),
         }
     return (
-        "\nUNIFIED PREPARATION: in the SAME response also return preparation matching this shape: "
+        ("\nUNIFIED PREPARATION: in the SAME response also return preparation matching this shape: "
+         if blocks is None else
+         "\nPREPARATION REPAIR: return one JSON object matching this shape, including the outer preparation key. "
+         "Return only the requested blocks; do not re-extract source_fields: ")
         + json.dumps(shape, ensure_ascii=False)
         + ". Target publication template: " + template_key
         + ". English publication for amazon-us-v1/miaoshou-crossborder-v1; Chinese for douyin-miaoshou-v1. "
@@ -251,8 +264,9 @@ def preparation_instructions(template_key: str, draft: ProductDraft | None = Non
         "Screen publication claims with these application rules: " + json.dumps(RISK_PATTERNS)
         + ". Retrieval is separate from publication: title, core_phrase (specific whole-product category, 2-5 words in English), "
         "search_terms (at most 6 English words), 0-3 alternate_queries, and a literal custom subtitle_query. "
-        "Keep distinguishing subject; do not broaden to unrelated accessories. Return both retrieval languages. "
-        "Every populated zh-CN retrieval field must be Chinese, not a copy of the English queries. "
+        "Keep distinguishing subject; do not broaden to unrelated accessories. "
+        + ("Return both retrieval languages. " if blocks is None else "Return only the requested retrieval languages. ")
+        + "Every populated zh-CN retrieval field must be Chinese, not a copy of the English queries. "
         "For each detail_plans language, provide 0-3 items per slot with label, source_label, source_quote, kind, "
         "visible_in_input, visual_evidence. "
         + detail_instruction
@@ -822,10 +836,15 @@ def refresh_prepared_content(draft: ProductDraft, config: dict[str, str], *, tem
     previous = draft.form_data.get("_preparation") or {}
     current = preparation_current(draft, template_key)
     dependencies = _dependency_signatures(draft, template_key)
-    blocks = (list((previous.get("errors") or {}).keys()) or (["publication"] if force else [])) if current else [
+    blocks = [] if current else [
         block for block, fingerprint in dependencies.items()
         if (previous.get("dependencies") or {}).get(block) != fingerprint
     ]
+    blocks = list(dict.fromkeys([*blocks, *(block for block in (previous.get("errors") or {}) if block in dependencies)]))
+    if previous.get("version") != PREPARATION_VERSION or previous.get("template_key") != template_key:
+        blocks = list(dependencies)
+    if force and not blocks:
+        blocks = ["publication"]
     if ensure_publication:
         blocks = list(dict.fromkeys([*blocks, "publication"]))
     if template_key == "amazon-us-v1" and previous.get("detail_source_version") != AMAZON_DETAIL_SOURCE_VERSION:
@@ -859,7 +878,7 @@ def refresh_prepared_content(draft: ProductDraft, config: dict[str, str], *, tem
         "Repair only these preparation blocks: " + json.dumps(blocks)
         + ". Return {preparation:{...}}. Do not return source_fields or change source facts. "
         + "Keep all valid existing/manual copy. Errors: " + json.dumps(previous.get("errors", {}), ensure_ascii=False)
-        + preparation_instructions(template_key, draft) + "\nDATA:\n" + json.dumps(facts, ensure_ascii=False))}]
+        + preparation_instructions(template_key, draft, blocks=blocks) + "\nDATA:\n" + json.dumps(facts, ensure_ascii=False))}]
     # Detail visibility must still be grounded in the original, never generated, images.
     if any(block.startswith("detail_plans") for block in blocks):
         from app.product_processing import _encoded_image
@@ -874,6 +893,11 @@ def refresh_prepared_content(draft: ProductDraft, config: dict[str, str], *, tem
                              api_key=key, timeout=240, retries=0)
     parsed = extract_json_object(_response_text(response))
     incoming = parsed.get("preparation") if isinstance(parsed, dict) else None
+    if isinstance(parsed, dict) and "preparation" not in parsed and any(
+        isinstance(parsed.get(group), dict) for group in ("publication", "retrieval", "detail_plans")
+    ):
+        # Some providers omit only the wrapper; all block validators still apply.
+        incoming = parsed
     if not isinstance(incoming, dict):
         raise ValueError("商品准备修复未返回有效 preparation；已保留原结果")
     merged = {"publication": {}, "retrieval": dict(previous.get("retrieval") or {}),
@@ -893,8 +917,8 @@ def refresh_prepared_content(draft: ProductDraft, config: dict[str, str], *, tem
         value = incoming.get(group)
         if not language and isinstance(value, dict):
             merged[group].update(value)
-        elif isinstance(value, dict) and language in value:
-            merged[group][language] = value[language]
+        elif language and isinstance(value := _language_block(value, language), dict):
+            merged[group][language] = value
         else:
             omitted.append(block)
     audit = apply_prepared_content(draft, merged, template_key, source_details=sources)
