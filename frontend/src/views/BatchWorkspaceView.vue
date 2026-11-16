@@ -509,9 +509,15 @@ const titleExtraction = computed(() => localDraft.value?.form_data._processing_e
 const hasTitleReview = computed(() => ['mismatch', 'uncertain', 'unavailable'].includes(
   titleExtraction.value?.title_verification?.status ?? '',
 ))
-const titleReviewPending = computed(() => hasTitleReview.value && Boolean(localDraft.value) && ![
-  localDraft.value!.title, localDraft.value!.main_image_title,
-].every((field) => String(field.value ?? '').trim() && (field.source === 'manual' || field.confirmed)))
+const titleReviewFields = computed(() => {
+  const draft = localDraft.value
+  if (!draft) return []
+  return isAmazonForm.value ? [draft.title] : [draft.title, draft.main_image_title]
+})
+const titleReviewHasValues = computed(() => titleReviewFields.value.length > 0
+  && titleReviewFields.value.every((field) => String(field.value ?? '').trim()))
+const titleReviewPending = computed(() => hasTitleReview.value && Boolean(localDraft.value)
+  && (!titleReviewHasValues.value || !titleReviewFields.value.every((field) => field.source === 'manual' || field.confirmed)))
 const titleSourceAssets = computed(() => {
   const assets = localDraft.value?.assets.filter((asset) => asset.valid) ?? []
   const source = assets.find((asset) => asset.sha256 === titleExtraction.value?.title_verification?.source_sha256)
@@ -1116,7 +1122,7 @@ function issueProductLabel(issue: ValidationIssue) {
 
 function issueGuidance(issue: ValidationIssue) {
   if (issue.code === 'TITLE_SOURCE_REVIEW_REQUIRED') {
-    return '打开“原图名称核对”，对照原图填写商品标题和主标题，再点击“确认以上名称并保存”。'
+    return `打开“原图名称核对”，对照原图填写${isAmazonForm.value ? '商品标题' : '商品标题和主标题'}，再点击“确认以上名称并保存”。`
   }
   if (issue.level !== 'error' && /PREPARATION_|CROSSBORDER_|TITLE_|LISTING_|SPEC_/.test(issue.code)) {
     return '此项不阻止启动。补齐阻塞项后点击“确认并运行”，系统会在后台更新文案；也可先手动更新。生图前仍会严格校验。'
@@ -1176,11 +1182,8 @@ async function locateValidationIssue(issue: ValidationIssue) {
 }
 
 async function confirmReviewedTitles() {
-  const draft = localDraft.value
-  if (!draft || editingLocked.value || !String(draft.title.value ?? '').trim()
-    || !String(draft.main_image_title.value ?? '').trim()) return
-  markManual(draft.title)
-  markManual(draft.main_image_title)
+  if (editingLocked.value || !titleReviewHasValues.value) return
+  titleReviewFields.value.forEach(markManual)
   try {
     await save.mutateAsync()
   } catch (error) {
@@ -1574,7 +1577,7 @@ onBeforeUnmount(() => {
             <section v-if="hasTitleReview" class="form-section title-source-review" data-validation-field="title-review">
               <div class="section-heading"><h2>原图名称核对</h2><el-tag :type="titleReviewPending ? 'warning' : 'success'">{{ titleReviewPending ? '待人工确认' : '已确认' }}</el-tag></div>
               <p>{{ titleReviewPending ? titleExtraction?.title_verification?.reason || '原图文字未通过自动核验，请人工核对名称。' : '名称已人工核对。修改后请保存草稿，再点击确认并运行。' }}</p>
-              <p>请对照原图填写下方两项。文字正确时无需改字，直接点击“确认以上名称并保存”。</p>
+              <p>请对照原图{{ isAmazonForm ? '核对下方商品标题' : '填写下方两项' }}。文字正确时无需改字，直接点击“确认以上名称并保存”。</p>
               <div v-if="titleSourceAssets.length" class="title-source-images">
                 <a v-for="asset in titleSourceAssets" :key="asset.id" :href="`/api/v1/assets/${asset.id}/preview`" target="_blank" rel="noopener noreferrer" :title="`查看原图：${asset.filename}`"><img :src="`/api/v1/assets/${asset.id}/preview`" :alt="`名称核对原图：${asset.filename}`" /></a>
               </div>
@@ -1582,9 +1585,9 @@ onBeforeUnmount(() => {
               <p v-if="titleExtraction?.title_block?.text" class="field-source">识别原文（仅供核对）：{{ titleExtraction.title_block.text }}</p>
               <el-form label-position="top" class="form-grid" :disabled="editingLocked">
                 <el-form-item label="核对商品标题" required><el-input v-model="localDraft.title.value" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.title)" /></el-form-item>
-                <el-form-item label="核对主标题" required><el-input v-model="localDraft.main_image_title.value" @update:model-value="markManual(localDraft.main_image_title)" /></el-form-item>
+                <el-form-item v-if="isMiaoshouForm" label="核对主标题" required><el-input v-model="localDraft.main_image_title.value" @update:model-value="markManual(localDraft.main_image_title)" /></el-form-item>
               </el-form>
-              <el-button type="primary" :loading="save.isPending.value" :disabled="editingLocked || !localDraft.title.value?.trim() || !localDraft.main_image_title.value?.trim()" @click="confirmReviewedTitles">确认以上名称并保存</el-button>
+              <el-button type="primary" :loading="save.isPending.value" :disabled="editingLocked || !titleReviewHasValues" @click="confirmReviewedTitles">确认以上名称并保存</el-button>
             </section>
             <section v-if="isMiaoshouForm" class="form-section">
               <div class="section-heading product-form-heading"><div class="section-title-group"><h2>{{ isCrossborder ? '妙手跨境商品信息' : '妙手商品信息' }}</h2><el-tag effect="plain">{{ isCrossborder ? '22 列模板' : '17 列模板' }}</el-tag></div><el-button v-if="isCrossborder" id="workspace-translate" :icon="RotateCcw" :loading="translationPending" :disabled="editingLocked || save.isPending.value" @click="retranslateCopy">重新翻译</el-button></div>

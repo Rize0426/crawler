@@ -62,17 +62,54 @@ class TitleSourceReviewTests(TestCase):
         self.assertEqual(guard.level.value, "error")
         self.assertIn("publication", draft.form_data["_preparation"]["errors"])
 
-    def test_manual_confirmation_requires_both_visible_name_fields(self):
+    def test_miaoshou_manual_confirmation_requires_both_visible_name_fields(self):
         raw = semantic_extraction()
         raw["title_verification"] = {"status": "uncertain", "reason": "文字待确认"}
-        draft = build_draft(ProductExtraction.model_validate(raw))
-        draft.title = SourceField(value="核实后的名称", source=FieldSource.MANUAL, confirmed=True)
+        for template_key in ("douyin-miaoshou-v1", "miaoshou-crossborder-v1"):
+            with self.subTest(template_key=template_key):
+                draft = build_draft(ProductExtraction.model_validate(raw), template_key=template_key)
+                draft.title = SourceField(value="Verified product title", source=FieldSource.MANUAL, confirmed=True)
+                self.assertTrue(title_review_pending(draft, template_key))
+                for defer_preparation in (False, True):
+                    issues = validate_products([draft], template_key, defer_preparation=defer_preparation)
+                    guard = next(issue for issue in issues if issue.code == "TITLE_SOURCE_REVIEW_REQUIRED")
+                    self.assertEqual(guard.level.value, "error")
+                    self.assertEqual(guard.field, "main_image_title")
+                    self.assertIn("商品标题和主标题", guard.message)
+                draft.main_image_title = draft.title.model_copy(deep=True)
+                self.assertFalse(title_review_pending(draft, template_key))
+                self.assertNotIn("TITLE_SOURCE_REVIEW_REQUIRED", {
+                    issue.code for issue in validate_product(draft, template_key)
+                })
+
+    def test_amazon_title_review_does_not_require_or_change_main_image_title(self):
+        raw = semantic_extraction()
+        raw["title_verification"] = {"status": "uncertain", "reason": "文字待确认"}
+        draft = build_draft(ProductExtraction.model_validate(raw), template_key="amazon-us-v1")
+        draft.title = SourceField(value="Verified product title", source=FieldSource.VISION, confirmed=False)
+        draft.main_image_title = SourceField(value=None, source=FieldSource.VISION, confirmed=False)
+        original_main_title = draft.main_image_title.model_copy(deep=True)
         self.assertTrue(title_review_pending(draft))
-        draft.main_image_title = draft.title.model_copy(deep=True)
+        for defer_preparation in (False, True):
+            with self.subTest(defer_preparation=defer_preparation):
+                issues = validate_products([draft], "amazon-us-v1", defer_preparation=defer_preparation)
+                guard = next(issue for issue in issues if issue.code == "TITLE_SOURCE_REVIEW_REQUIRED")
+                self.assertEqual(guard.level.value, "error")
+                self.assertEqual(guard.field, "title")
+                self.assertNotIn("主标题", guard.message)
+        draft.title = SourceField(value="Verified product title", source=FieldSource.MANUAL, confirmed=True)
         self.assertFalse(title_review_pending(draft))
-        self.assertNotIn("TITLE_SOURCE_REVIEW_REQUIRED", {
-            issue.code for issue in validate_product(draft, "douyin-miaoshou-v1")
-        })
+        self.assertFalse(title_review_pending(draft, "amazon-us-v1"))
+        # The batch template takes precedence over stale draft preparation metadata.
+        draft.form_data["publication_template"] = "douyin-miaoshou-v1"
+        for defer_preparation in (False, True):
+            with self.subTest(defer_preparation=defer_preparation):
+                self.assertNotIn("TITLE_SOURCE_REVIEW_REQUIRED", {
+                    issue.code for issue in validate_products(
+                        [draft], "amazon-us-v1", defer_preparation=defer_preparation,
+                    )
+                })
+        self.assertEqual(draft.main_image_title, original_main_title)
 
     def test_model_cannot_supply_its_own_local_verification(self):
         raw = semantic_extraction()

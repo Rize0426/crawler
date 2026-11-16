@@ -178,6 +178,27 @@ class BatchFormRunTests(unittest.TestCase):
                 else:
                     self.assert_batch_then_product_locked(db)
 
+    def test_patch_rejects_stale_versions_for_every_template_without_mutating_form(self) -> None:
+        for template_key in ("amazon-us-v1", "douyin-miaoshou-v1", "miaoshou-crossborder-v1"):
+            with self.subTest(template_key=template_key):
+                batch, record, draft, db = self.make_state(version=5)
+                batch.template_key = template_key
+                original = json.dumps(record.draft, sort_keys=True)
+                draft.title.value = "Unsaved changes on another computer"
+                with patch.object(product_api, "sync_product_children") as sync, self.assertRaises(HTTPException) as raised:
+                    api_routes.patch_product(
+                        record.id, ProductPatch(version=4, draft=draft), db, "test-user",
+                    )
+                self.assertEqual(raised.exception.status_code, 409)
+                self.assertEqual(raised.exception.detail["code"], "VERSION_CONFLICT")
+                self.assertEqual(raised.exception.detail["server_version"], 5)
+                self.assertEqual(raised.exception.detail["server_draft"], record.draft)
+                self.assertEqual(record.version, 5)
+                self.assertEqual(json.dumps(record.draft, sort_keys=True), original)
+                self.assertFalse(db.committed)
+                self.assert_batch_then_product_locked(db)
+                sync.assert_not_called()
+
     def test_create_product_rejects_active_batch_before_insert(self) -> None:
         batch, _, _, db = self.make_state(batch_status="queued", product_status="queued")
         draft = ProductDraft(batch_id=batch.id)

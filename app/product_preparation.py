@@ -395,7 +395,7 @@ def apply_prepared_content(draft: ProductDraft, raw: Any, template_key: str, *,
     if target_language == "zh-CN":
         from app.importers.title_ocr import title_review_pending
 
-        if title_review_pending(draft):
+        if title_review_pending(draft, template_key):
             # A second field from the same response must not restore a disputed name.
             for name in ("title", "main_image_title"):
                 publication.pop(name, None)
@@ -414,7 +414,7 @@ def apply_prepared_content(draft: ProductDraft, raw: Any, template_key: str, *,
         # Never let an English publication block overwrite Chinese source fields.
         # The same response already owns Chinese retrieval copy for missing names.
         for name in ("title", "main_image_title", "main_image_subtitle"):
-            if name != "main_image_subtitle" and title_review_pending(draft):
+            if name != "main_image_subtitle" and title_review_pending(draft, template_key):
                 continue
             if re.search(r"[\u3400-\u9fff]", str(publication.get(name) or "")):
                 continue

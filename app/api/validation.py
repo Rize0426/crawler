@@ -11,11 +11,12 @@ def validate_product(product: ProductDraft, template_key: str = "amazon-us-v1") 
     preparation_issues = []
     from app.importers.title_ocr import title_review_pending
 
-    if title_review_pending(product):
+    if title_review_pending(product, template_key):
+        review_fields = "商品标题" if template_key == "amazon-us-v1" else "商品标题和主标题"
         preparation_issues.append(ValidationIssue(
             level=IssueLevel.ERROR, code="TITLE_SOURCE_REVIEW_REQUIRED",
-            message="商品名称原图文字核验未通过，请在“原图名称核对”中填写商品标题和主标题，并点击“确认以上名称并保存”",
-            product_id=product.id, field="main_image_title",
+            message=f"商品名称原图文字核验未通过，请在“原图名称核对”中填写{review_fields}，并点击“确认以上名称并保存”",
+            product_id=product.id, field="title" if template_key == "amazon-us-v1" else "main_image_title",
         ))
     saved = product.form_data.get("_preparation")
     if isinstance(saved, dict):

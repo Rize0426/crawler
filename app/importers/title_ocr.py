@@ -96,12 +96,17 @@ def verify_printed_title(path: Path, bbox, selected_text: str) -> dict:
     }
 
 
-def title_review_pending(draft) -> bool:
+def title_review_pending(draft, template_key: str | None = None) -> bool:
     extraction = draft.form_data.get("_processing_extraction")
     verification = extraction.get("title_verification") if isinstance(extraction, dict) else None
     if not isinstance(verification, dict) or verification.get("status") not in TITLE_REVIEW_STATUSES:
         return False
+    preparation = draft.form_data.get("_preparation")
+    template_key = template_key or draft.form_data.get("publication_template") or (
+        preparation.get("template_key") if isinstance(preparation, dict) else None
+    )
+    fields = (draft.title,) if template_key == "amazon-us-v1" else (draft.title, draft.main_image_title)
     return not all(
         field.value and (field.source == "manual" or field.confirmed)
-        for field in (draft.title, draft.main_image_title)
+        for field in fields
     )

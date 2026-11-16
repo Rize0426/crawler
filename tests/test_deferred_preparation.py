@@ -138,6 +138,23 @@ def test_deferred_validation_keeps_business_data_errors_strict():
     strict = validate_products([draft])
     assert any(issue.code == "TITLE_FORMAT" and issue.level == IssueLevel.ERROR for issue in strict)
 
+@pytest.mark.parametrize("template_key", [
+    "amazon-us-v1", "douyin-miaoshou-v1", "miaoshou-crossborder-v1",
+])
+def test_all_templates_defer_publication_updates_but_keep_stock_errors_strict(template_key):
+    from tests.test_web_contracts import BatchFormRunTests
+
+    _, _, draft, _ = BatchFormRunTests().make_state()
+    draft.form_data["_preparation"] = {"status": "needs_review"}
+    draft.skus[0].stock.value = None
+    deferred = validate_products([draft], template_key, defer_preparation=True)
+    assert any(issue.code == "PREPARATION_PUBLICATION_PENDING" and issue.level == IssueLevel.WARNING
+               for issue in deferred)
+    assert any(issue.field == "skus.0.stock" and issue.level == IssueLevel.ERROR for issue in deferred)
+    strict = validate_products([draft], template_key)
+    assert any(issue.code == "PREPARATION_PUBLICATION_PENDING" and issue.level == IssueLevel.ERROR
+               for issue in strict)
+
 
 def test_legacy_crossborder_save_defers_translation(tmp_path):
     from app.api import product_routes

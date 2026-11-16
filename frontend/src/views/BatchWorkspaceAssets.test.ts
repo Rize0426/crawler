@@ -163,8 +163,11 @@ function mockValidation(issues: ValidationIssue[]) {
   })
 }
 
+const validationTemplates = ['amazon-us-v1', 'douyin-miaoshou-v1', 'miaoshou-crossborder-v1']
+
 describe('run validation and conflict recovery', () => {
-  it('opens a blocking checklist outside the import scroller and counts only errors', async () => {
+  it.each(validationTemplates)('opens a blocking checklist outside the import scroller and counts only errors for %s', async (templateKey) => {
+    server.template_key = templateKey
     vi.mocked(api.listImports).mockResolvedValue([importRecord('finished')])
     mockValidation([
       validationIssue(),
@@ -183,7 +186,8 @@ describe('run validation and conflict recovery', () => {
     expect(api.runBatch).not.toHaveBeenCalled()
   })
 
-  it('selects the affected product and highlights the exact field without losing other edits', async () => {
+  it.each(validationTemplates)('selects the affected product and highlights the exact field without losing other edits for %s', async (templateKey) => {
+    server.template_key = templateKey
     const second = product()
     second.id = 'product-2'
     second.spu.value = 'SPU-2'
@@ -192,7 +196,7 @@ describe('run validation and conflict recovery', () => {
     await mountPage()
     await wrapper.find('#workspace-run').trigger('click')
     await flushPromises()
-    await wrapper.find('[data-label="商品标题"] input').setValue('Preserve first edit')
+    await wrapper.find('[data-validation-field="title"] input').setValue('Preserve first edit')
     const scroll = vi.fn()
     const target = wrapper.find<HTMLElement>('[data-validation-field="skus.0.sku"]')
     target.element.scrollIntoView = scroll
@@ -203,10 +207,11 @@ describe('run validation and conflict recovery', () => {
     expect(scroll).toHaveBeenCalledWith({ block: 'center', behavior: 'instant' })
     expect(wrapper.findAll('.run-validation-issue')).toHaveLength(0)
     await wrapper.findAll('.product-item')[0].trigger('click')
-    expect(wrapper.find<HTMLInputElement>('[data-label="商品标题"] input').element.value).toBe('Preserve first edit')
+    expect(wrapper.find<HTMLInputElement>('[data-validation-field="title"] input').element.value).toBe('Preserve first edit')
   })
 
-  it('runs with publication warnings and does not write a clean stale draft', async () => {
+  it.each(validationTemplates)('runs with publication warnings and does not write a clean stale draft for %s', async (templateKey) => {
+    server.template_key = templateKey
     mockValidation([validationIssue({ level: 'warning', code: 'PREPARATION_PUBLICATION_PENDING', field: 'title' })])
     await mountPage()
     server.products[0].version = 5
@@ -219,7 +224,8 @@ describe('run validation and conflict recovery', () => {
     expect(wrapper.find('.run-validation-summary').text()).toContain('没有运行阻塞项')
   })
 
-  it('syncs a remotely started batch without attempting to save or start it twice', async () => {
+  it.each(validationTemplates)('syncs a remotely started batch without attempting to save or start it twice for %s', async (templateKey) => {
+    server.template_key = templateKey
     await mountPage()
     server.status = 'running'
     server.products[0].status = 'collecting'
@@ -231,37 +237,58 @@ describe('run validation and conflict recovery', () => {
     expect(useWorkspaceStore().activeTab).toBe('progress')
   })
 
-  it.each(['amazon-us-v1', 'douyin-miaoshou-v1', 'miaoshou-crossborder-v1'])('provides both name fields and an explicit confirmation for %s', async (templateKey) => {
+  it.each(validationTemplates)('confirms only the name fields used by %s', async (templateKey) => {
     server.template_key = templateKey
+    const amazon = templateKey === 'amazon-us-v1'
     const draft = server.products[0]
     draft.title = { ...field('Current title'), source: 'vision' as ProductDraft['title']['source'], confirmed: false }
-    draft.main_image_title = { ...field('Current main title'), source: 'vision' as ProductDraft['main_image_title']['source'], confirmed: false }
+    draft.main_image_title = { ...field(amazon ? null : 'Current main title'), source: 'vision' as ProductDraft['main_image_title']['source'], confirmed: false }
+    const originalMainTitle = copy(draft.main_image_title)
     draft.form_data._processing_extraction = {
       title_verification: { status: 'uncertain', source_sha256: draft.assets[0].sha256 },
       title_block: { text: 'Original printed title' },
     }
-    mockValidation([validationIssue({ code: 'TITLE_SOURCE_REVIEW_REQUIRED', field: 'main_image_title' })])
+    mockValidation([validationIssue({ code: 'TITLE_SOURCE_REVIEW_REQUIRED', field: amazon ? 'title' : 'main_image_title' })])
     await mountPage()
     await wrapper.find('#workspace-run').trigger('click')
     await flushPromises()
+    if (amazon) expect(wrapper.find('.run-validation-issue').text()).not.toContain('主标题')
     await wrapper.find('.run-validation-issue button').trigger('click')
     await flushPromises()
     expect(wrapper.find('.title-source-review').classes()).toContain('validation-target')
     expect(wrapper.find('[data-label="核对商品标题"] input').exists()).toBe(true)
-    expect(wrapper.find('[data-label="核对主标题"] input').exists()).toBe(true)
+    expect(wrapper.find('[data-label="核对主标题"] input').exists()).toBe(!amazon)
+    if (amazon) expect(wrapper.find('.title-source-review').text()).not.toContain('主标题')
     expect(wrapper.find('.title-source-images a').attributes('href')).toContain('/assets/original/preview')
+    expect(wrapper.find('.title-source-review button').attributes('disabled')).toBeUndefined()
     mockValidation([])
     await wrapper.find('.title-source-review button').trigger('click')
     await flushPromises()
     expect(server.products[0].title).toMatchObject({ value: 'Current title', source: 'manual', confirmed: true })
-    expect(server.products[0].main_image_title).toMatchObject({ value: 'Current main title', source: 'manual', confirmed: true })
+    if (amazon) expect(server.products[0].main_image_title).toEqual(originalMainTitle)
+    else expect(server.products[0].main_image_title).toMatchObject({ value: 'Current main title', source: 'manual', confirmed: true })
+    expect(wrapper.find('.title-source-review').text()).toContain('已确认')
     expect(wrapper.find('.run-validation-summary').exists()).toBe(false)
     expect(api.runBatch).not.toHaveBeenCalled()
   })
 
-  it('preserves local changes on a version conflict and confirms before loading the latest server draft', async () => {
+  it('shows an Amazon title as confirmed when the unused main image title is empty', async () => {
+    server.products[0].main_image_title = { ...field(null), source: 'vision', confirmed: false }
+    server.products[0].form_data._processing_extraction = { title_verification: { status: 'uncertain' } }
+    mockValidation([])
     await mountPage()
-    await wrapper.find('[data-label="商品标题"] input').setValue('Local title')
+    expect(wrapper.find('.title-source-review').text()).toContain('已确认')
+    expect(wrapper.find('[data-label="核对主标题"] input').exists()).toBe(false)
+    await wrapper.find('#workspace-run').trigger('click')
+    await flushPromises()
+    expect(api.runBatch).toHaveBeenCalledWith('batch-1')
+    expect(api.saveProduct).not.toHaveBeenCalled()
+  })
+
+  it.each(validationTemplates)('preserves local changes on a version conflict and confirms before loading the latest server draft for %s', async (templateKey) => {
+    server.template_key = templateKey
+    await mountPage()
+    await wrapper.find('[data-validation-field="title"] input').setValue('Local title')
     server.products[0].title.value = 'Remote title'
     server.products[0].version = 5
     vi.mocked(api.saveProduct).mockRejectedValueOnce(Object.assign(new Error('此商品已在另一台电脑更新'), {
@@ -269,17 +296,17 @@ describe('run validation and conflict recovery', () => {
     }))
     await wrapper.find('#workspace-run').trigger('click')
     await flushPromises()
-    expect(wrapper.find<HTMLInputElement>('[data-label="商品标题"] input').element.value).toBe('Local title')
+    expect(wrapper.find<HTMLInputElement>('[data-validation-field="title"] input').element.value).toBe('Local title')
     expect(wrapper.find('.workspace-conflict').exists()).toBe(true)
     expect(wrapper.find('.editor .workspace-conflict').exists()).toBe(false)
     expect(api.runBatch).not.toHaveBeenCalled()
     confirm.mockRejectedValueOnce('cancel')
     await wrapper.find('.workspace-conflict button').trigger('click')
     await flushPromises()
-    expect(wrapper.find<HTMLInputElement>('[data-label="商品标题"] input').element.value).toBe('Local title')
+    expect(wrapper.find<HTMLInputElement>('[data-validation-field="title"] input').element.value).toBe('Local title')
     await wrapper.find('.workspace-conflict button').trigger('click')
     await flushPromises()
-    expect(wrapper.find<HTMLInputElement>('[data-label="商品标题"] input').element.value).toBe('Remote title')
+    expect(wrapper.find<HTMLInputElement>('[data-validation-field="title"] input').element.value).toBe('Remote title')
     expect(wrapper.find('.workspace-conflict').exists()).toBe(false)
   })
 })
