@@ -48,6 +48,7 @@ export type ProductDraft = Omit<GeneratedProductDraft, 'assets' | 'stage_snapsho
 }
 export type BatchDetail = Omit<components['schemas']['BatchDetail'], 'products'> & BatchSummary & { products: ProductDraft[] }
 export type ValidationResponse = components['schemas']['ValidationResponse']
+export type ValidationIssue = ValidationResponse['issues'][number]
 export type ProductPricing = components['schemas']['ProductPricing']
 export interface ImportRecord {
   id: string
@@ -228,7 +229,15 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const response = await fetch(path, options)
   if (!response.ok) {
     const body = await response.json().catch(() => ({ detail: response.statusText }))
-    const error = new Error(typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail))
+    const detail = body.detail
+    let message = `请求失败（HTTP ${response.status}）`
+    if (typeof detail === 'string') message = detail
+    else if (detail?.code === 'VERSION_CONFLICT') {
+      message = '此商品已在另一台电脑或页面更新，本机修改已保留。请载入服务器版本后核对并重新修改。'
+    } else if (Array.isArray(detail)) {
+      message = detail.slice(0, 3).map((issue) => issue.message || issue.msg || '请求数据校验未通过').join('；')
+    } else if (typeof detail?.message === 'string') message = detail.message
+    const error = new Error(message)
     Object.assign(error, { status: response.status, body })
     throw error
   }

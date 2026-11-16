@@ -4,7 +4,7 @@ import { flushPromises, shallowMount, type VueWrapper } from '@vue/test-utils'
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query'
 import { createPinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
-import { api, type BatchDetail, type GeneratedImageProduct, type ImportRecord, type ProductDraft } from '../api/client'
+import { api, type BatchDetail, type GeneratedImageProduct, type ImportRecord, type ProductDraft, type ValidationIssue } from '../api/client'
 import { useWorkspaceStore } from '../stores/workspace'
 import BatchWorkspaceView from './BatchWorkspaceView.vue'
 
@@ -150,6 +150,138 @@ afterEach(() => {
 
 const importRecord = (id: string, status = 'completed', summary: ImportRecord['summary'] = {}): ImportRecord => ({
   id, status, summary, kind: 'product_processing', filename: `${id}.png`, created_at: '', updated_at: '',
+})
+
+const validationIssue = (overrides: Partial<ValidationIssue> = {}): ValidationIssue => ({
+  code: 'REQUIRED_FIELD', level: 'error', message: '第 1 个变体的库存不能为空',
+  product_id: 'product-1', field: 'skus.0.stock', ...overrides,
+})
+function mockValidation(issues: ValidationIssue[]) {
+  vi.mocked(api.validateBatch).mockResolvedValue({
+    valid: !issues.some(issue => issue.level === 'error'), product_count: server.products.length,
+    sku_count: server.products.length, import_ready_count: 0, issues,
+  })
+}
+
+describe('run validation and conflict recovery', () => {
+  it('opens a blocking checklist outside the import scroller and counts only errors', async () => {
+    vi.mocked(api.listImports).mockResolvedValue([importRecord('finished')])
+    mockValidation([
+      validationIssue(),
+      validationIssue({ level: 'warning', code: 'PREPARATION_PUBLICATION_PENDING', field: 'title', message: '发布文案待更新' }),
+    ])
+    await mountPage()
+    wrapper.find<HTMLElement>('.editor').element.scrollTop = 900
+    await wrapper.find('#workspace-run').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.run-validation-summary').text()).toContain('还有 1 个运行阻塞项')
+    expect(wrapper.find('.run-validation-summary').text()).toContain('1 项运行提醒')
+    expect(wrapper.find('.review-overview .run-validation-summary').exists()).toBe(false)
+    expect(wrapper.findAll('.run-validation-issue')).toHaveLength(2)
+    expect(wrapper.find('.run-validation-issue').text()).toContain('库存不能为空')
+    expect(wrapper.find('.run-validation-issue.is-warning').text()).toContain('此项不阻止启动')
+    expect(api.runBatch).not.toHaveBeenCalled()
+  })
+
+  it('selects the affected product and highlights the exact field without losing other edits', async () => {
+    const second = product()
+    second.id = 'product-2'
+    second.spu.value = 'SPU-2'
+    server.products.push(second)
+    mockValidation([validationIssue({ product_id: 'product-2', field: 'skus.0.sku', message: 'SKU 编码不能为空' })])
+    await mountPage()
+    await wrapper.find('#workspace-run').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-label="商品标题"] input').setValue('Preserve first edit')
+    const scroll = vi.fn()
+    const target = wrapper.find<HTMLElement>('[data-validation-field="skus.0.sku"]')
+    target.element.scrollIntoView = scroll
+    await wrapper.find('.run-validation-issue button').trigger('click')
+    await flushPromises()
+    expect(useWorkspaceStore().selectedProductId).toBe('product-2')
+    expect(wrapper.find('[data-validation-field="skus.0.sku"]').classes()).toContain('validation-target')
+    expect(scroll).toHaveBeenCalledWith({ block: 'center', behavior: 'instant' })
+    expect(wrapper.findAll('.run-validation-issue')).toHaveLength(0)
+    await wrapper.findAll('.product-item')[0].trigger('click')
+    expect(wrapper.find<HTMLInputElement>('[data-label="商品标题"] input').element.value).toBe('Preserve first edit')
+  })
+
+  it('runs with publication warnings and does not write a clean stale draft', async () => {
+    mockValidation([validationIssue({ level: 'warning', code: 'PREPARATION_PUBLICATION_PENDING', field: 'title' })])
+    await mountPage()
+    server.products[0].version = 5
+    server.products[0].title.value = 'Latest remote title'
+    await wrapper.find('#workspace-run').trigger('click')
+    await flushPromises()
+    expect(api.saveProduct).not.toHaveBeenCalled()
+    expect(api.runBatch).toHaveBeenCalledWith('batch-1')
+    expect(server.products[0].title.value).toBe('Latest remote title')
+    expect(wrapper.find('.run-validation-summary').text()).toContain('没有运行阻塞项')
+  })
+
+  it('syncs a remotely started batch without attempting to save or start it twice', async () => {
+    await mountPage()
+    server.status = 'running'
+    server.products[0].status = 'collecting'
+    await wrapper.find('#workspace-run').trigger('click')
+    await flushPromises()
+    expect(api.saveProduct).not.toHaveBeenCalled()
+    expect(api.validateBatch).not.toHaveBeenCalled()
+    expect(api.runBatch).not.toHaveBeenCalled()
+    expect(useWorkspaceStore().activeTab).toBe('progress')
+  })
+
+  it.each(['amazon-us-v1', 'douyin-miaoshou-v1', 'miaoshou-crossborder-v1'])('provides both name fields and an explicit confirmation for %s', async (templateKey) => {
+    server.template_key = templateKey
+    const draft = server.products[0]
+    draft.title = { ...field('Current title'), source: 'vision' as ProductDraft['title']['source'], confirmed: false }
+    draft.main_image_title = { ...field('Current main title'), source: 'vision' as ProductDraft['main_image_title']['source'], confirmed: false }
+    draft.form_data._processing_extraction = {
+      title_verification: { status: 'uncertain', source_sha256: draft.assets[0].sha256 },
+      title_block: { text: 'Original printed title' },
+    }
+    mockValidation([validationIssue({ code: 'TITLE_SOURCE_REVIEW_REQUIRED', field: 'main_image_title' })])
+    await mountPage()
+    await wrapper.find('#workspace-run').trigger('click')
+    await flushPromises()
+    await wrapper.find('.run-validation-issue button').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.title-source-review').classes()).toContain('validation-target')
+    expect(wrapper.find('[data-label="核对商品标题"] input').exists()).toBe(true)
+    expect(wrapper.find('[data-label="核对主标题"] input').exists()).toBe(true)
+    expect(wrapper.find('.title-source-images a').attributes('href')).toContain('/assets/original/preview')
+    mockValidation([])
+    await wrapper.find('.title-source-review button').trigger('click')
+    await flushPromises()
+    expect(server.products[0].title).toMatchObject({ value: 'Current title', source: 'manual', confirmed: true })
+    expect(server.products[0].main_image_title).toMatchObject({ value: 'Current main title', source: 'manual', confirmed: true })
+    expect(wrapper.find('.run-validation-summary').exists()).toBe(false)
+    expect(api.runBatch).not.toHaveBeenCalled()
+  })
+
+  it('preserves local changes on a version conflict and confirms before loading the latest server draft', async () => {
+    await mountPage()
+    await wrapper.find('[data-label="商品标题"] input').setValue('Local title')
+    server.products[0].title.value = 'Remote title'
+    server.products[0].version = 5
+    vi.mocked(api.saveProduct).mockRejectedValueOnce(Object.assign(new Error('此商品已在另一台电脑更新'), {
+      status: 409, body: { detail: { code: 'VERSION_CONFLICT', server_version: 5, server_draft: copy(server.products[0]) } },
+    }))
+    await wrapper.find('#workspace-run').trigger('click')
+    await flushPromises()
+    expect(wrapper.find<HTMLInputElement>('[data-label="商品标题"] input').element.value).toBe('Local title')
+    expect(wrapper.find('.workspace-conflict').exists()).toBe(true)
+    expect(wrapper.find('.editor .workspace-conflict').exists()).toBe(false)
+    expect(api.runBatch).not.toHaveBeenCalled()
+    confirm.mockRejectedValueOnce('cancel')
+    await wrapper.find('.workspace-conflict button').trigger('click')
+    await flushPromises()
+    expect(wrapper.find<HTMLInputElement>('[data-label="商品标题"] input').element.value).toBe('Local title')
+    await wrapper.find('.workspace-conflict button').trigger('click')
+    await flushPromises()
+    expect(wrapper.find<HTMLInputElement>('[data-label="商品标题"] input').element.value).toBe('Remote title')
+    expect(wrapper.find('.workspace-conflict').exists()).toBe(false)
+  })
 })
 
 describe('workspace navigation and import monitor', () => {

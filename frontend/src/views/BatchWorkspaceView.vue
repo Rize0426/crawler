@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import {
@@ -31,7 +31,7 @@ import {
   type UploadInstance,
 } from 'element-plus'
 import { AlertCircle, ArrowLeft, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Clipboard, Download, Eye, FileCheck2, LoaderCircle, Play, Plus, RotateCcw, Save, Trash2, Upload, X } from 'lucide-vue-next'
-import { api, type ArtifactPreview, type GeneratedImage, type GeneratedImageProduct, type ImportRecord, type ProductDraft, type XiaohongshuSettings } from '../api/client'
+import { api, type ArtifactPreview, type GeneratedImage, type GeneratedImageProduct, type ImportRecord, type ProductDraft, type ValidationIssue, type XiaohongshuSettings } from '../api/client'
 import { useWorkspaceStore } from '../stores/workspace'
 import { confirmMissingMainImageFields } from '../utils/mainImageFields'
 import { copyText } from '../utils/clipboard'
@@ -72,13 +72,22 @@ const processingFiles = ref<File[]>([])
 const processingUploadRef = ref<UploadInstance | null>(null)
 const uploadRef = ref<UploadInstance | null>(null)
 const conflictMessage = ref('')
+const conflictProductId = ref('')
 const retryingProductId = ref('')
 const retryingImageKeys = ref(new Set<string>())
 const approvingSubjectProductId = ref('')
 const imageProgressNow = ref(Date.now())
 const imageProgressTimer = setInterval(() => { imageProgressNow.value = Date.now() }, 1000)
 const refreshingExport = ref(false)
-const validationIssues = ref<Array<{ message: string; field?: string | null }>>([])
+const validationIssues = ref<ValidationIssue[]>([])
+const validationDialog = ref(false)
+const validationPending = ref(false)
+const highlightedField = ref<HTMLElement | null>(null)
+const blockingIssues = computed(() => validationIssues.value.filter((issue) => issue.level === 'error'))
+const preparationWarnings = computed(() => validationIssues.value.filter((issue) => issue.level !== 'error'))
+const validationSummary = computed(() => blockingIssues.value.length
+  ? `还有 ${blockingIssues.value.length} 个运行阻塞项`
+  : '没有运行阻塞项')
 const previewVisible = ref(false)
 const previewLoading = ref(false)
 const previewName = ref('')
@@ -493,6 +502,21 @@ const executionActive = computed(() => (
   || imageExecutionActive.value
 ))
 const editingLocked = computed(() => runPending.value || savingDrafts.value || executionActive.value || assetPending.value || translationPending.value)
+const titleExtraction = computed(() => localDraft.value?.form_data._processing_extraction as {
+  title_verification?: { status?: string; reason?: string; source_sha256?: string }
+  title_block?: { text?: string; selected_text?: string }
+} | undefined)
+const hasTitleReview = computed(() => ['mismatch', 'uncertain', 'unavailable'].includes(
+  titleExtraction.value?.title_verification?.status ?? '',
+))
+const titleReviewPending = computed(() => hasTitleReview.value && Boolean(localDraft.value) && ![
+  localDraft.value!.title, localDraft.value!.main_image_title,
+].every((field) => String(field.value ?? '').trim() && (field.source === 'manual' || field.confirmed)))
+const titleSourceAssets = computed(() => {
+  const assets = localDraft.value?.assets.filter((asset) => asset.valid) ?? []
+  const source = assets.find((asset) => asset.sha256 === titleExtraction.value?.title_verification?.source_sha256)
+  return source ? [source] : assets.filter((asset) => asset.role === 'detail')
+})
 const incompleteImports = computed(() => (importJobs.data.value ?? []).filter((item) => !['completed', 'cancelled'].includes(item.status)))
 const finishedImports = computed(() => (importJobs.data.value ?? []).filter((item) => (
   ['completed', 'cancelled'].includes(item.status)
@@ -554,6 +578,10 @@ watch(batchId, () => {
   importDetailsOpen.value = false
   expandedResultProducts.value = []
   initializedResultBatchId.value = ''
+  validationIssues.value = []
+  validationDialog.value = false
+  conflictMessage.value = ''
+  conflictProductId.value = ''
 }, { immediate: true })
 
 watch(products, (items) => {
@@ -582,7 +610,8 @@ watch(selected, (product) => {
     && draftFingerprint(draftCache.value[product.id]) !== draftBaselines.value[product.id]) {
     localDraft.value = draftCache.value[product.id]
     conflictMessage.value = product.version > localDraft.value.version
-      ? '服务器版本已更新，当前修改已保留；请核对后重新保存。' : ''
+      ? '服务器版本已更新，当前修改已保留。请载入服务器版本后核对并重新修改。' : ''
+    conflictProductId.value = conflictMessage.value ? product.id : ''
     return
   }
   // 同版本轮询以及图片操作后的刷新不能覆盖尚未保存的表单修改。
@@ -594,9 +623,12 @@ watch(selected, (product) => {
     draftBaselines.value[localDraft.value.id] = draftFingerprint(localDraft.value)
   }
   conflictMessage.value = ''
+  conflictProductId.value = ''
 }, { immediate: true })
 
 watch(() => selected.value?.id, () => {
+  highlightedField.value?.classList.remove('validation-target')
+  highlightedField.value = null
   if (editorRef.value) editorRef.value.scrollTop = 0
 }, { flush: 'post' })
 
@@ -608,7 +640,13 @@ const save = useMutation({
     let current = localDraft.value
     try {
       for (const id of new Set([...dirtyProductIds.value, ...(currentId ? [currentId] : [])])) {
-        const product = await api.saveProduct(JSON.parse(JSON.stringify(draftCache.value[id])) as ProductDraft)
+        let product: ProductDraft
+        try {
+          product = await api.saveProduct(JSON.parse(JSON.stringify(draftCache.value[id])) as ProductDraft)
+        } catch (error) {
+          await handleProductFailure(error, id)
+          throw error
+        }
         const saved = cloneDraft(product)
         draftCache.value[id] = saved
         draftBaselines.value[id] = draftFingerprint(saved)
@@ -626,12 +664,25 @@ const save = useMutation({
       queryClient.invalidateQueries({ queryKey: [key, batchId.value] })
     )))
     conflictMessage.value = ''
+    conflictProductId.value = ''
+    if (validationIssues.value.length && !runPending.value) await refreshValidation()
     ElMessage.success('全部修改已保存')
   },
-  onError: (error: Error & { status?: number }) => {
-    conflictMessage.value = error.status === 409 ? '服务器版本已更新，请刷新后对照差异再保存。' : error.message
-  },
+  onError: (error: Error) => { if (!conflictMessage.value) conflictMessage.value = error.message },
 })
+
+async function handleProductFailure(error: unknown, productId?: string) {
+  const failure = error as Error & { status?: number; body?: { detail?: { code?: string } } }
+  if (failure.body?.detail?.code === 'VERSION_CONFLICT' || failure.status === 409) {
+    conflictProductId.value = productId || localDraft.value?.id || ''
+    // Select the failed product before refreshing so its dirty draft remains visible.
+    if (conflictProductId.value) store.selectedProductId = conflictProductId.value
+    await batch.refetch()
+    conflictMessage.value = failure.body?.detail?.code === 'VERSION_CONFLICT'
+      ? '服务器版本已更新，本机修改已保留。请载入服务器版本后核对并重新修改。'
+      : failure.message
+  }
+}
 
 async function confirmUnsavedAction(): Promise<boolean> {
   if (!hasUnsavedChanges.value) return true
@@ -644,24 +695,28 @@ async function confirmUnsavedAction(): Promise<boolean> {
     xiaohongshuSettings.value = xiaohongshuExport.data.value ? { ...xiaohongshuExport.data.value.settings } : null
     xiaohongshuDirty.value = false
     conflictMessage.value = ''
+    conflictProductId.value = ''
     return true
   }
   return choice === 'saved'
 }
 async function loadServerDraft() {
-  if (!selected.value || !localDraft.value) return
+  const productId = conflictProductId.value || localDraft.value?.id
+  if (!productId) return
   try {
     await ElMessageBox.confirm('将放弃当前商品尚未保存的修改，载入服务器最新版本。其他商品的修改会保留。', '载入服务器版本', {
       confirmButtonText: '放弃当前修改并载入', cancelButtonText: '保留当前修改', type: 'warning',
     })
     const refreshed = await batch.refetch()
-    const latest = refreshed.data?.products.find((product) => product.id === localDraft.value?.id)
+    const latest = refreshed.data?.products.find((product) => product.id === productId)
     if (!latest) throw new Error('无法载入服务器商品')
     const draft = cloneDraft(latest)
     draftCache.value[draft.id] = draft
     draftBaselines.value[draft.id] = draftFingerprint(draft)
     localDraft.value = draft
+    store.selectedProductId = draft.id
     conflictMessage.value = ''
+    conflictProductId.value = ''
   } catch (error) {
     if (error instanceof Error) ElMessage.error(error.message)
   }
@@ -749,14 +804,17 @@ async function retranslateCopy() {
     await Promise.all(['batch', 'artifacts', 'blockers'].map((key) => (
       queryClient.invalidateQueries({ queryKey: [key, requestedBatchId] })
     )))
-    if (product.form_data._crossborder_copy_error || product.form_data._amazon_copy_error) {
+    if (validationIssues.value.length) await refreshValidation()
+    const preparation = product.form_data._preparation as { repair_error?: string; errors?: { publication?: unknown } } | undefined
+    if (product.form_data._crossborder_copy_error || product.form_data._amazon_copy_error
+      || preparation?.repair_error || preparation?.errors?.publication) {
       ElMessage.warning('翻译未通过，已保留当前文案，可再次重试')
     } else {
       ElMessage.success('英文文案已更新')
     }
   } catch (error) {
     const failure = error as Error & { status?: number }
-    conflictMessage.value = failure.status === 409 ? '服务器版本已更新，请刷新后对照差异再重译。' : failure.message
+    await handleProductFailure(error, draft.id)
     ElMessage.error(failure.message || '重新翻译失败，当前文案未更改')
   } finally {
     translationPending.value = false
@@ -948,12 +1006,10 @@ function chooseAssetFiles(role: string) {
   assetInput.value?.click()
 }
 
-function showAssetError(error: unknown) {
+async function showAssetError(error: unknown) {
   const failure = error as Error & { status?: number; body?: { detail?: { code?: string } } }
-  const message = failure.body?.detail?.code === 'VERSION_CONFLICT'
-    ? '服务器版本已更新，请刷新后对照差异再保存。'
-    : failure.message || '图片操作失败'
-  if (failure.status === 409) conflictMessage.value = message
+  await handleProductFailure(error, localDraft.value?.id)
+  const message = failure.message || '图片操作失败'
   ElMessage.error(message)
 }
 
@@ -990,7 +1046,7 @@ async function onAssetFilesSelected(event: Event) {
     assetPending.value = false
     await queryClient.invalidateQueries({ queryKey: ['batch', batchId.value] })
   } catch (error) {
-    showAssetError(error)
+    await showAssetError(error)
   } finally {
     assetPending.value = false
   }
@@ -1020,7 +1076,7 @@ async function removeAsset(asset: ProductDraft['assets'][number]) {
     assetPending.value = false
     await queryClient.invalidateQueries({ queryKey: ['batch', batchId.value] })
   } catch (error) {
-    showAssetError(error)
+    await showAssetError(error)
   } finally {
     assetPending.value = false
     deletingAssetId.value = ''
@@ -1049,6 +1105,87 @@ function assetBindingWarning(asset: ProductDraft['assets'][number]): string {
 function markManual(field: { source: string; confirmed: boolean }) {
   field.source = 'manual'
   field.confirmed = true
+}
+
+function issueProductLabel(issue: ValidationIssue) {
+  const index = products.value.findIndex((product) => product.id === issue.product_id)
+  if (index < 0) return '批次'
+  const product = draftCache.value[issue.product_id!] ?? products.value[index]
+  return `商品 ${index + 1} · ${product.title.value || product.spu.value || '未命名商品'}`
+}
+
+function issueGuidance(issue: ValidationIssue) {
+  if (issue.code === 'TITLE_SOURCE_REVIEW_REQUIRED') {
+    return '打开“原图名称核对”，对照原图填写商品标题和主标题，再点击“确认以上名称并保存”。'
+  }
+  if (issue.level !== 'error' && /PREPARATION_|CROSSBORDER_|TITLE_|LISTING_|SPEC_/.test(issue.code)) {
+    return '此项不阻止启动。补齐阻塞项后点击“确认并运行”，系统会在后台更新文案；也可先手动更新。生图前仍会严格校验。'
+  }
+  if (issue.field?.endsWith('.price') && automaticPricing.value && issue.product_id === localDraft.value?.id) {
+    return '当前使用自动定价，请补齐商品长、宽、高；如需手填售价，请先勾选“自定义价格”。'
+  }
+  return '点击“去处理”定位到对应商品和字段，修正后保存并重新校验。'
+}
+
+async function refreshValidation() {
+  validationPending.value = true
+  try {
+    const validation = await api.validateBatch(batchId.value)
+    validationIssues.value = validation.issues
+    return validation
+  } finally {
+    validationPending.value = false
+  }
+}
+
+async function recheckValidation() {
+  try {
+    if (hasUnsavedChanges.value) await save.mutateAsync()
+    else await refreshValidation()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '校验失败，请重试')
+  }
+}
+
+async function locateValidationIssue(issue: ValidationIssue) {
+  validationDialog.value = false
+  store.activeTab = 'review'
+  importDetailsOpen.value = false
+  if (issue.product_id) store.selectedProductId = issue.product_id
+  await nextTick()
+  const editor = editorRef.value
+  if (!editor) return
+  let field = issue.code === 'TITLE_SOURCE_REVIEW_REQUIRED' ? 'title-review' : issue.field ?? ''
+  if (field.endsWith('.price') && automaticPricing.value) field = validPricingDimensions.value ? 'pricing' : 'product_length'
+  if (/^skus\.\d+\.spec$/.test(field)) field += '_1'
+  const target = issue.code === 'PREPARATION_PUBLICATION_PENDING'
+    ? editor.querySelector<HTMLElement>('#workspace-translate')
+    : Array.from(editor.querySelectorAll<HTMLElement>('[data-validation-field]')).find(
+      (element) => element.dataset.validationField === field,
+    )
+  const destination = target ?? editor.querySelector<HTMLElement>('.form-section') ?? editor
+  highlightedField.value?.classList.remove('validation-target')
+  highlightedField.value = destination
+  destination.classList.add('validation-target')
+  destination.scrollIntoView?.({ block: 'center', behavior: 'instant' })
+  const control = destination.matches('input, textarea, button, select')
+    ? destination : destination.querySelector<HTMLElement>('input:not([disabled]), textarea, button:not([disabled]), select')
+  if (!control) destination.tabIndex = -1
+  const focusTarget = control ?? destination
+  focusTarget.focus({ preventScroll: true })
+}
+
+async function confirmReviewedTitles() {
+  const draft = localDraft.value
+  if (!draft || editingLocked.value || !String(draft.title.value ?? '').trim()
+    || !String(draft.main_image_title.value ?? '').trim()) return
+  markManual(draft.title)
+  markManual(draft.main_image_title)
+  try {
+    await save.mutateAsync()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '名称保存失败')
+  }
 }
 
 async function confirmMainImageFields(drafts: ProductDraft[]) {
@@ -1124,14 +1261,22 @@ async function confirmAndRun() {
   }
   runPending.value = true
   try {
-    if (localDraft.value) await save.mutateAsync()
+    validationIssues.value = []
+    // A clean page must not write its stale snapshot over a newer remote draft.
+    if (hasUnsavedChanges.value) await save.mutateAsync()
     const currentBatch = await batch.refetch()
+    if (currentBatch.isError) throw currentBatch.error
+    if (executionActive.value) {
+      ElMessage.warning('此批次已在另一台电脑或页面启动，已同步最新执行状态')
+      store.activeTab = 'progress'
+      return
+    }
     const currentProducts = currentBatch.data?.products ?? products.value
     if (!await confirmMainImageFields(currentProducts)) return
-    const validation = await api.validateBatch(batchId.value)
-    validationIssues.value = validation.issues
+    const validation = await refreshValidation()
     if (!validation.valid) {
-      ElMessage.error(`存在 ${validation.issues.length} 个阻塞项，请先修正`)
+      store.activeTab = 'review'
+      validationDialog.value = true
       return
     }
     for (const product of currentProducts.filter((item) => ['draft', 'failed', 'completed_with_blockers'].includes(item.status))) {
@@ -1142,7 +1287,12 @@ async function confirmAndRun() {
     await refreshResults()
     store.activeTab = 'progress'
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : '运行失败')
+    const detail = (error as { body?: { detail?: unknown } }).body?.detail
+    if (Array.isArray(detail) && detail.every((issue) => issue && typeof issue.message === 'string' && typeof issue.level === 'string')) {
+      validationIssues.value = detail as ValidationIssue[]
+      store.activeTab = 'review'
+      validationDialog.value = true
+    } else ElMessage.error(error instanceof Error ? error.message : '运行失败')
   } finally {
     runPending.value = false
   }
@@ -1323,6 +1473,27 @@ onBeforeUnmount(() => {
 <template>
   <section class="page workspace-page">
     <UnsavedChangesDialog ref="unsavedDialog" :save="() => save.mutateAsync()" />
+    <el-dialog v-model="validationDialog" title="运行前请先处理以下问题" width="720px" class="run-validation-dialog">
+      <div class="run-validation-content">
+        <h3>{{ validationSummary }}</h3>
+        <p v-if="!blockingIssues.length">可以继续运行；下方文案提醒将在运行时自动处理。</p>
+        <article v-for="(issue, index) in blockingIssues" :key="`${issue.product_id}-${issue.field}-${issue.code}-${index}`" class="run-validation-issue">
+          <div><strong>{{ issueProductLabel(issue) }}</strong><p>{{ issue.message }}</p><small>{{ issueGuidance(issue) }}</small></div>
+          <el-button type="primary" plain :disabled="editingLocked" @click="locateValidationIssue(issue)">{{ issue.code === 'TITLE_SOURCE_REVIEW_REQUIRED' ? '去核对名称' : '去处理' }}</el-button>
+        </article>
+        <template v-if="preparationWarnings.length">
+          <h3>运行提醒 · {{ preparationWarnings.length }} 项</h3>
+          <article v-for="(issue, index) in preparationWarnings" :key="`${issue.product_id}-${issue.field}-${issue.code}-${index}`" class="run-validation-issue is-warning">
+            <div><strong>{{ issueProductLabel(issue) }}</strong><p>{{ issue.message }}</p><small>{{ issueGuidance(issue) }}</small></div>
+            <el-button :disabled="editingLocked" @click="locateValidationIssue(issue)">查看处理入口</el-button>
+          </article>
+        </template>
+      </div>
+      <template #footer>
+        <el-button :loading="validationPending || save.isPending.value" :disabled="editingLocked" @click="recheckValidation">重新校验</el-button>
+        <el-button @click="validationDialog = false">返回表单</el-button>
+      </template>
+    </el-dialog>
     <PageHeader :title="batch.data.value?.name ?? '批次'" compact>
       <template #leading><el-button :icon="ArrowLeft" circle title="返回批次列表" aria-label="返回批次列表" @click="router.push('/')" /></template>
       <template #description><p class="batch-metadata"><span>{{ products.length }} 个商品 / {{ batch.data.value?.sku_count ?? 0 }} 个 SKU</span><span>{{ batch.data.value?.product_source === 'taobao' ? '淘宝源' : '亚马逊源' }}</span><span>图片文案 {{ batch.data.value?.image_text_language === 'zh-CN' ? '中文' : 'English' }}</span><span>{{ templateLabel }}</span></p></template>
@@ -1345,13 +1516,19 @@ onBeforeUnmount(() => {
     </nav>
 
     <el-alert v-if="batch.isError.value" title="批次加载失败" :description="batch.error.value?.message" type="error" show-icon :closable="false" />
+    <div v-if="conflictMessage" class="workspace-conflict" role="alert">
+      <el-alert :title="conflictMessage" type="warning" show-icon :closable="false" />
+      <el-button v-if="conflictProductId || (selected && localDraft && selected.version > localDraft.version)" :icon="RotateCcw" :disabled="editingLocked" @click="loadServerDraft">载入服务器版本</el-button>
+    </div>
 
     <el-tabs v-model="store.activeTab" class="workspace-tabs" :before-leave="beforeTabLeave">
       <el-tab-pane label="批次审核" name="review" class="review-pane">
-        <div v-if="validationIssues.length || importJobs.data.value?.length" class="review-overview">
-          <el-alert v-if="validationIssues.length" :title="`还有 ${validationIssues.length} 个运行阻塞项`" type="warning" show-icon @close="validationIssues = []">
-            <template #default><div class="validation-list"><span v-for="issue in validationIssues" :key="`${issue.field}-${issue.message}`">{{ issue.message }}</span></div></template>
-          </el-alert>
+        <section v-if="validationIssues.length" class="run-validation-summary" :class="{ 'has-blockers': blockingIssues.length }" role="status" aria-live="polite">
+          <AlertCircle :size="20" />
+          <div><strong>{{ validationSummary }}</strong><span v-if="preparationWarnings.length">另有 {{ preparationWarnings.length }} 项运行提醒</span></div>
+          <el-button :type="blockingIssues.length ? 'warning' : 'primary'" plain @click="validationDialog = true">查看并处理</el-button>
+        </section>
+        <div v-if="importJobs.data.value?.length" class="review-overview">
           <section v-if="importJobs.data.value?.length" class="import-monitor" :class="{ 'is-collapsed': !importDetailsOpen }">
             <div class="section-heading import-monitor-heading">
               <div class="import-monitor-summary"><h2>文件解析</h2><p role="status" :title="importSummary">{{ importSummary }}</p></div>
@@ -1394,23 +1571,36 @@ onBeforeUnmount(() => {
           </aside>
 
           <main v-if="localDraft" ref="editorRef" class="editor" tabindex="0" aria-label="商品表单">
-            <el-alert v-if="conflictMessage" :title="conflictMessage" type="warning" show-icon :closable="false" />
-            <el-button v-if="selected && selected.version > localDraft.version" :icon="RotateCcw" :disabled="editingLocked" @click="loadServerDraft">载入服务器版本</el-button>
+            <section v-if="hasTitleReview" class="form-section title-source-review" data-validation-field="title-review">
+              <div class="section-heading"><h2>原图名称核对</h2><el-tag :type="titleReviewPending ? 'warning' : 'success'">{{ titleReviewPending ? '待人工确认' : '已确认' }}</el-tag></div>
+              <p>{{ titleReviewPending ? titleExtraction?.title_verification?.reason || '原图文字未通过自动核验，请人工核对名称。' : '名称已人工核对。修改后请保存草稿，再点击确认并运行。' }}</p>
+              <p>请对照原图填写下方两项。文字正确时无需改字，直接点击“确认以上名称并保存”。</p>
+              <div v-if="titleSourceAssets.length" class="title-source-images">
+                <a v-for="asset in titleSourceAssets" :key="asset.id" :href="`/api/v1/assets/${asset.id}/preview`" target="_blank" rel="noopener noreferrer" :title="`查看原图：${asset.filename}`"><img :src="`/api/v1/assets/${asset.id}/preview`" :alt="`名称核对原图：${asset.filename}`" /></a>
+              </div>
+              <p v-else>当前没有可查看的原始参考图，请在“图片资产”中补充原图后核对。</p>
+              <p v-if="titleExtraction?.title_block?.text" class="field-source">识别原文（仅供核对）：{{ titleExtraction.title_block.text }}</p>
+              <el-form label-position="top" class="form-grid" :disabled="editingLocked">
+                <el-form-item label="核对商品标题" required><el-input v-model="localDraft.title.value" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.title)" /></el-form-item>
+                <el-form-item label="核对主标题" required><el-input v-model="localDraft.main_image_title.value" @update:model-value="markManual(localDraft.main_image_title)" /></el-form-item>
+              </el-form>
+              <el-button type="primary" :loading="save.isPending.value" :disabled="editingLocked || !localDraft.title.value?.trim() || !localDraft.main_image_title.value?.trim()" @click="confirmReviewedTitles">确认以上名称并保存</el-button>
+            </section>
             <section v-if="isMiaoshouForm" class="form-section">
               <div class="section-heading product-form-heading"><div class="section-title-group"><h2>{{ isCrossborder ? '妙手跨境商品信息' : '妙手商品信息' }}</h2><el-tag effect="plain">{{ isCrossborder ? '22 列模板' : '17 列模板' }}</el-tag></div><el-button v-if="isCrossborder" id="workspace-translate" :icon="RotateCcw" :loading="translationPending" :disabled="editingLocked || save.isPending.value" @click="retranslateCopy">重新翻译</el-button></div>
               <el-alert v-if="isCrossborder && crossborderCopyError" :title="crossborderCopyError" type="error" show-icon :closable="false" />
               <el-form label-position="top" class="form-grid" :disabled="editingLocked">
-                <el-form-item label="商品ID" required><el-input v-model="localDraft.spu.value" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.spu)" /><small class="field-source">同一商品的多个 SKU 共用该商品ID</small></el-form-item>
-                <el-form-item :label="isCrossborder ? '英文商品标题' : '中文商品标题'" required><el-input v-model="localDraft.title.value" :minlength="selectedTemplate?.title_min_length ?? 1" :maxlength="selectedTemplate?.title_max_length ?? 150" show-word-limit @update:model-value="markManual(localDraft.title)" /><small class="field-source">1-150 个字符 · {{ sourceLabel[localDraft.title.source] }}</small></el-form-item>
-                <el-form-item v-if="isCrossborder" label="重量（kg）"><el-input-number v-model="localDraft.weight.value" :min="0" :precision="3" controls-position="right" @update:model-value="markManual(localDraft.weight)" /></el-form-item>
+                <el-form-item label="商品ID" data-validation-field="spu" required><el-input v-model="localDraft.spu.value" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.spu)" /><small class="field-source">同一商品的多个 SKU 共用该商品ID</small></el-form-item>
+                <el-form-item :label="isCrossborder ? '英文商品标题' : '中文商品标题'" data-validation-field="title" required><el-input v-model="localDraft.title.value" :minlength="selectedTemplate?.title_min_length ?? 1" :maxlength="selectedTemplate?.title_max_length ?? 150" show-word-limit @update:model-value="markManual(localDraft.title)" /><small class="field-source">1-150 个字符 · {{ sourceLabel[localDraft.title.source] }}</small></el-form-item>
+                <el-form-item v-if="isCrossborder" label="重量（kg）" data-validation-field="weight"><el-input-number v-model="localDraft.weight.value" :min="0" :precision="3" controls-position="right" @update:model-value="markManual(localDraft.weight)" /></el-form-item>
                 <el-form-item v-if="isCrossborder" label="货源类目（英文）"><el-input v-model="crossborderCategory" clearable /></el-form-item>
-                <el-form-item label="主标题"><el-input v-model="localDraft.main_image_title.value" @update:model-value="markManual(localDraft.main_image_title)" /></el-form-item>
+                <el-form-item label="主标题" data-validation-field="main_image_title"><el-input v-model="localDraft.main_image_title.value" @update:model-value="markManual(localDraft.main_image_title)" /></el-form-item>
                 <el-form-item label="副标题"><el-input v-model="localDraft.main_image_subtitle.value" @update:model-value="markManual(localDraft.main_image_subtitle)" /></el-form-item>
                 <el-form-item label="材质"><el-input v-model="localDraft.material.value" @update:model-value="markManual(localDraft.material)" /></el-form-item>
                 <el-form-item label="组成颜色"><el-select v-model="localDraft.component_colors" multiple filterable allow-create default-first-option placeholder="输入颜色后回车" @update:model-value="localDraft.component_colors_source = 'manual'"><el-option v-for="color in localDraft.component_colors" :key="color" :label="color" :value="color" /></el-select></el-form-item>
-                <el-form-item label="商品长度（mm）"><el-input-number v-model="localDraft.product_length.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.product_length)" /></el-form-item>
-                <el-form-item label="商品宽度（mm）"><el-input-number v-model="localDraft.product_width.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.product_width)" /></el-form-item>
-                <el-form-item label="商品高度（mm）"><el-input-number v-model="localDraft.product_height.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.product_height)" /></el-form-item>
+                <el-form-item label="商品长度（mm）" data-validation-field="product_length"><el-input-number v-model="localDraft.product_length.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.product_length)" /></el-form-item>
+                <el-form-item label="商品宽度（mm）" data-validation-field="product_width"><el-input-number v-model="localDraft.product_width.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.product_width)" /></el-form-item>
+                <el-form-item label="商品高度（mm）" data-validation-field="product_height"><el-input-number v-model="localDraft.product_height.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.product_height)" /></el-form-item>
                 <el-form-item label="尺寸明细（04 图）" class="form-field-wide"><el-input v-model="dimensionDetails" type="textarea" :rows="5" /></el-form-item>
                 <el-form-item label="商品属性" class="form-field-wide"><el-input v-model="miaoshouAttributes" type="textarea" :rows="3" maxlength="1000" show-word-limit placeholder="可填写材质、功能、适用场景等已确认事实；选填" /><small v-if="!isCrossborder" class="field-source">写入模板 Q 列；请勿填写未经确认的品牌、材质或认证</small></el-form-item>
                 <el-form-item v-if="isDomesticMiaoshou" label="小红书类目"><el-input v-model="xiaohongshuCategory" :placeholder="xiaohongshuSettings?.category || '留空继承公共信息'" maxlength="500" clearable /></el-form-item>
@@ -1427,21 +1617,21 @@ onBeforeUnmount(() => {
               <div class="section-heading product-form-heading"><h2>基础信息</h2><el-button v-if="isAmazonForm" id="workspace-translate" :icon="RotateCcw" :loading="translationPending" :disabled="editingLocked || save.isPending.value" @click="retranslateCopy">补全英文文案</el-button></div>
               <el-alert v-if="isAmazonForm && amazonCopyError" :title="amazonCopyError" type="warning" show-icon :closable="false" />
               <el-form label-position="top" class="form-grid" :disabled="editingLocked">
-                <el-form-item label="商品标题" required><el-input v-model="localDraft.title.value" minlength="30" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.title)" /><small class="field-source">30-150 characters, English only · {{ sourceLabel[localDraft.title.source] }}</small></el-form-item>
-                <el-form-item label="SPU（商品组编码）" required><el-input v-model="localDraft.spu.value" @update:model-value="markManual(localDraft.spu)" /></el-form-item>
-                <el-form-item label="平台类目 ID" required><el-input v-model="localDraft.category_id.value" inputmode="numeric" @update:model-value="markManual(localDraft.category_id)" /><small class="field-source">1-99999 的纯数字</small></el-form-item>
-                <el-form-item label="品牌 ID" required><el-input v-model="localDraft.brand_id.value" inputmode="numeric" @update:model-value="markManual(localDraft.brand_id)" /><small class="field-source">0-999999 的纯数字</small></el-form-item>
-                <el-form-item label="重量（kg）" required><el-input-number v-model="localDraft.weight.value" :min="0" :precision="3" controls-position="right" @update:model-value="markManual(localDraft.weight)" /></el-form-item>
-                <el-form-item label="商品长度（mm）" required><el-input-number v-model="localDraft.product_length.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.product_length)" /></el-form-item>
-                <el-form-item label="商品宽度（mm）" required><el-input-number v-model="localDraft.product_width.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.product_width)" /></el-form-item>
-                <el-form-item label="商品高度（mm）" required><el-input-number v-model="localDraft.product_height.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.product_height)" /></el-form-item>
+                <el-form-item label="商品标题" data-validation-field="title" required><el-input v-model="localDraft.title.value" minlength="30" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.title)" /><small class="field-source">30-150 characters, English only · {{ sourceLabel[localDraft.title.source] }}</small></el-form-item>
+                <el-form-item label="SPU（商品组编码）" data-validation-field="spu" required><el-input v-model="localDraft.spu.value" @update:model-value="markManual(localDraft.spu)" /></el-form-item>
+                <el-form-item label="平台类目 ID" data-validation-field="category_id" required><el-input v-model="localDraft.category_id.value" inputmode="numeric" @update:model-value="markManual(localDraft.category_id)" /><small class="field-source">1-99999 的纯数字</small></el-form-item>
+                <el-form-item label="品牌 ID" data-validation-field="brand_id" required><el-input v-model="localDraft.brand_id.value" inputmode="numeric" @update:model-value="markManual(localDraft.brand_id)" /><small class="field-source">0-999999 的纯数字</small></el-form-item>
+                <el-form-item label="重量（kg）" data-validation-field="weight" required><el-input-number v-model="localDraft.weight.value" :min="0" :precision="3" controls-position="right" @update:model-value="markManual(localDraft.weight)" /></el-form-item>
+                <el-form-item label="商品长度（mm）" data-validation-field="product_length" required><el-input-number v-model="localDraft.product_length.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.product_length)" /></el-form-item>
+                <el-form-item label="商品宽度（mm）" data-validation-field="product_width" required><el-input-number v-model="localDraft.product_width.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.product_width)" /></el-form-item>
+                <el-form-item label="商品高度（mm）" data-validation-field="product_height" required><el-input-number v-model="localDraft.product_height.value" :min="0" :precision="2" controls-position="right" @update:model-value="markManual(localDraft.product_height)" /></el-form-item>
                 <el-form-item label="商品配色 / 组成色"><el-select v-model="localDraft.component_colors" multiple filterable allow-create default-first-option placeholder="输入颜色后回车" @update:model-value="localDraft.component_colors_source = 'manual'"><el-option v-for="color in localDraft.component_colors" :key="color" :label="color" :value="color" /></el-select><small class="field-source">同一商品的固定配色，不生成颜色选项或额外 SKU</small></el-form-item>
-                <el-form-item label="尺码模板 ID"><el-input v-model="localDraft.size_template_id.value" inputmode="numeric" @update:model-value="markManual(localDraft.size_template_id)" /><small class="field-source">非必填；填写时仅限 0-999999</small></el-form-item>
+                <el-form-item label="尺码模板 ID" data-validation-field="size_template_id"><el-input v-model="localDraft.size_template_id.value" inputmode="numeric" @update:model-value="markManual(localDraft.size_template_id)" /><small class="field-source">非必填；填写时仅限 0-999999</small></el-form-item>
                 <el-form-item label="物流标签（空白默认为 1）"><el-input-number v-model="localDraft.dangerous_goods_code.value" :min="0" controls-position="right" @update:model-value="markManual(localDraft.dangerous_goods_code)" /></el-form-item>
               </el-form>
             </section>
 
-            <section class="form-section" aria-label="价格设置">
+            <section class="form-section" aria-label="价格设置" data-validation-field="pricing">
               <div id="workspace-pricing-heading" class="section-heading"><h2>价格设置</h2><el-checkbox v-model="customPricing" :disabled="editingLocked">自定义价格</el-checkbox></div>
             </section>
             <section v-if="automaticPricing" class="form-section" aria-label="商品定价">
@@ -1466,19 +1656,19 @@ onBeforeUnmount(() => {
             <section v-if="!isMiaoshouForm" class="form-section">
               <h2 id="workspace-listing-heading">Listing</h2>
               <el-form label-position="top" :disabled="editingLocked">
-                <el-form-item label="英文标题" required><el-input v-model="localDraft.listing.english_title.value" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.listing.english_title)" /></el-form-item>
-                <el-form-item v-for="(bullet, index) in localDraft.listing.bullet_points" :key="index" :label="`五点描述 ${index + 1}`">
+                <el-form-item label="英文标题" data-validation-field="listing.english_title" required><el-input v-model="localDraft.listing.english_title.value" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.listing.english_title)" /></el-form-item>
+                <el-form-item v-for="(bullet, index) in localDraft.listing.bullet_points" :key="index" :label="`五点描述 ${index + 1}`" :data-validation-field="`listing.bullet_points.${index}`">
                   <el-input v-model="bullet.value" type="textarea" :rows="2" maxlength="500" show-word-limit />
                 </el-form-item>
-                <el-form-item label="产品描述"><el-input v-model="localDraft.listing.description.value" type="textarea" :rows="4" /></el-form-item>
-                <el-form-item label="搜索词"><el-input v-model="localDraft.listing.search_terms.value" /></el-form-item>
+                <el-form-item label="产品描述" data-validation-field="listing.description"><el-input v-model="localDraft.listing.description.value" type="textarea" :rows="4" /></el-form-item>
+                <el-form-item label="搜索词" data-validation-field="listing.search_terms"><el-input v-model="localDraft.listing.search_terms.value" /></el-form-item>
               </el-form>
             </section>
 
             <section class="form-section">
               <div id="workspace-sku-heading" class="section-heading"><div><h2>{{ isMiaoshouForm ? '妙手 SKU 信息' : 'SKU' }}</h2><p v-if="isMiaoshouForm">每个 SKU 对应模板一行；规格为空时可作为单规格商品。</p></div><el-button :icon="Plus" :disabled="editingLocked" @click="addSku">新增变体</el-button></div>
               <div class="sku-editor-list">
-                <article v-for="(sku, index) in localDraft.skus" :key="sku.id" class="sku-editor-row">
+                <article v-for="(sku, index) in localDraft.skus" :key="sku.id" class="sku-editor-row" :data-validation-field="`skus.${index}.upload_sku_image`">
                   <div class="sku-row-heading">
                     <strong>变体 {{ index + 1 }}</strong>
                     <div class="sku-row-actions">
@@ -1487,20 +1677,20 @@ onBeforeUnmount(() => {
                     </div>
                   </div>
                   <el-form label-position="top" class="form-grid sku-form-grid" :disabled="editingLocked">
-                    <el-form-item :label="isMiaoshouForm ? 'SKU编码' : 'SKU 编码'" required><el-input v-model="sku.sku.value" maxlength="150" show-word-limit @update:model-value="markManual(sku.sku)" /></el-form-item>
-                    <el-form-item v-if="isMiaoshouForm" label="SKU规格名称"><el-input v-model="sku.sku_spec_name.value" placeholder="例如：颜色" @update:model-value="markManual(sku.sku_spec_name)" /><small v-for="warning in sku.sku_spec_name.source !== 'manual' ? sku.sku_spec_name.warnings : []" :key="warning" class="field-source error-text">{{ warning }}</small></el-form-item>
-                    <el-form-item label="规格 1" :required="!isMiaoshouForm"><el-input v-model="sku.spec_1.value" :placeholder="isMiaoshouForm ? '例如：白色' : 'color:Black'" @update:model-value="markManual(sku.spec_1)" /></el-form-item>
-                    <el-form-item label="规格 2"><el-input v-model="sku.spec_2.value" :placeholder="isMiaoshouForm ? '例如：L（可选）' : 'size:L（可选）'" @update:model-value="markManual(sku.spec_2)" /></el-form-item>
-                    <el-form-item label="规格 3"><el-input v-model="sku.spec_3.value" placeholder="可选" @update:model-value="markManual(sku.spec_3)" /></el-form-item>
-                    <el-form-item :label="isMiaoshouForm ? 'SKU价格' : '售价'" required><el-input-number v-model="sku.price.value" :min="automaticPricing ? 0.99 : 0" :precision="2" :disabled="automaticPricing" controls-position="right" @update:model-value="markManual(sku.price)" /></el-form-item>
-                    <el-form-item :label="isMiaoshouForm ? 'SKU库存' : '库存'" required><el-input-number v-model="sku.stock.value" :min="0" :max="99999" :precision="0" controls-position="right" @update:model-value="markManual(sku.stock)" /></el-form-item>
+                    <el-form-item :label="isMiaoshouForm ? 'SKU编码' : 'SKU 编码'" :data-validation-field="`skus.${index}.sku`" required><el-input v-model="sku.sku.value" maxlength="150" show-word-limit @update:model-value="markManual(sku.sku)" /></el-form-item>
+                    <el-form-item v-if="isMiaoshouForm" label="SKU规格名称" :data-validation-field="`skus.${index}.sku_spec_name`"><el-input v-model="sku.sku_spec_name.value" placeholder="例如：颜色" @update:model-value="markManual(sku.sku_spec_name)" /><small v-for="warning in sku.sku_spec_name.source !== 'manual' ? sku.sku_spec_name.warnings : []" :key="warning" class="field-source error-text">{{ warning }}</small></el-form-item>
+                    <el-form-item label="规格 1" :data-validation-field="`skus.${index}.spec_1`" :required="!isMiaoshouForm"><el-input v-model="sku.spec_1.value" :placeholder="isMiaoshouForm ? '例如：白色' : 'color:Black'" @update:model-value="markManual(sku.spec_1)" /></el-form-item>
+                    <el-form-item label="规格 2" :data-validation-field="`skus.${index}.spec_2`"><el-input v-model="sku.spec_2.value" :placeholder="isMiaoshouForm ? '例如：L（可选）' : 'size:L（可选）'" @update:model-value="markManual(sku.spec_2)" /></el-form-item>
+                    <el-form-item label="规格 3" :data-validation-field="`skus.${index}.spec_3`"><el-input v-model="sku.spec_3.value" placeholder="可选" @update:model-value="markManual(sku.spec_3)" /></el-form-item>
+                    <el-form-item :label="isMiaoshouForm ? 'SKU价格' : '售价'" :data-validation-field="`skus.${index}.price`" required><el-input-number v-model="sku.price.value" :min="automaticPricing ? 0.99 : 0" :precision="2" :disabled="automaticPricing" controls-position="right" @update:model-value="markManual(sku.price)" /></el-form-item>
+                    <el-form-item :label="isMiaoshouForm ? 'SKU库存' : '库存'" :data-validation-field="`skus.${index}.stock`" required><el-input-number v-model="sku.stock.value" :min="0" :max="99999" :precision="0" controls-position="right" @update:model-value="markManual(sku.stock)" /></el-form-item>
                   </el-form>
                 </article>
               </div>
             </section>
 
             <section class="form-section">
-              <h2 id="workspace-assets-heading">图片资产</h2>
+              <h2 id="workspace-assets-heading" data-validation-field="assets">图片资产</h2>
               <input ref="assetInput" class="asset-file-input" type="file" multiple accept=".jpg,.jpeg,.png,.webp" aria-label="选择商品图片" @change="onAssetFilesSelected" />
               <div class="asset-sections">
                 <section v-for="section in imageSections" :key="section.key" class="asset-section">

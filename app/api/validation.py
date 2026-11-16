@@ -14,7 +14,7 @@ def validate_product(product: ProductDraft, template_key: str = "amazon-us-v1") 
     if title_review_pending(product):
         preparation_issues.append(ValidationIssue(
             level=IssueLevel.ERROR, code="TITLE_SOURCE_REVIEW_REQUIRED",
-            message="商品名称原图文字核验存在分歧或未完成，请对照原图确认商品标题和主标题",
+            message="商品名称原图文字核验未通过，请在“原图名称核对”中填写商品标题和主标题，并点击“确认以上名称并保存”",
             product_id=product.id, field="main_image_title",
         ))
     saved = product.form_data.get("_preparation")
@@ -24,7 +24,7 @@ def validate_product(product: ProductDraft, template_key: str = "amazon-us-v1") 
         if not preparation_current(product, template_key) or "publication" in saved.get("errors", {}):
             preparation_issues.append(ValidationIssue(
                 level=IssueLevel.ERROR, code="PREPARATION_PUBLICATION_PENDING",
-                message="发布文案需要更新，确认运行后将后台修复；也可手动重译",
+                message="发布文案待更新；补齐阻塞项后点击“确认并运行”将自动更新，也可先手动更新文案",
                 product_id=product.id, field="title",
             ))
     if template_key == "miaoshou-crossborder-v1":
