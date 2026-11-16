@@ -24,6 +24,30 @@ def processing_draft():
 
 
 class ProductPricingTests(TestCase):
+    def test_manual_price_mode_survives_save_and_reload_for_all_templates(self):
+        for template in ("amazon-us-v1", "douyin-miaoshou-v1", "miaoshou-crossborder-v1"):
+            with self.subTest(template=template):
+                stored = processing_draft()
+                stored.form_data["publication_template"] = template
+                record = SimpleNamespace(
+                    id=stored.id, batch_id=uuid4(), version=1, draft=stored.model_dump(mode="json"),
+                )
+                payload = stored.model_dump(mode="json")
+                payload["form_data"]["price_mode"] = "custom"
+                payload["skus"][0]["price"] = {"value": 45.5, "source": "manual", "confirmed": True}
+                payload["skus"][1]["price"]["value"] = 12.99
+                payload["product_width"]["value"] = 100
+                with patch.object(product_routes, "_editable_product", return_value=record), patch.object(
+                    product_routes, "_owned_batch", return_value=SimpleNamespace(template_key=template),
+                ), patch.object(product_routes, "sync_product_children"):
+                    saved = product_routes.patch_product(
+                        stored.id, ProductPatch(version=1, draft=ProductDraft.model_validate(payload)), Mock(), "test",
+                    )
+                restored = ProductDraft.model_validate(saved.model_dump(mode="json"))
+                self.assertEqual(restored.form_data["price_mode"], "custom")
+                self.assertEqual([sku.price.value for sku in restored.skus], [45.5, 12.99])
+                self.assertNotIn("pricing", restored.form_data)
+
     def test_custom_processing_prices_survive_reload_dimension_edits_and_export(self):
         draft = processing_draft()
         draft.form_data["price_mode"] = "custom"

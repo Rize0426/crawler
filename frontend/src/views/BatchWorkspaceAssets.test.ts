@@ -4,7 +4,7 @@ import { flushPromises, shallowMount, type VueWrapper } from '@vue/test-utils'
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query'
 import { createPinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
-import { api, type BatchDetail, type GeneratedImageProduct, type ImportRecord, type ProductDraft, type ValidationIssue } from '../api/client'
+import { api, type BatchDetail, type GeneratedImageProduct, type ImportRecord, type ProductDraft, type ProductPricing, type ValidationIssue } from '../api/client'
 import { useWorkspaceStore } from '../stores/workspace'
 import BatchWorkspaceView from './BatchWorkspaceView.vue'
 
@@ -164,6 +164,110 @@ function mockValidation(issues: ValidationIssue[]) {
 }
 
 const validationTemplates = ['amazon-us-v1', 'douyin-miaoshou-v1', 'miaoshou-crossborder-v1']
+const pricingResult: ProductPricing = {
+  currency: 'CNY', mode: 'domestic', target_margin: '84.00', exchange_rate: '6.6644',
+  volume_cm3: '360.75', production_cost: '2.0613255', production_cost_display: '2.06',
+  raw_price: '12.883284375', rounded_price: '12.88', final_price: '12.99', actual_margin: '84.13',
+}
+
+describe('bulk editing and editable formula pricing', () => {
+  it.each(validationTemplates)('preserves manual prices against late formula results and can resume formula pricing for %s', async (templateKey) => {
+    server.template_key = templateKey
+    const draft = server.products[0]
+    draft.form_data = { price_mode: 'formula', pricing: { final_price: '12.99' }, pricing_settings: { currency: 'CNY' } }
+    draft.product_length.value = 74
+    draft.product_width.value = 65
+    draft.product_height.value = 75
+    draft.skus.push({ ...copy(draft.skus[0]), id: 'sku-2' })
+    vi.mocked(api.previewProductPricing).mockResolvedValue(pricingResult)
+    await mountPage()
+    const price = (index = 0) => wrapper.find(`[data-validation-field="skus.${index}.price"]`).findComponent({ name: 'ElInputNumber' })
+    expect(price().attributes('modelvalue')).toBe('12.99')
+    expect(price().attributes('disabled')).toBeUndefined()
+    let resolve!: (result: ProductPricing) => void
+    vi.mocked(api.previewProductPricing).mockImplementationOnce(() => new Promise((done) => { resolve = done }))
+    wrapper.find('[data-validation-field="product_height"]').findComponent({ name: 'ElInputNumber' }).vm.$emit('update:modelValue', 80)
+    await flushPromises()
+    price().vm.$emit('update:modelValue', 45.5)
+    await flushPromises()
+    expect(wrapper.find('[aria-label="价格设置"]').findComponent({ name: 'ElSelect' }).props('modelValue')).toBe('custom')
+    expect(wrapper.find('[aria-label="商品定价"]').exists()).toBe(false)
+    resolve({ ...pricingResult, final_price: '99.99' })
+    await flushPromises()
+    wrapper.find('[data-validation-field="product_width"]').findComponent({ name: 'ElInputNumber' }).vm.$emit('update:modelValue', 70)
+    await flushPromises()
+    expect(price().attributes('modelvalue')).toBe('45.5')
+    expect(price(1).attributes('modelvalue')).toBe('12.99')
+    await wrapper.find('#workspace-save').trigger('click')
+    await flushPromises()
+    expect(server.products[0].form_data.price_mode).toBe('custom')
+    expect(server.products[0].form_data).not.toHaveProperty('pricing')
+    expect(server.products[0].skus.map((sku) => sku.price.value)).toEqual([45.5, 12.99])
+    expect(server.products[0].skus[0].price).toMatchObject({ source: 'manual', confirmed: true })
+    wrapper.find('[aria-label="价格设置"]').findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', 'formula')
+    await flushPromises()
+    expect(wrapper.find('[aria-label="商品定价"]').exists()).toBe(true)
+    expect(price().attributes('modelvalue')).toBe('12.99')
+    expect(price(1).attributes('modelvalue')).toBe('12.99')
+    expect(api.previewProductPricing).toHaveBeenLastCalledWith([74, 70, 80], expect.objectContaining({
+      mode: templateKey === 'douyin-miaoshou-v1' ? 'domestic' : 'overseas',
+    }))
+  })
+
+  it.each(validationTemplates)('bulk updates prices for all selected SKUs while retaining other product edits for %s', async (templateKey) => {
+    server.template_key = templateKey
+    server.products[0].form_data.price_mode = 'formula'
+    const second = copy(server.products[0])
+    second.id = 'product-2'
+    second.skus.push({ ...copy(second.skus[0]), id: 'sku-2' })
+    const third = copy(second)
+    third.id = 'product-3'
+    server.products.push(second, third)
+    await mountPage()
+    await wrapper.find('[data-validation-field="title"] input').setValue('Keep current unsaved title')
+    await wrapper.find('#workspace-bulk-edit').trigger('click')
+    wrapper.find('[data-label="选择商品"]').findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', ['product-2'])
+    wrapper.find('[data-label="修改字段"]').findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', 'price')
+    await flushPromises()
+    wrapper.find('[data-label="批量修改值"]').findComponent({ name: 'ElInputNumber' }).vm.$emit('update:modelValue', 35.5)
+    await flushPromises()
+    await wrapper.findAll('button').find((button) => button.text() === '应用到所选商品')!.trigger('click')
+    await wrapper.findAll('.product-item')[1].trigger('click')
+    expect(wrapper.find('[aria-label="价格设置"]').findComponent({ name: 'ElSelect' }).props('modelValue')).toBe('custom')
+    expect(wrapper.findAll('[data-validation-field$=".price"] el-input-number-stub').map((input) => input.attributes('modelvalue'))).toEqual(['35.5', '35.5'])
+    await wrapper.find('#workspace-save').trigger('click')
+    await flushPromises()
+    expect(server.products[0].title.value).toBe('Keep current unsaved title')
+    expect(server.products[0].form_data.price_mode).toBe('formula')
+    expect(server.products[1].form_data.price_mode).toBe('custom')
+    expect(server.products[1].skus.map((sku) => sku.price.value)).toEqual([35.5, 35.5])
+    expect(server.products[2]).toEqual(third)
+  })
+
+  it('validates bulk values before applying any changes and resets the input on field changes', async () => {
+    await mountPage()
+    await wrapper.find('#workspace-bulk-edit').trigger('click')
+    wrapper.find('[data-label="选择商品"]').findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', ['product-1'])
+    const fieldSelect = wrapper.find('[data-label="修改字段"]').findComponent({ name: 'ElSelect' })
+    fieldSelect.vm.$emit('update:modelValue', 'stock')
+    await flushPromises()
+    const input = () => wrapper.find('[data-label="批量修改值"]').findComponent({ name: 'ElInputNumber' })
+    expect(input().attributes('modelvalue')).toBe('100')
+    input().vm.$emit('update:modelValue', -1)
+    await flushPromises()
+    await wrapper.findAll('button').find((button) => button.text() === '应用到所选商品')!.trigger('click')
+    expect(wrapper.find('.test-dialog').exists()).toBe(true)
+    expect(wrapper.find('.workspace-actions').text()).not.toContain('未保存')
+    fieldSelect.vm.$emit('update:modelValue', 'pricing_settings.discount')
+    await flushPromises()
+    expect(input().attributes('modelvalue')).toBe('10')
+    expect(wrapper.find('[data-label="清空字段"]').exists()).toBe(false)
+    fieldSelect.vm.$emit('update:modelValue', 'price_mode')
+    await flushPromises()
+    expect(wrapper.find('[data-label="批量修改值"]').findComponent({ name: 'ElSelect' }).text()).toContain('公式定价')
+    expect(wrapper.find('[data-label="清空字段"]').exists()).toBe(false)
+  })
+})
 
 describe('run validation and conflict recovery', () => {
   it.each(validationTemplates)('opens a blocking checklist outside the import scroller and counts only errors for %s', async (templateKey) => {
@@ -510,7 +614,7 @@ describe('workspace navigation and import monitor', () => {
     server.template_key = 'douyin-miaoshou-v1'
     server.products[0].form_data.product_processing_profile = 'miaoshou-v1'
     await mountPage()
-    wrapper.find('[aria-label="价格设置"]').findComponent({ name: 'ElCheckbox' }).vm.$emit('update:modelValue', true)
+    wrapper.find('[aria-label="价格设置"]').findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', 'custom')
     await flushPromises()
     expect(wrapper.find('[aria-label="商品定价"]').exists()).toBe(false)
     wrapper.find('[data-label="SKU价格"]').findComponent({ name: 'ElInputNumber' }).vm.$emit('update:modelValue', 45)
@@ -526,7 +630,7 @@ describe('workspace navigation and import monitor', () => {
     server.products[0].skus[0].price.value = 38
     await mountPage()
     expect(api.previewProductPricing).not.toHaveBeenCalled()
-    expect(wrapper.find('[aria-label="价格设置"]').findComponent({ name: 'ElCheckbox' }).attributes('modelvalue')).toBe('true')
+    expect(wrapper.find('[aria-label="价格设置"]').findComponent({ name: 'ElSelect' }).props('modelValue')).toBe('custom')
     await wrapper.find('#workspace-save').trigger('click')
     await flushPromises()
     expect(server.products[0].skus[0].price.value).toBe(38)
@@ -1178,7 +1282,7 @@ describe('single-product image actions', () => {
     const priceInput = () => wrapper.findAll('[data-label="SKU价格"]').map(
       (row) => row.findComponent({ name: 'ElInputNumber' }),
     )
-    expect(priceInput()[0].attributes('disabled')).toBe('true')
+    expect(priceInput()[0].attributes('disabled')).toBeUndefined()
     await wrapper.findAll('button').find((button) => button.text() === '新增变体')!.trigger('click')
     await flushPromises()
     expect(priceInput()).toHaveLength(2)
@@ -1210,7 +1314,7 @@ describe('single-product image actions', () => {
     await mountPage()
     expect(api.previewProductPricing).not.toHaveBeenCalled()
     expect(wrapper.find('[aria-label="商品定价"]').exists()).toBe(false)
-    expect(wrapper.find('[data-label="售价"]').findComponent({ name: 'ElInputNumber' }).attributes('disabled')).toBe('false')
+    expect(wrapper.find('[data-label="售价"]').findComponent({ name: 'ElInputNumber' }).attributes('disabled')).toBeUndefined()
   })
 
   it('renders the Miaoshou 17-column input form instead of Amazon-only fields', async () => {

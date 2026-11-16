@@ -36,7 +36,7 @@ import { useWorkspaceStore } from '../stores/workspace'
 import { confirmMissingMainImageFields } from '../utils/mainImageFields'
 import { copyText } from '../utils/clipboard'
 import { productExecutionInfo, productStageLabel } from '../utils/pipelineProgress'
-import { applyBulkField, defaultCustomPricing, draftFingerprint, type BulkField } from '../utils/productEditing'
+import { applyBulkField, bulkFieldDefinitions, bulkValueError, defaultCustomPricing, draftFingerprint, getPricingSettings, priceModeOptions, setPriceMode, type BulkField } from '../utils/productEditing'
 import PageHeader from '../components/PageHeader.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import WorkspaceHelp from '../components/WorkspaceHelp.vue'
@@ -261,22 +261,21 @@ const xiaohongshuWeight = computed({
     }
   },
 })
-const customPricing = computed({
-  get: () => !localDraft.value || defaultCustomPricing(localDraft.value, templateKey.value),
-  set: (value: boolean) => {
+const priceMode = computed({
+  get: () => !localDraft.value || defaultCustomPricing(localDraft.value, templateKey.value) ? 'custom' : 'formula',
+  set: (value: string) => {
     if (!localDraft.value) return
-    localDraft.value.form_data.price_mode = value ? 'custom' : 'formula'
-    if (value) delete localDraft.value.form_data.pricing
-    else localDraft.value.form_data.pricing_settings = { ...pricingSettings.value }
+    setPriceMode(localDraft.value, value, templateKey.value)
   },
 })
-const automaticPricing = computed(() => Boolean(localDraft.value) && !customPricing.value)
-const pricingSettings = computed(() => ({
-  mode: isOverseasPricing.value ? 'overseas' : 'domestic',
-  currency: 'CNY',
-  exchange_rate: 6.6644, target_margin: isOverseasPricing.value ? 0.9656 : 0.84, discount: 1,
-  ...(localDraft.value?.form_data.pricing_settings as Record<string, unknown> ?? {}),
-}))
+const automaticPricing = computed(() => Boolean(localDraft.value) && priceMode.value === 'formula')
+const pricingSettings = computed(() => getPricingSettings(localDraft.value, templateKey.value))
+function setSkuPrice(sku: ProductDraft['skus'][number], value: number | undefined) {
+  if (!localDraft.value || editingLocked.value) return
+  priceMode.value = 'custom'
+  sku.price.value = value ?? null
+  markManual(sku.price)
+}
 function setPricingSetting(key: string, value: unknown) {
   if (localDraft.value) localDraft.value.form_data.pricing_settings = { ...pricingSettings.value, [key]: value }
 }
@@ -314,9 +313,10 @@ const pricingError = computed(() => {
   if (!validPricingDimensions.value) return '请补充完整且大于零的商品长、宽、高（mm）'
   return pricingPreview.error.value?.message ?? ''
 })
-watch([() => pricingPreview.data.value, automaticPricing, validPricingDimensions, () => localDraft.value?.skus.length], ([pricing, automatic, valid]) => {
+watch([() => pricingPreview.data.value, automaticPricing, validPricingDimensions, () => localDraft.value?.skus.length, () => pricingPreview.error.value], ([pricing, automatic, valid, , error]) => {
   if (!automatic || !localDraft.value) return
-  for (const sku of localDraft.value.skus) sku.price.value = valid && pricing ? Number(pricing.final_price) : null
+  if (valid && !pricing && !error) return
+  for (const sku of localDraft.value.skus) sku.price.value = valid && pricing && !error ? Number(pricing.final_price) : null
 }, { immediate: true })
 const resultFileLabel = computed(() => isCrossborder.value ? '妙手跨境批量导入 XLSX' : isMiaoshouForm.value ? '妙手批量导入 XLSX' : 'Amazon 批量导入 XLSX')
 const imageStrategyLabels: Record<string, string> = {
@@ -739,37 +739,23 @@ async function beforeTabLeave() {
   return await confirmUnsavedAction()
 }
 
-const bulkFields = computed(() => [
-  { value: 'title_prefix', label: '商品标题前缀' }, { value: 'title_suffix', label: '商品标题后缀' },
-  { value: 'stock', label: '全部 SKU 库存' },
-  ...(isMiaoshouForm.value ? [{ value: 'material', label: '材质' }] : []),
-  ...(isAmazonForm.value ? [
-    { value: 'category_id', label: '平台类目 ID' }, { value: 'brand_id', label: '品牌 ID' },
-    { value: 'size_template_id', label: '尺码模板 ID' },
-  ] : []),
-  ...(isDomesticMiaoshou.value ? [
-    { value: 'xiaohongshu.brand', label: '小红书品牌' }, { value: 'xiaohongshu.category', label: '小红书类目' },
-    { value: 'xiaohongshu.freight_template', label: '小红书运费模板' },
-    { value: 'xiaohongshu.logistics_plan', label: '小红书物流方案' },
-    { value: 'xiaohongshu.return_policy', label: '小红书七天无理由退货' },
-    { value: 'xiaohongshu.size', label: '小红书模板尺码' },
-    { value: 'xiaohongshu.weight_grams', label: '小红书重量（g）' },
-  ] : []),
-])
+const bulkFields = computed(() => bulkFieldDefinitions(templateKey.value))
+const selectedBulkField = computed(() => bulkFields.value.find((field) => field.value === bulkField.value))
+watch(bulkField, () => {
+  bulkValue.value = ''
+  bulkNumber.value = selectedBulkField.value?.defaultValue ?? null
+  bulkClear.value = false
+})
 function applyBulkEdit() {
   if (editingLocked.value || !bulkProductIds.value.length) return
-  const numeric = ['stock', 'xiaohongshu.weight_grams'].includes(bulkField.value)
+  const field = selectedBulkField.value
+  if (!field) return
+  const numeric = field.input === 'number'
   const value = bulkClear.value ? null : numeric ? bulkNumber.value
     : ['title_prefix', 'title_suffix'].includes(bulkField.value) ? bulkValue.value : bulkValue.value.trim()
-  if (!bulkClear.value && numeric && (value === null || !Number.isFinite(value) || Number(value) < (bulkField.value === 'stock' ? 0 : 1)
-    || (bulkField.value === 'stock' && !Number.isInteger(value)))) {
-    ElMessage.error('请填写有效数值，库存必须为非负整数')
-    return
-  }
-  if (['category_id', 'brand_id', 'size_template_id'].includes(bulkField.value) && value !== null
-    && (!/^\d{1,6}$/.test(String(value))
-      || (bulkField.value === 'category_id' && (Number(value) < 1 || Number(value) > 99999)))) {
-    ElMessage.error('类目 ID 为 1-99999；品牌和尺码模板 ID 为 0-999999')
+  const error = numeric && !bulkClear.value && value === null ? `请填写${field.label}` : bulkValueError(field, value)
+  if (error) {
+    ElMessage.error(error)
     return
   }
   const changes: ProductDraft[] = []
@@ -777,10 +763,11 @@ function applyBulkEdit() {
     const source = draftCache.value[id] ?? products.value.find((product) => product.id === id)
     if (!source) continue
     const draft = cloneDraft(source)
-    applyBulkField(draft, bulkField.value, value)
-    if (String(draft.title.value ?? '').length > (selectedTemplate.value?.title_max_length ?? 150)
-      || String(draft.listing.english_title.value ?? '').length > (selectedTemplate.value?.title_max_length ?? 150)) {
-      ElMessage.error('添加前后缀后标题超过模板长度限制，未应用任何修改')
+    applyBulkField(draft, bulkField.value, value, templateKey.value)
+    if (['title', 'title_prefix', 'title_suffix', 'listing.english_title'].includes(bulkField.value)
+      && (String(draft.title.value ?? '').length > (selectedTemplate.value?.title_max_length ?? 150)
+      || String(draft.listing.english_title.value ?? '').length > (selectedTemplate.value?.title_max_length ?? 150))) {
+      ElMessage.error('修改后标题超过模板长度限制，未应用任何修改')
       return
     }
     changes.push(draft)
@@ -1128,7 +1115,7 @@ function issueGuidance(issue: ValidationIssue) {
     return '此项不阻止启动。补齐阻塞项后点击“确认并运行”，系统会在后台更新文案；也可先手动更新。生图前仍会严格校验。'
   }
   if (issue.field?.endsWith('.price') && automaticPricing.value && issue.product_id === localDraft.value?.id) {
-    return '当前使用自动定价，请补齐商品长、宽、高；如需手填售价，请先勾选“自定义价格”。'
+    return '当前使用公式定价，请补齐商品长、宽、高，或直接填写 SKU 售价以切换为自定义价格。'
   }
   return '点击“去处理”定位到对应商品和字段，修正后保存并重新校验。'
 }
@@ -1635,7 +1622,7 @@ onBeforeUnmount(() => {
             </section>
 
             <section class="form-section" aria-label="价格设置" data-validation-field="pricing">
-              <div id="workspace-pricing-heading" class="section-heading"><h2>价格设置</h2><el-checkbox v-model="customPricing" :disabled="editingLocked">自定义价格</el-checkbox></div>
+              <div id="workspace-pricing-heading" class="section-heading"><h2>价格设置</h2><el-select v-model="priceMode" class="pricing-mode-select" aria-label="价格模式" :disabled="editingLocked"><el-option v-for="option in priceModeOptions" :key="option.value" :value="option.value" :label="option.label" /></el-select></div>
             </section>
             <section v-if="automaticPricing" class="form-section" aria-label="商品定价">
               <div class="section-heading"><h2>{{ isOverseasPricing ? '国外定价' : '国内定价' }}（{{ pricingCurrency }}）</h2><span v-if="pricingPreview.isFetching.value">计算中...</span></div>
@@ -1685,7 +1672,7 @@ onBeforeUnmount(() => {
                     <el-form-item label="规格 1" :data-validation-field="`skus.${index}.spec_1`" :required="!isMiaoshouForm"><el-input v-model="sku.spec_1.value" :placeholder="isMiaoshouForm ? '例如：白色' : 'color:Black'" @update:model-value="markManual(sku.spec_1)" /></el-form-item>
                     <el-form-item label="规格 2" :data-validation-field="`skus.${index}.spec_2`"><el-input v-model="sku.spec_2.value" :placeholder="isMiaoshouForm ? '例如：L（可选）' : 'size:L（可选）'" @update:model-value="markManual(sku.spec_2)" /></el-form-item>
                     <el-form-item label="规格 3" :data-validation-field="`skus.${index}.spec_3`"><el-input v-model="sku.spec_3.value" placeholder="可选" @update:model-value="markManual(sku.spec_3)" /></el-form-item>
-                    <el-form-item :label="isMiaoshouForm ? 'SKU价格' : '售价'" :data-validation-field="`skus.${index}.price`" required><el-input-number v-model="sku.price.value" :min="automaticPricing ? 0.99 : 0" :precision="2" :disabled="automaticPricing" controls-position="right" @update:model-value="markManual(sku.price)" /></el-form-item>
+                    <el-form-item :label="isMiaoshouForm ? 'SKU价格' : '售价'" :data-validation-field="`skus.${index}.price`" required><el-input-number :model-value="sku.price.value" :min="0" :precision="2" controls-position="right" @update:model-value="setSkuPrice(sku, $event)" /></el-form-item>
                     <el-form-item :label="isMiaoshouForm ? 'SKU库存' : '库存'" :data-validation-field="`skus.${index}.stock`" required><el-input-number v-model="sku.stock.value" :min="0" :max="99999" :precision="0" controls-position="right" @update:model-value="markManual(sku.stock)" /></el-form-item>
                   </el-form>
                 </article>
@@ -1816,18 +1803,18 @@ onBeforeUnmount(() => {
       </el-tab-pane>
     </el-tabs>
 
-    <el-dialog v-model="bulkDialog" title="批量修改商品" width="640px" :close-on-click-modal="false">
-      <el-form label-position="top">
+    <el-dialog v-model="bulkDialog" title="批量修改商品" width="640px" class="bulk-edit-dialog" :close-on-click-modal="false">
+      <el-form label-position="top" :disabled="editingLocked">
         <el-form-item label="选择商品">
           <el-checkbox :model-value="bulkProductIds.length === products.length" :indeterminate="bulkProductIds.length > 0 && bulkProductIds.length < products.length" @update:model-value="bulkProductIds = $event ? products.map(product => product.id) : []">全选</el-checkbox>
           <el-select v-model="bulkProductIds" multiple filterable placeholder="选择要修改的商品" class="bulk-product-select"><el-option v-for="product in products" :key="product.id" :value="product.id" :label="String(draftCache[product.id]?.title.value || product.title.value || product.spu.value || '未命名商品')" /></el-select>
         </el-form-item>
-        <el-form-item label="修改字段"><el-select v-model="bulkField" @change="bulkValue = ''; bulkClear = false"><el-option v-for="field in bulkFields" :key="field.value" :value="field.value" :label="field.label" /></el-select></el-form-item>
-        <el-form-item v-if="!['title_prefix', 'title_suffix'].includes(bulkField)" label="清空字段"><el-checkbox v-model="bulkClear">清空所选字段</el-checkbox></el-form-item>
+        <el-form-item label="修改字段"><el-select v-model="bulkField" filterable><el-option v-for="field in bulkFields" :key="field.value" :value="field.value" :label="field.label" /></el-select></el-form-item>
+        <el-form-item v-if="selectedBulkField?.clearable !== false" label="清空字段"><el-checkbox v-model="bulkClear">清空所选字段</el-checkbox></el-form-item>
         <el-form-item v-if="!bulkClear" label="批量修改值">
-          <el-input-number v-if="['stock', 'xiaohongshu.weight_grams'].includes(bulkField)" v-model="bulkNumber" :min="bulkField === 'stock' ? 0 : 1" :precision="bulkField === 'stock' ? 0 : 2" controls-position="right" />
-          <el-select v-else-if="bulkField === 'xiaohongshu.return_policy'" v-model="bulkValue" clearable><el-option label="支持" value="支持" /><el-option label="不支持" value="不支持" /></el-select>
-          <el-input v-else v-model="bulkValue" :maxlength="bulkField === 'xiaohongshu.category' ? 500 : 200" clearable />
+          <el-input-number v-if="selectedBulkField?.input === 'number'" v-model="bulkNumber" :min="selectedBulkField.min" :max="selectedBulkField.max" :precision="selectedBulkField.precision" controls-position="right" />
+          <el-select v-else-if="selectedBulkField?.input === 'select'" v-model="bulkValue"><el-option v-for="option in selectedBulkField.options" :key="option.value" :label="option.label" :value="option.value" /></el-select>
+          <el-input v-else v-model="bulkValue" :type="selectedBulkField?.input === 'textarea' ? 'textarea' : 'text'" :rows="4" :maxlength="selectedBulkField?.maxLength" clearable />
         </el-form-item>
       </el-form>
       <template #footer><el-button @click="bulkDialog = false">取消</el-button><el-button type="primary" :icon="Check" :disabled="!bulkProductIds.length || editingLocked" @click="applyBulkEdit">应用到所选商品</el-button></template>

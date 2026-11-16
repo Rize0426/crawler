@@ -321,6 +321,8 @@ button:disabled { cursor: not-allowed; }
 .form-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 16px; }
 .form-grid .el-input-number { width: 100%; }
 .bulk-product-select { width: 100%; margin-top: 8px; }
+.bulk-edit-dialog { max-width: calc(100vw - 32px); }
+.bulk-edit-dialog .el-select, .bulk-edit-dialog .el-input-number { width: 100%; }
 .form-field-wide { grid-column: 1 / -1; }
 .field-source { display: block; width: 100%; margin-top: 4px; color: var(--text-muted); font-size: 13px; line-height: 1.5; }
 .sku-table { border: 1px solid #e0e6e8; }
@@ -462,6 +464,7 @@ button:disabled { cursor: not-allowed; }
 .single-image-page > .el-progress { margin-bottom: 14px; }
 .pricing-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 16px; margin: 16px 0 0; }
 .pricing-currency { width: 160px; max-width: 100%; }
+.pricing-mode-select { width: 160px; max-width: 100%; }
 .pricing-currency .el-segmented__item { min-width: 64px; }
 .pricing-summary > div { min-width: 0; }
 .pricing-summary dt { color: var(--text-secondary); font-size: 14px; }
