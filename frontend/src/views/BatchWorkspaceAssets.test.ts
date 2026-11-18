@@ -61,6 +61,7 @@ let queryClient: QueryClient
 class TestEventSource {
   static instances: TestEventSource[] = []
   onerror: (() => Promise<void>) | null = null
+  onopen: (() => void) | null = null
   close = vi.fn()
   addEventListener = vi.fn()
   constructor(public url: string) { TestEventSource.instances.push(this) }
@@ -106,7 +107,7 @@ beforeEach(() => {
     key: 'amazon-us-v1', label: 'Amazon 美国站表单', platform: 'amazon', marketplace: 'us',
     language: 'en-US', rules_summary: '英文 Listing 与 Amazon 美国站字段限制',
     form_profile: 'amazon-us-v1', title_label: '英文标题', title_min_length: 30,
-    title_max_length: 150, title_language: 'en', spec_format: 'key:value', spec_required: true,
+    title_max_length: 150, title_language: 'en', spec_format: 'key:value', spec_required: true, max_spec_dimensions: 3,
     image_profile: 'amazon-detail-four-v1', export_profile: 'amazon-us',
   }])
   vi.mocked(api.listImports).mockResolvedValue([])
@@ -169,6 +170,68 @@ const pricingResult: ProductPricing = {
   volume_cm3: '360.75', production_cost: '2.0613255', production_cost_display: '2.06',
   raw_price: '12.883284375', rounded_price: '12.88', final_price: '12.99', actual_margin: '84.13',
 }
+
+describe('template form repairs', () => {
+  it.each(['Updated copy', ''])('saves manual Listing edits including intentional clearing (%s)', async (value) => {
+    const listing = server.products[0].listing
+    for (const target of [...listing.bullet_points, listing.description, listing.search_terms]) {
+      Object.assign(target, { value: 'Old generated copy', source: 'llm', confirmed: false })
+    }
+    await mountPage()
+    for (const path of [
+      ...[0, 1, 2, 3, 4].map((index) => `listing.bullet_points.${index}`),
+      'listing.description', 'listing.search_terms',
+    ]) {
+      await wrapper.find(`[data-validation-field="${path}"] input`).setValue(value)
+    }
+    await wrapper.find('#workspace-save').trigger('click')
+    await flushPromises()
+    const saved = server.products[0].listing
+    for (const target of [...saved.bullet_points, saved.description, saved.search_terms]) {
+      expect(target).toMatchObject({ value, source: 'manual', confirmed: true })
+    }
+  })
+
+  it('distinguishes the source name from the actual Amazon publication title', async () => {
+    server.products[0].listing.english_title.value = 'Current English Publication Title'
+    await mountPage()
+    expect(wrapper.find('[data-validation-field="title"]').attributes('data-label')).toBe('商品原始名称')
+    expect(wrapper.find('[data-validation-field="title"]').text()).toContain('导出使用 Listing 发布英文标题')
+    await wrapper.find('[data-validation-field="title"] input').setValue('核对后的原始名称')
+    await wrapper.find('[data-validation-field="listing.english_title"] input').setValue('Updated English Publication Title')
+    await wrapper.find('#workspace-save').trigger('click')
+    await flushPromises()
+    expect(server.products[0].title.value).toBe('核对后的原始名称')
+    expect(server.products[0].listing.english_title).toMatchObject({
+      value: 'Updated English Publication Title', source: 'manual', confirmed: true,
+    })
+  })
+
+  it.each(validationTemplates)('limits new spec fields and bulk options to the template for %s', async (key) => {
+    server.template_key = key
+    await mountPage()
+    const crossborder = key === 'miaoshou-crossborder-v1'
+    expect(wrapper.find('[data-validation-field="skus.0.spec_3"]').exists()).toBe(!crossborder)
+    await wrapper.find('#workspace-bulk-edit').trigger('click')
+    const fieldSelect = wrapper.find('[data-label="修改字段"]')
+    expect(fieldSelect.find('option[value="spec_3"]').exists()).toBe(!crossborder)
+    expect(wrapper.find('.sku-row-actions').findComponent({ name: 'ElCheckbox' }).exists()).toBe(true)
+  })
+
+  it('keeps a historical crossborder third spec visible for explicit cleanup', async () => {
+    server.template_key = 'miaoshou-crossborder-v1'
+    server.products[0].skus[0].spec_3.value = 'Large'
+    await mountPage()
+    const third = wrapper.find('[data-validation-field="skus.0.spec_3"]')
+    expect(third.text()).toContain('仅支持两列规格')
+    expect(third.find<HTMLInputElement>('input').element.value).toBe('Large')
+    await third.find('input').setValue('')
+    await wrapper.find('#workspace-save').trigger('click')
+    await flushPromises()
+    expect(server.products[0].skus[0].spec_3).toMatchObject({ value: '', source: 'manual', confirmed: true })
+    expect(wrapper.find('[data-validation-field="skus.0.spec_3"]').exists()).toBe(false)
+  })
+})
 
 describe('bulk editing and editable formula pricing', () => {
   it.each(validationTemplates)('preserves manual prices against late formula results and can resume formula pricing for %s', async (templateKey) => {
@@ -438,11 +501,11 @@ describe('workspace navigation and import monitor', () => {
     second.title.value = 'Second title'
     server.products.push(second)
     await mountPage()
-    await wrapper.find('[data-label="商品标题"] input').setValue('Edited first title')
+    await wrapper.find('[data-validation-field="title"] input').setValue('Edited first title')
     await wrapper.findAll('.product-item')[1].trigger('click')
     await wrapper.find('[data-label="品牌 ID"] input').setValue('22')
     await wrapper.findAll('.product-item')[0].trigger('click')
-    expect(wrapper.find<HTMLInputElement>('[data-label="商品标题"] input').element.value).toBe('Edited first title')
+    expect(wrapper.find<HTMLInputElement>('[data-validation-field="title"] input').element.value).toBe('Edited first title')
     expect(wrapper.find('.workspace-actions').text()).toContain('2 个商品未保存')
     expect(api.saveProduct).not.toHaveBeenCalled()
     await wrapper.find('#workspace-save').trigger('click')
@@ -455,16 +518,16 @@ describe('workspace navigation and import monitor', () => {
 
   it('preserves unsaved edits when polling receives a newer server version', async () => {
     await mountPage()
-    await wrapper.find('[data-label="商品标题"] input').setValue('Local edited title')
+    await wrapper.find('[data-validation-field="title"] input').setValue('Local edited title')
     server.products[0].title.value = 'Remote edited title'
     server.products[0].version++
     await queryClient.invalidateQueries({ queryKey: ['batch', 'batch-1'] })
     await flushPromises()
-    expect(wrapper.find<HTMLInputElement>('[data-label="商品标题"] input').element.value).toBe('Local edited title')
+    expect(wrapper.find<HTMLInputElement>('[data-validation-field="title"] input').element.value).toBe('Local edited title')
     expect(wrapper.findComponent({ name: 'ElAlert' }).attributes('title')).toContain('服务器版本已更新')
     await wrapper.findAll('button').find(button => button.text() === '载入服务器版本')!.trigger('click')
     await flushPromises()
-    expect(wrapper.find<HTMLInputElement>('[data-label="商品标题"] input').element.value).toBe('Remote edited title')
+    expect(wrapper.find<HTMLInputElement>('[data-validation-field="title"] input').element.value).toBe('Remote edited title')
     expect(wrapper.find('.workspace-actions').text()).not.toContain('未保存')
   })
 
@@ -473,16 +536,16 @@ describe('workspace navigation and import monitor', () => {
     second.id = 'product-2'
     server.products.push(second)
     await mountPage()
-    await wrapper.find('[data-label="商品标题"] input').setValue('First edit')
+    await wrapper.find('[data-validation-field="title"] input').setValue('First edit')
     await wrapper.findAll('.product-item')[1].trigger('click')
-    await wrapper.find('[data-label="商品标题"] input').setValue('Second edit')
+    await wrapper.find('[data-validation-field="title"] input').setValue('Second edit')
     vi.mocked(api.saveProduct).mockImplementationOnce(async (draft) => {
       server.products[0] = { ...copy(draft), version: 2 }
       return copy(server.products[0])
     }).mockRejectedValueOnce(new Error('Network unavailable'))
     await wrapper.find('#workspace-save').trigger('click')
     await flushPromises()
-    expect(wrapper.find<HTMLInputElement>('[data-label="商品标题"] input').element.value).toBe('Second edit')
+    expect(wrapper.find<HTMLInputElement>('[data-validation-field="title"] input').element.value).toBe('Second edit')
     expect(wrapper.find('.workspace-actions').text()).toContain('1 个商品未保存')
     await wrapper.find('#workspace-save').trigger('click')
     await flushPromises()
@@ -492,7 +555,7 @@ describe('workspace navigation and import monitor', () => {
 
   it('warns before leaving review and keeps changes if saving fails or the user stays', async () => {
     await mountPage()
-    await wrapper.find('[data-label="商品标题"] input').setValue('Pending edit')
+    await wrapper.find('[data-validation-field="title"] input').setValue('Pending edit')
     const leave = wrapper.findComponent({ name: 'ElTabs' }).props('beforeLeave') as (next: string) => Promise<boolean>
     const cancelled = leave('results')
     await flushPromises()
@@ -505,7 +568,7 @@ describe('workspace navigation and import monitor', () => {
     await wrapper.findAll('button').find(button => button.text() === '保存并继续')!.trigger('click')
     await flushPromises()
     expect(wrapper.findAllComponents({ name: 'ElAlert' }).some(alert => alert.attributes('title') === 'Offline')).toBe(true)
-    expect(wrapper.find<HTMLInputElement>('[data-label="商品标题"] input').element.value).toBe('Pending edit')
+    expect(wrapper.find<HTMLInputElement>('[data-validation-field="title"] input').element.value).toBe('Pending edit')
     await wrapper.findAll('button').find(button => button.text() === '保存并继续')!.trigger('click')
     expect(await saved).toBe(true)
     expect(server.products[0].title.value).toBe('Pending edit')
@@ -516,18 +579,18 @@ describe('workspace navigation and import monitor', () => {
     second.id = 'product-2'
     server.products.push(second)
     await mountPage()
-    await wrapper.find('[data-label="商品标题"] input').setValue('Discard first')
+    await wrapper.find('[data-validation-field="title"] input').setValue('Discard first')
     await wrapper.findAll('.product-item')[1].trigger('click')
-    await wrapper.find('[data-label="商品标题"] input').setValue('Discard second')
+    await wrapper.find('[data-validation-field="title"] input').setValue('Discard second')
     const leave = wrapper.findComponent({ name: 'ElTabs' }).props('beforeLeave') as () => Promise<boolean>
     const pending = leave()
     await flushPromises()
     await wrapper.findAll('button').find(button => button.text() === '放弃修改并继续')!.trigger('click')
     expect(await pending).toBe(true)
     expect(api.saveProduct).not.toHaveBeenCalled()
-    expect(wrapper.find<HTMLInputElement>('[data-label="商品标题"] input').element.value).toBe('Original title')
+    expect(wrapper.find<HTMLInputElement>('[data-validation-field="title"] input').element.value).toBe('Original title')
     await wrapper.findAll('.product-item')[0].trigger('click')
-    expect(wrapper.find<HTMLInputElement>('[data-label="商品标题"] input').element.value).toBe('Original title')
+    expect(wrapper.find<HTMLInputElement>('[data-validation-field="title"] input').element.value).toBe('Original title')
     expect(wrapper.find('.workspace-actions').text()).not.toContain('未保存')
     expect(await leave()).toBe(true)
   })
@@ -570,7 +633,7 @@ describe('workspace navigation and import monitor', () => {
     const clean = new Event('beforeunload', { cancelable: true })
     window.dispatchEvent(clean)
     expect(clean.defaultPrevented).toBe(false)
-    await wrapper.find('[data-label="商品标题"] input').setValue('Pending edit')
+    await wrapper.find('[data-validation-field="title"] input').setValue('Pending edit')
     const dirty = new Event('beforeunload', { cancelable: true })
     window.dispatchEvent(dirty)
     expect(dirty.defaultPrevented).toBe(true)
@@ -586,12 +649,15 @@ describe('workspace navigation and import monitor', () => {
     wrapper.find('[data-label="选择商品"]').findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', ['product-1'])
     await wrapper.find('[data-label="批量修改值"] input').setValue('New ')
     await wrapper.findAll('button').find((button) => button.text() === '应用到所选商品')!.trigger('click')
-    expect(wrapper.find<HTMLInputElement>('[data-label="商品标题"] input').element.value).toBe('New Original title')
+    expect(wrapper.find<HTMLInputElement>('[data-validation-field="title"] input').element.value).toBe('Original title')
+    expect(wrapper.find<HTMLInputElement>('[data-validation-field="listing.english_title"] input').element.value).toBe('New Original title')
     await wrapper.find('#workspace-save').trigger('click')
     await flushPromises()
     expect(server.products[0].brand_id.value).toBe('42')
-    expect(server.products[0].title.value).toBe('New Original title')
+    expect(server.products[0].title.value).toBe('Original title')
+    expect(server.products[0].listing.english_title.value).toBe('New Original title')
     expect(server.products[1].title.value).toBe('Original title')
+    expect(server.products[1].listing.english_title.value).toBeNull()
   })
 
   it('bulk clearing removes product Xiaohongshu overrides for shared inheritance', async () => {
@@ -991,6 +1057,22 @@ describe('live result updates', () => {
     await vi.advanceTimersByTimeAsync(2500)
     expect(TestEventSource.instances).toHaveLength(2)
   })
+
+  it('uses the batch event snapshot without another full detail request', async () => {
+    server.status = 'running'
+    await mountPage()
+    useWorkspaceStore().activeTab = 'progress'
+    await flushPromises()
+    const source = TestEventSource.instances.at(-1)!
+    source.onopen!()
+    const calls = vi.mocked(api.getBatch).mock.calls.length
+    const listener = source.addEventListener.mock.calls.find((call) => call[0] === 'batch')![1]
+    const detail = { ...copy(server), name: 'Stream update' }
+    listener({ data: JSON.stringify(detail) })
+    await flushPromises()
+    expect(queryClient.getQueryData<BatchDetail>(['batch', 'batch-1'])?.name).toBe('Stream update')
+    expect(api.getBatch).toHaveBeenCalledTimes(calls)
+  })
 })
 
 async function selectImage(sectionIndex = 2) {
@@ -1328,7 +1410,7 @@ describe('single-product image actions', () => {
       key: 'douyin-miaoshou-v1', label: '抖音 · 妙手模板 v1', platform: 'douyin', marketplace: 'cn',
       language: 'zh-CN', rules_summary: '中文妙手数据包；17 列', form_profile: 'miaoshou-v1',
       title_label: '中文商品标题', title_min_length: 1, title_max_length: 150, title_language: 'zh-CN',
-      spec_format: 'value', spec_required: false,
+      spec_format: 'value', spec_required: false, max_spec_dimensions: 3,
       image_profile: 'zh-cn-six-v1', export_profile: 'miaoshou-v1',
     }])
 
@@ -1425,7 +1507,7 @@ describe('single-product image actions', () => {
 
   it('uploads into an empty section and preserves unsaved text and image roles through refresh', async () => {
     await mountPage()
-    const title = wrapper.find<HTMLInputElement>('[data-label="商品标题"] input')
+    const title = wrapper.find<HTMLInputElement>('[data-validation-field="title"] input')
     await title.setValue('Unsaved title')
     await wrapper.find('.asset-meta select').setValue('style_reference')
     const file = await selectImage()

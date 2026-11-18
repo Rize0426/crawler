@@ -32,6 +32,7 @@ from app.db.models import (
 )
 from app.db.session import get_db
 from app.worker.dispatch import dispatch_queued_product, prepare_product_dispatch, publish_product_dispatch
+from app.worker.locks import import_lock_key
 from app.domain.contracts import AssetRole, BatchStatus, FieldSource, ImageTextLanguage, InputAsset, ProductDraft, ProductStatus, SourceField
 from app.domain.state_machine import ensure_product_transition
 from app.export.templates import get_platform_template
@@ -159,7 +160,7 @@ def _try_lock_import_worker(db: Session, record: ImportRecord) -> None:
     if not source.exists():
         return
     digest = import_content_sha256(source)
-    lock_key = int.from_bytes(bytes.fromhex(digest[:16]), byteorder="big", signed=True)
+    lock_key = import_lock_key(record.batch_id, record.kind, digest)
     if not db.scalar(text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": lock_key}):
         raise HTTPException(status_code=409, detail="导入任务仍在停止中，请稍后再删除")
 

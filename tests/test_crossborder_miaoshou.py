@@ -313,6 +313,62 @@ class CrossborderTests(TestCase):
         self.assertEqual(verified.generated_by_slot["02_detail_closeup"], records[1].public_url)
         self.assertEqual(verified.generated_paths_by_slot["02_detail_closeup"], records[1].storage_path)
 
+    def test_pipeline_and_worker_exports_keep_the_selected_sku_image(self):
+        draft = product()
+        sku = draft.skus[0]
+        sku.upload_sku_image = True
+        sku_url = "https://example.test/sku-selected.jpg"
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            generated = assets(root)
+            sku_path = root / "sku-selected.jpg"
+            Image.new("RGB", OUTPUT_SIZE, "blue").save(sku_path)
+            sku_asset = image_asset(sku_path, AssetRole.SKU)
+            sku_asset.sku_id = sku.id
+            draft.assets = [sku_asset]
+            context = context_from_product(draft, root / "pipeline", template_key=KEY, image_text_language="en")
+            (context.output_dir / "oss_assets.json").write_text(json.dumps({
+                "public_access_complete": True,
+                "all_input_assets": [
+                    {"ok": True, "role": "sku", "sku_id": str(sku.id),
+                     "public_reachable": True, "public_url": sku_url},
+                ],
+                "details": [
+                    {"slot": slot, "public_url": url, "local_path": generated.generated_paths_by_slot[slot],
+                     "ok": True, "public_reachable": True}
+                    for slot, url in generated.generated_by_slot.items()
+                ],
+            }), encoding="utf-8")
+            result = export_product(context)
+            self.assertEqual(result.data["audit"]["import_ready_row_count"], 1)
+            wb = load_workbook(result.data["audit"]["artifacts"]["ready"])
+            try:
+                self.assertEqual(wb["模板"]["S10"].value, sku_url)
+            finally:
+                wb.close()
+            records = [
+                SimpleNamespace(
+                    id=slot, public_verified=True, public_url=url, role="detail", origin="generated",
+                    sku_id=None, position=index, slot=slot, storage_path=generated.generated_paths_by_slot[slot],
+                )
+                for index, (slot, url) in enumerate(generated.generated_by_slot.items())
+            ]
+            records.extend([
+                SimpleNamespace(id="sku", public_verified=True, public_url=sku_url,
+                                role="sku", origin="upload", sku_id=sku.id, position=6,
+                                slot=None, storage_path=str(sku_path)),
+                SimpleNamespace(id="failed", public_verified=False, public_url="https://example.test/unverified.jpg",
+                                role="sku", origin="upload", sku_id=sku.id, position=7,
+                                slot=None, storage_path=str(sku_path)),
+            ])
+            verified = _verified_asset_urls(records)
+            self.assertEqual(verified.sku_by_id, {str(sku.id): sku_url})
+            rows, issues = crossborder_product_rows(draft, verified, first_excel_row=10)
+            self.assertFalse(issues)
+            self.assertEqual(rows[0]["sku_image"], sku_url)
+            self.assertNotIn(sku_url, rows[0]["main_images"])
+            self.assertNotIn(sku_url, rows[0]["detail_images"])
+
     def test_pipeline_and_single_slot_retries_keep_square_contract(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

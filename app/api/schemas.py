@@ -50,6 +50,7 @@ class PlatformTemplateResponse(BaseModel):
     title_language: str
     spec_format: str
     spec_required: bool
+    max_spec_dimensions: int = 3
     image_profile: str
     export_profile: str
 

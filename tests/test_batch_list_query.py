@@ -43,6 +43,8 @@ class BatchSummaryQueryTests(unittest.TestCase):
         self.assertIn("batches.owner_id", sql)
         self.assertIn("product_count", sql)
         self.assertIn("sku_count", sql)
+        self.assertIn("LIMIT", sql)
+        self.assertIn("OFFSET", sql)
         self.assertEqual(len(summaries), 1)
         self.assertEqual(summaries[0].id, batch_id)
         self.assertEqual(summaries[0].product_count, 3)

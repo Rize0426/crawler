@@ -300,6 +300,27 @@ def test_save_removes_amazon_attributes_without_a_model_call():
     assert result.listing.bullet_points[0].value == "Manual storage"
 
 
+@pytest.mark.parametrize("value", ["Manual storage copy.", ""])
+def test_saved_manual_listing_fields_survive_subsequent_preparation(value):
+    from app.api import product_routes
+    from app.api.schemas import ProductPatch
+    from tests.test_web_contracts import BatchFormRunTests
+
+    batch, record, draft, db = BatchFormRunTests().make_state()
+    batch.template_key = TEMPLATE
+    apply_prepared_content(draft, amazon_bundle(), TEMPLATE)
+    record.draft = draft.model_dump(mode="json")
+    for target in [*draft.listing.bullet_points, draft.listing.description, draft.listing.search_terms]:
+        target.value, target.source, target.confirmed = value, FieldSource.MANUAL, True
+    with patch.object(product_routes, "sync_product_children"):
+        result = product_routes.patch_product(record.id, ProductPatch(version=1, draft=draft), db, "test-user")
+    restored = ProductDraft.model_validate(result.model_dump(mode="json"))
+    apply_prepared_content(restored, amazon_bundle(), TEMPLATE)
+    for target in [*restored.listing.bullet_points, restored.listing.description, restored.listing.search_terms]:
+        assert target.value == value
+        assert target.source == FieldSource.MANUAL and target.confirmed
+
+
 def test_confirmed_run_updates_listing_plans_beside_reference_collection(tmp_path):
     from app.pipeline.stages import _collect_with_preparation
 

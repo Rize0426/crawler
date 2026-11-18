@@ -3,17 +3,20 @@
 import re
 
 from app.domain.contracts import AssetRole, FieldSource, IssueLevel, ProductDraft, ValidationIssue
+from app.domain.sku_validation import sku_numeric_issues, specification_combination_issues
 from app.export.templates import get_platform_template
 
 
 def validate_product(product: ProductDraft, template_key: str = "amazon-us-v1") -> list[ValidationIssue]:
     template = get_platform_template(template_key)
-    preparation_issues = []
+    common_issues = specification_combination_issues(
+        product, spec_format=template.spec_format, max_dimensions=template.max_spec_dimensions,
+    ) + _validate_variant_images(product)
     from app.importers.title_ocr import title_review_pending
 
     if title_review_pending(product, template_key):
         review_fields = "商品标题" if template_key == "amazon-us-v1" else "商品标题和主标题"
-        preparation_issues.append(ValidationIssue(
+        common_issues.append(ValidationIssue(
             level=IssueLevel.ERROR, code="TITLE_SOURCE_REVIEW_REQUIRED",
             message=f"商品名称原图文字核验未通过，请在“原图名称核对”中填写{review_fields}，并点击“确认以上名称并保存”",
             product_id=product.id, field="title" if template_key == "amazon-us-v1" else "main_image_title",
@@ -23,7 +26,7 @@ def validate_product(product: ProductDraft, template_key: str = "amazon-us-v1") 
         from app.product_preparation import preparation_current
 
         if not preparation_current(product, template_key) or "publication" in saved.get("errors", {}):
-            preparation_issues.append(ValidationIssue(
+            common_issues.append(ValidationIssue(
                 level=IssueLevel.ERROR, code="PREPARATION_PUBLICATION_PENDING",
                 message="发布文案待更新；补齐阻塞项后点击“确认并运行”将自动更新，也可先手动更新文案",
                 product_id=product.id, field="title",
@@ -31,12 +34,12 @@ def validate_product(product: ProductDraft, template_key: str = "amazon-us-v1") 
     if template_key == "miaoshou-crossborder-v1":
         from app.export.crossborder import publication_issues
 
-        return preparation_issues + _validate_douyin_miaoshou(product) + publication_issues(product)
+        return common_issues + _validate_douyin_miaoshou(product) + publication_issues(product)
     if template.validation_profile == "douyin-miaoshou-v1":
-        return preparation_issues + _validate_douyin_miaoshou(product)
+        return common_issues + _validate_douyin_miaoshou(product)
     if template.validation_profile != "amazon-us":
         raise ValueError(f"UNSUPPORTED_VALIDATION_PROFILE: {template.validation_profile}")
-    issues: list[ValidationIssue] = preparation_issues
+    issues: list[ValidationIssue] = common_issues
     listing_title = product.listing.english_title.value or product.title.value
     required_product_fields = {
         "spu": (product.spu.value, "SPU（商品组编码）"),
@@ -117,40 +120,6 @@ def validate_product(product: ProductDraft, template_key: str = "amazon-us-v1") 
             level=IssueLevel.ERROR, code="MAIN_IMAGE_REQUIRED", message="必须且只能指定一张商品主图",
             product_id=product.id, field="assets",
         ))
-    sku_by_id = {sku.id: (index, sku) for index, sku in enumerate(product.skus)}
-    spec_fields = {
-        AssetRole.SPEC_1_IMAGE: "spec_1",
-        AssetRole.SPEC_2_IMAGE: "spec_2",
-        AssetRole.SPEC_3_IMAGE: "spec_3",
-    }
-    slotted_roles = {AssetRole.SKU, *spec_fields}
-    for asset in product.assets:
-        if not asset.valid or asset.role not in slotted_roles:
-            continue
-        if asset.sku_id is None:
-            issues.append(ValidationIssue(
-                level=IssueLevel.ERROR, code="IMAGE_SKU_REQUIRED",
-                message="SKU 图片和规格图片必须关联到具体 SKU",
-                product_id=product.id, field="assets",
-            ))
-            continue
-        linked = sku_by_id.get(asset.sku_id)
-        if linked is None:
-            issues.append(ValidationIssue(
-                level=IssueLevel.ERROR, code="IMAGE_SKU_NOT_FOUND",
-                message="图片关联的 SKU 已不存在，请重新选择",
-                product_id=product.id, field="assets",
-            ))
-            continue
-        sku_index, linked_sku = linked
-        spec_field = spec_fields.get(asset.role)
-        if spec_field and getattr(linked_sku, spec_field).value in (None, ""):
-            issues.append(ValidationIssue(
-                level=IssueLevel.ERROR, code="SPEC_IMAGE_WITHOUT_VALUE",
-                message=f"第 {sku_index + 1} 个变体未填写对应规格，不能关联该规格图片",
-                product_id=product.id, sku=linked_sku.sku.value,
-                field=f"skus.{sku_index}.{spec_field}",
-            ))
     for index, sku in enumerate(product.skus):
         for field_name, value, label in (
             ("sku", sku.sku.value, "SKU 编码"),
@@ -169,12 +138,9 @@ def validate_product(product: ProductDraft, template_key: str = "amazon-us-v1") 
                 level=IssueLevel.ERROR, code="SKU_TOO_LONG", message=f"第 {index + 1} 个变体的 SKU 编码最多 150 个字符",
                 product_id=product.id, spu=product.spu.value, sku=sku_value, field=f"skus.{index}.sku",
             ))
-        stock = sku.stock.value
-        if stock not in (None, "") and (isinstance(stock, bool) or int(stock) != stock or not 0 <= int(stock) <= 99999):
-            issues.append(ValidationIssue(
-                level=IssueLevel.ERROR, code="STOCK_FORMAT", message=f"第 {index + 1} 个变体的库存须为 0-99999 的整数",
-                product_id=product.id, spu=product.spu.value, sku=sku_value, field=f"skus.{index}.stock",
-            ))
+        issues.extend(sku_numeric_issues(
+            product, index, price=sku.price.value, stock=sku.stock.value, max_stock=99999,
+        ))
         for field_name in ("sku_spec_name", "spec_1", "spec_2", "spec_3"):
             if re.search(r"[\u3400-\u9fff]", str(getattr(sku, field_name).value or "")):
                 issues.append(ValidationIssue(
@@ -198,16 +164,6 @@ def validate_product(product: ProductDraft, template_key: str = "amazon-us-v1") 
                     message=f"第 {index + 1} 个变体的{label}须使用英文半角冒号，例如 color:Black",
                     product_id=product.id, spu=product.spu.value, sku=sku_value, field=f"skus.{index}.{field_name}",
                 ))
-        if sku.upload_sku_image and not any(
-            asset.valid and asset.role == AssetRole.SKU and asset.sku_id == sku.id
-            for asset in product.assets
-        ):
-            issues.append(ValidationIssue(
-                level=IssueLevel.ERROR, code="SKU_IMAGE_REQUIRED",
-                message=f"第 {index + 1} 个变体已勾选上传 SKU 图片，请选择并关联一张图片",
-                product_id=product.id, spu=product.spu.value, sku=sku_value,
-                field=f"skus.{index}.upload_sku_image",
-            ))
     # LLM/视觉推测事实未经人工确认时禁止进入 ready。
     automatic_sources = {FieldSource.LLM, FieldSource.VISION}
     fields = {
@@ -220,6 +176,56 @@ def validate_product(product: ProductDraft, template_key: str = "amazon-us-v1") 
             issues.append(ValidationIssue(
                 level=IssueLevel.ERROR, code="UNCONFIRMED_INFERENCE",
                 message="模型推测值必须人工确认", product_id=product.id, field=name,
+            ))
+    return issues
+
+
+def _validate_variant_images(product: ProductDraft) -> list[ValidationIssue]:
+    """All templates use the same explicit per-SKU image association contract."""
+
+    issues = []
+    sku_by_id = {sku.id: (index, sku) for index, sku in enumerate(product.skus)}
+    spec_fields = {
+        AssetRole.SPEC_1_IMAGE: "spec_1",
+        AssetRole.SPEC_2_IMAGE: "spec_2",
+        AssetRole.SPEC_3_IMAGE: "spec_3",
+    }
+    for asset in product.assets:
+        if not asset.valid or asset.role not in {AssetRole.SKU, *spec_fields}:
+            continue
+        if asset.sku_id is None:
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR, code="IMAGE_SKU_REQUIRED",
+                message="SKU 图片和规格图片必须关联到具体 SKU",
+                product_id=product.id, field="assets",
+            ))
+            continue
+        linked = sku_by_id.get(asset.sku_id)
+        if linked is None:
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR, code="IMAGE_SKU_NOT_FOUND",
+                message="图片关联的 SKU 已不存在，请重新选择",
+                product_id=product.id, field="assets",
+            ))
+            continue
+        sku_index, linked_sku = linked
+        spec_field = spec_fields.get(asset.role)
+        if spec_field and not str(getattr(linked_sku, spec_field).value or "").strip():
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR, code="SPEC_IMAGE_WITHOUT_VALUE",
+                message=f"第 {sku_index + 1} 个变体未填写对应规格，不能关联该规格图片",
+                product_id=product.id, sku=linked_sku.sku.value, field=f"skus.{sku_index}.{spec_field}",
+            ))
+    for index, sku in enumerate(product.skus):
+        if sku.upload_sku_image and not any(
+            asset.valid and asset.role == AssetRole.SKU and asset.sku_id == sku.id
+            for asset in product.assets
+        ):
+            issues.append(ValidationIssue(
+                level=IssueLevel.ERROR, code="SKU_IMAGE_REQUIRED",
+                message=f"第 {index + 1} 个变体已勾选上传 SKU 图片，请选择并关联一张图片",
+                product_id=product.id, spu=product.spu.value, sku=sku.sku.value,
+                field=f"skus.{index}.upload_sku_image",
             ))
     return issues
 
@@ -336,18 +342,19 @@ def _validate_douyin_miaoshou(product: ProductDraft) -> list[ValidationIssue]:
                 product_id=product.id, spu=str(product.spu.value or ""), sku=sku_value, field=f"{prefix}.sku",
             ))
         sku_values.add(sku_value)
-        if sku.price.value in (None, "") or isinstance(sku.price.value, bool) or float(sku.price.value) < 0:
+        if sku.price.value in (None, ""):
             issues.append(ValidationIssue(
-                level=IssueLevel.ERROR, code="REQUIRED_FIELD" if sku.price.value in (None, "") else "PRICE_FORMAT",
-                message=f"第 {index + 1} 个 SKU 价格不能为空" if sku.price.value in (None, "") else f"第 {index + 1} 个 SKU 价格必须为非负数",
+                level=IssueLevel.ERROR, code="REQUIRED_FIELD",
+                message=f"第 {index + 1} 个 SKU 价格不能为空",
                 product_id=product.id, spu=str(product.spu.value or ""), sku=sku_value, field=f"{prefix}.price",
             ))
-        if sku.stock.value in (None, "") or isinstance(sku.stock.value, bool) or int(sku.stock.value) != sku.stock.value or int(sku.stock.value) < 0:
+        if sku.stock.value in (None, ""):
             issues.append(ValidationIssue(
-                level=IssueLevel.ERROR, code="REQUIRED_FIELD" if sku.stock.value in (None, "") else "STOCK_FORMAT",
-                message=f"第 {index + 1} 个 SKU 库存不能为空" if sku.stock.value in (None, "") else f"第 {index + 1} 个 SKU 库存必须为非负整数",
+                level=IssueLevel.ERROR, code="REQUIRED_FIELD",
+                message=f"第 {index + 1} 个 SKU 库存不能为空",
                 product_id=product.id, spu=str(product.spu.value or ""), sku=sku_value, field=f"{prefix}.stock",
             ))
+        issues.extend(sku_numeric_issues(product, index, price=sku.price.value, stock=sku.stock.value))
         specs = [str(getattr(sku, name).value or "").strip() for name in ("spec_1", "spec_2", "spec_3")]
         if any(specs[index:] for index in range(len(specs))):
             # 保持规格列顺序一致：出现规格 2/3 时不能跳过前一列。

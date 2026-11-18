@@ -322,23 +322,33 @@ def get_batch(batch_id: UUID, db: Db, user_id: User) -> BatchDetail:
 
 @router.get("/batches/{batch_id}/events")
 async def batch_events(batch_id: UUID, db: Db, user_id: User) -> StreamingResponse:
-    _owned_batch(db, batch_id, user_id)
-    db.rollback()
+    from starlette.concurrency import run_in_threadpool
+
+    def authorize():
+        try:
+            _owned_batch(db, batch_id, user_id)
+        finally:
+            db.rollback()
+
+    def snapshot():
+        try:
+            db.expire_all()
+            detail = batch_detail(db, batch_id)
+            return detail.status, detail.model_dump_json()
+        finally:
+            # Release the read transaction before waiting on the client or timer.
+            db.rollback()
+
+    await run_in_threadpool(authorize)
 
     async def events():
         last_payload = ""
         while True:
-            try:
-                db.expire_all()
-                detail = batch_detail(db, batch_id)
-                payload = detail.model_dump_json()
-            finally:
-                # 长连接等待期间释放只读事务，避免占满数据库连接池。
-                db.rollback()
+            status, payload = await run_in_threadpool(snapshot)
             if payload != last_payload:
                 yield f"event: batch\ndata: {payload}\n\n"
                 last_payload = payload
-            if detail.status in {BatchStatus.COMPLETED, BatchStatus.COMPLETED_WITH_BLOCKERS, BatchStatus.CANCELLED, BatchStatus.FAILED}:
+            if status in {BatchStatus.COMPLETED, BatchStatus.COMPLETED_WITH_BLOCKERS, BatchStatus.CANCELLED, BatchStatus.FAILED}:
                 break
             await asyncio.sleep(1)
 

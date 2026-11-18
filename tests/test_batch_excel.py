@@ -92,6 +92,30 @@ class BatchExcelTests(unittest.TestCase):
         self.assertEqual(report["import_ready_row_count"], 4)
         self.assertEqual(values, ["SKU-A", "SKU-B1", "SKU-B2", "SKU-C"])
 
+    def test_cleared_manual_listing_does_not_restore_legacy_form_copy(self) -> None:
+        from app.domain.contracts import FieldSource
+
+        batch = Batch.model_validate_json((FIXTURES / "single_product_single_sku.json").read_text(encoding="utf-8"))
+        product = batch.products[0]
+        complete_product(product)
+        product.form_data.update(description="Obsolete description", selling_points=["Obsolete bullet"])
+        for target in [*product.listing.bullet_points, product.listing.description]:
+            target.value, target.source, target.confirmed = "", FieldSource.MANUAL, True
+        rows, _ = product_rows(product, VerifiedAssetUrls(), first_excel_row=3)
+        self.assertEqual(rows[0]["description"], "")
+
+    def test_export_uses_the_visible_published_listing_title_before_the_original_name(self) -> None:
+        batch = Batch.model_validate_json((FIXTURES / "single_product_single_sku.json").read_text(encoding="utf-8"))
+        product = batch.products[0]
+        complete_product(product)
+        product.title.value = "Original source name"
+        product.listing.english_title.value = "Confirmed Published English Product Title"
+        rows, _ = product_rows(product, VerifiedAssetUrls(), first_excel_row=3)
+        self.assertEqual(rows[0]["title"], "Confirmed Published English Product Title")
+        product.listing.english_title.value = ""
+        rows, _ = product_rows(product, VerifiedAssetUrls(), first_excel_row=3)
+        self.assertEqual(rows[0]["title"], "Original source name")
+
     def test_blank_logistics_label_defaults_to_one(self) -> None:
         batch = Batch.model_validate_json((FIXTURES / "single_product_single_sku.json").read_text(encoding="utf-8"))
         product = batch.products[0]

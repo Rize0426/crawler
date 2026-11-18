@@ -47,6 +47,7 @@ class PlatformTemplate:
     title_language: str = "en"
     spec_format: str = "key:value"
     spec_required: bool = True
+    max_spec_dimensions: int = 3
 
 
 TEMPLATES = {
@@ -62,6 +63,7 @@ TEMPLATES = {
         export_profile=CROSSBORDER_TEMPLATE_KEY, required_image_language=ImageTextLanguage.EN,
         required_product_fields=("spu", "title"), title_label="英文商品标题",
         title_min_length=1, title_language="en", spec_format="value", spec_required=False,
+        max_spec_dimensions=2,
     ),
     "amazon-us-v1": PlatformTemplate(
         key="amazon-us-v1", label="Amazon 美国站表单",

@@ -208,6 +208,8 @@ class ProcessingDiagnosticsTests(TestCase):
                 response.__enter__.return_value.headers = {"x-request-id": "upstream-test-id"}
                 response.__enter__.return_value.read.return_value = json.dumps({
                     "id": "response-test-id", "content": "private-response",
+                    "usage": {"input_tokens": 12, "output_tokens": 4, "total_tokens": 16,
+                              "private_metadata": "private-usage"},
                 }).encode()
                 with diagnostic_context(trace_path=trace, batch_id="batch-55", import_id="import-55"), patch(
                     "app.http_client.urlopen", return_value=response,
@@ -234,11 +236,14 @@ class ProcessingDiagnosticsTests(TestCase):
                 self.assertEqual(finished["http_request"]["upstream_request_id"], "upstream-test-id")
                 self.assertEqual(finished["http_request"]["response_id"], "response-test-id")
                 self.assertEqual(finished["http_request"]["api_host"], "gateway.example")
+                self.assertEqual(finished["http_request"]["usage"], {
+                    "input_tokens": 12, "output_tokens": 4, "total_tokens": 16,
+                })
                 self.assertGreater(finished["http_request"]["request_bytes"], 0)
                 self.assertGreater(finished["http_read"]["response_bytes"], 0)
                 self.assertTrue(all(item["elapsed_seconds"] >= 0 for item in finished.values()))
                 text = trace.read_text()
-                for private in ("private-api-key", "private-prompt", "private-response", "private-query", "private-url-secret"):
+                for private in ("private-api-key", "private-prompt", "private-response", "private-query", "private-url-secret", "private-usage"):
                     self.assertNotIn(private, text)
 
     def test_timeout_is_attributed_to_open_or_read_and_survives_failure(self):

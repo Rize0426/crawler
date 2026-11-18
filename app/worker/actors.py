@@ -55,6 +55,7 @@ from app.pipeline.stages import collect_candidates, export_product, generate_cop
 from app.settings import get_settings
 from app.worker.broker import broker  # noqa: F401  导入即完成 broker 注册
 from app.worker.dispatch import dispatch_queued_product
+from app.worker.locks import import_lock_key as _import_lock_key
 from app.vision.contracts import ExternalReferenceUnavailable, VisionRateLimited, VisionTransientFailure
 from app.generation.rate_limit import ImageGenerationCancelled
 
@@ -358,11 +359,6 @@ def _prepare_uploaded_product_impl(db, record: ImportRecord, source: Path, conte
     record.status = "completed"
     record.error_code = record.error_message = None
     db.commit()
-
-
-def _import_lock_key(batch_id: UUID, kind: str, content_sha256: str) -> int:
-    scope = f"{batch_id}:{'processing' if kind == 'product_processing' else 'import'}:{content_sha256}"
-    return int.from_bytes(hashlib.sha256(scope.encode()).digest()[:8], byteorder="big", signed=True)
 
 
 @dramatiq.actor(queue_name="imports", max_retries=2, min_backoff=5000)
@@ -1461,7 +1457,10 @@ def run_product(product_id: str, dispatch_token: str | None = None) -> None:
                     cancel_check=cancellation_requested if stage_name in {"collect_candidates", "generate_images"} else None,
                     allow_pending_preparation=stage_name == "collect_candidates",
                 )
-                if stage_name == "generate_images" and db.bind and db.bind.dialect.name == "postgresql":
+                if (
+                    stage_name == "generate_images" and db.bind and db.bind.dialect.name == "postgresql"
+                    and not context.service_options.offline
+                ):
                     _dispatch_image_generation_tasks(db, product, step, attempt_record, context)
                     release_product_lock()
                     return
@@ -2612,23 +2611,21 @@ def _claim_recovery_tick(now: datetime | None = None) -> bool:
             get_settings().redis_url, socket_connect_timeout=0.4, socket_timeout=0.4,
             decode_responses=True,
         )
-        return bool(client.set(f"crawler:recover-stale-jobs:{bucket}", "1", nx=True, ex=60))
+        try:
+            return bool(client.set(f"crawler:recover-stale-jobs:{bucket}", "1", nx=True, ex=60))
+        finally:
+            client.close()
     except Exception:
         # Redis 不可用时 broker 同样无法继续投递；仍允许本轮数据库恢复执行。
         return True
 
 
 @dramatiq.actor(queue_name="maintenance", max_retries=2, min_backoff=5000)
-def recover_stale_jobs() -> None:
+def recover_stale_jobs() -> bool:
     """依据 PostgreSQL 恢复 Redis 丢失的导入、排队任务和过期租约。"""
 
     if not _claim_recovery_tick():
-        return
-    try:
-        recover_stale_jobs.send_with_options(delay=15_000)
-    except Exception:
-        # 当前维护轮次仍照常处理；API 重启时还会再次投递扫描任务。
-        pass
+        return False
     now = _utc_now()
     product_ids: set[UUID] = set()
     import_ids: set[UUID] = set()
@@ -2829,6 +2826,7 @@ def recover_stale_jobs() -> None:
         run_image_generation_slot.send(str(task_id), token)
     for step_id, token in subject_review_dispatches:
         review_product_generated_subjects.send(str(step_id), token)
+    return True
 
 
 # 单图任务包含采集和六张图片生成，必须长于单次 HTTP 超时与图片级重试总和。
@@ -2842,4 +2840,9 @@ def run_single_image_job(job_id: str) -> None:
 
     from app.single_image_generation.service import execute_single_image_job
 
-    execute_single_image_job(UUID(job_id))
+    identifier = UUID(job_id)
+    with diagnostic_context(
+        trace_path=get_settings().storage_root / "single-image" / str(identifier) / "single-image-diagnostics.jsonl",
+        single_image_job_id=str(identifier),
+    ):
+        execute_single_image_job(identifier)

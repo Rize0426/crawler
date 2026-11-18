@@ -263,7 +263,7 @@ export const api = {
   cancelProductProcessing: (batchId: string, importId: string) => request<{ message: string }>(
     `/api/v1/batches/${batchId}/product-processing/${importId}/cancel`, { method: 'POST' },
   ),
-  listBatches: () => request<BatchSummary[]>('/api/v1/batches'),
+  listBatches: (limit = 50, offset = 0) => request<BatchSummary[]>(`/api/v1/batches?limit=${limit}&offset=${offset}`),
   listPlatformTemplates: () => request<PlatformTemplate[]>('/api/v1/platform-templates'),
   createBatch: (payload: { name: string; product_source: 'amazon' | 'taobao'; image_text_language: 'zh-CN' | 'en'; template_key: string }) => request<BatchSummary>('/api/v1/batches', {
     method: 'POST', headers, body: JSON.stringify(payload),
@@ -300,7 +300,7 @@ export const api = {
   listBlockers: (id: string) => request<BatchBlocker[]>(`/api/v1/batches/${id}/blockers`),
   getXiaohongshuExport: (id: string) => request<XiaohongshuExport>(`/api/v1/batches/${id}/xiaohongshu-export`),
   saveXiaohongshuSettings: (id: string, settings: XiaohongshuSettings) => request<XiaohongshuSettings>(
-    `/api/v1/batches/${id}/xiaohongshu-export`, { method: 'PUT', body: JSON.stringify(settings) },
+    `/api/v1/batches/${id}/xiaohongshu-export`, { method: 'PUT', headers, body: JSON.stringify(settings) },
   ),
   listGeneratedImages: (id: string) => request<GeneratedImagesResponse>(`/api/v1/batches/${id}/generated-images`),
   retryGeneratedImage: (productId: string, slot: string) => request<{ message: string }>(
@@ -329,7 +329,7 @@ export const api = {
     body.append('upload_to_oss', String(payload.uploadToOss))
     return request<SingleImageJob>('/api/v1/single-image-jobs', { method: 'POST', body })
   },
-  listSingleImageJobs: () => request<SingleImageJob[]>('/api/v1/single-image-jobs'),
+  listSingleImageJobs: (limit = 50, offset = 0) => request<SingleImageJob[]>(`/api/v1/single-image-jobs?limit=${limit}&offset=${offset}`),
   getSingleImageJob: (id: string) => request<SingleImageJob>(`/api/v1/single-image-jobs/${id}`),
   deleteSingleImageJob: (id: string) => request<{ message: string }>(`/api/v1/single-image-jobs/${id}`, { method: 'DELETE' }),
   retrySingleImageJob: (id: string, slot?: string) => request<{ message: string }>(`/api/v1/single-image-jobs/${id}/retry`, {

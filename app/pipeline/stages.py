@@ -20,6 +20,7 @@ from app.domain.contracts import IssueLevel, ProductDraft, StageResult, StepName
 from app.io_utils import save_json
 from app.pipeline.context import PipelineContext
 from app.generation.profiles import image_profile
+from app.diagnostics import diagnostic_context
 
 
 def _report_progress(context: PipelineContext, snapshot: dict[str, object]) -> None:
@@ -113,7 +114,11 @@ def _run_stage(
             if reusable:
                 return StageResult.model_validate({**saved, "reused": True})
 
-    data, issues = handler(context)
+    with diagnostic_context(
+        trace_path=context.output_dir / "pipeline-diagnostics.jsonl",
+        product_id=str(context.product_id), pipeline_stage=step.value,
+    ):
+        data, issues = handler(context)
     status = StepStatus.FAILED if any(issue.level == IssueLevel.ERROR for issue in issues) else StepStatus.SUCCEEDED
     result = StageResult(step=step, status=status, idempotency_key=key, data=data, issues=issues)
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1117,7 +1122,11 @@ def generate_images(context: PipelineContext) -> StageResult:
         }, issues
 
     if context.requested_image_slot:
-        data, issues = handler(context)
+        with diagnostic_context(
+            trace_path=context.output_dir / f"{context.requested_image_slot}-diagnostics.jsonl",
+            product_id=str(context.product_id), image_slot=context.requested_image_slot,
+        ):
+            data, issues = handler(context)
         status = StepStatus.FAILED if any(issue.level == IssueLevel.ERROR for issue in issues) else StepStatus.SUCCEEDED
         return StageResult(
             step=StepName.GENERATE_IMAGES, status=status,

@@ -4,23 +4,34 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot 'ops_common.ps1')
+$context = Get-OpsContext
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
 New-Item -ItemType Directory -Force -Path $OutputRoot | Out-Null
 $target = Join-Path (Resolve-Path -LiteralPath $OutputRoot).Path $stamp
-New-Item -ItemType Directory -Force -Path $target | Out-Null
-
-$databaseFile = Join-Path $target "crawler.dump"
-docker compose exec -T postgres pg_dump -U crawler -d crawler -Fc -f /tmp/crawler.dump
-if ($LASTEXITCODE -ne 0) { throw "PostgreSQL 备份失败" }
-docker compose cp postgres:/tmp/crawler.dump $databaseFile
-if ($LASTEXITCODE -ne 0) { throw "PostgreSQL 备份文件复制失败" }
-docker compose exec -T postgres rm -f /tmp/crawler.dump
+New-Item -ItemType Directory -Path $target | Out-Null
 
 $absoluteTarget = (Resolve-Path -LiteralPath $target).Path
-docker run --rm -v crawler_task_storage:/data:ro -v "${absoluteTarget}:/backup" postgres:16-alpine `
-    tar -czf /backup/task_storage.tar.gz -C /data .
-if ($LASTEXITCODE -ne 0) { throw "任务文件卷备份失败" }
-
-Get-FileHash -Algorithm SHA256 -LiteralPath $databaseFile, (Join-Path $target "task_storage.tar.gz") |
-    Select-Object Path, Hash | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $target "sha256.json") -Encoding utf8
+$databaseFile = Join-Path $target "crawler.dump"
+$remoteDump = "/tmp/crawler-backup-$([Guid]::NewGuid().ToString('N')).dump"
+try {
+    # Freeze every application writer across both the DB dump and file archive.
+    Stop-OpsWriters $context
+    Invoke-OpsDocker -Arguments @('compose', 'exec', '-T', 'postgres', 'pg_dump',
+        '-U', $context.User, '-d', $context.Database, '-Fc', '-f', $remoteDump) | Out-Null
+    Invoke-OpsDocker -Arguments @('compose', 'cp', "postgres:$remoteDump", $databaseFile) | Out-Null
+    Invoke-OpsDocker -Arguments @('run', '--rm', '-v', "$($context.Volume):/data:ro",
+        '-v', "${absoluteTarget}:/backup", $context.Image,
+        'tar', '-czf', '/backup/task_storage.tar.gz', '-C', '/data', '.') | Out-Null
+    Get-FileHash -Algorithm SHA256 -LiteralPath $databaseFile, (Join-Path $target "task_storage.tar.gz") |
+        ForEach-Object { @{ File = [IO.Path]::GetFileName($_.Path); Hash = $_.Hash } } |
+        ConvertTo-Json | Set-Content -LiteralPath (Join-Path $target "sha256.json") -Encoding utf8
+    Test-OpsBackup $absoluteTarget
+} finally {
+    try {
+        Invoke-OpsDocker -Arguments @('compose', 'exec', '-T', 'postgres', 'rm', '-f', $remoteDump) | Out-Null
+    } finally {
+        Start-OpsWriters $context
+    }
+}
 Write-Output "备份完成: $absoluteTarget"

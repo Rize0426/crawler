@@ -60,6 +60,7 @@ def list_platform_templates(user_id: User) -> list[PlatformTemplateResponse]:
             title_language=item.title_language,
             spec_format=item.spec_format,
             spec_required=item.spec_required,
+            max_spec_dimensions=item.max_spec_dimensions,
             image_profile=item.image_profile,
             export_profile=item.export_profile,
         )

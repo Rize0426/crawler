@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from app.diagnostics import diagnostic_context, diagnostic_event, diagnostic_phase
+from app.usage import usage_counts
 
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/152.0.0.0 Safari/537.36"
 logger = logging.getLogger(__name__)
@@ -64,6 +65,10 @@ def _request_json(request: Request, *, timeout: int, attempt: int, model: str, t
                     ) from error
             if isinstance(result, dict) and isinstance(result.get("id"), str):
                 request_audit["response_id"] = result["id"][:160]
+            if isinstance(result, dict):
+                counts = usage_counts(result.get("usage"))
+                if counts:
+                    request_audit["usage"] = counts
             return result
 
 

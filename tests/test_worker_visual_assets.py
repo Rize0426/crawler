@@ -409,7 +409,9 @@ class WorkerVisualAssetTests(unittest.TestCase):
                     self.assertEqual(draft.weight.value, 0.25)
 
     def test_parse_import_exits_when_content_lock_is_held(self) -> None:
-        record = SimpleNamespace(status="pending", storage_path="unused.zip")
+        record = SimpleNamespace(
+            status="pending", storage_path="unused.zip", batch_id=uuid4(), kind="zip",
+        )
         database = Mock()
         database.__enter__ = Mock(return_value=database)
         database.__exit__ = Mock(return_value=None)
@@ -433,7 +435,9 @@ class WorkerVisualAssetTests(unittest.TestCase):
 
     def test_parse_import_rechecks_status_after_acquiring_lock(self) -> None:
         import_id = uuid4()
-        record = SimpleNamespace(id=import_id, status="pending", storage_path="unused.zip")
+        record = SimpleNamespace(
+            id=import_id, status="pending", storage_path="unused.zip", batch_id=uuid4(), kind="zip",
+        )
         database = Mock()
         database.__enter__ = Mock(return_value=database)
         database.__exit__ = Mock(return_value=None)

@@ -1,41 +1,39 @@
-"""网页工作台 API/worker 联调冒烟脚本。
-
-脚本按真实用户链路调用 HTTP API；可选的 ``--drain-local`` 会在提交队列后
-同步执行本地 actor，便于没有启动 Dramatiq worker 时验收状态推进和 Excel 产物。
-该文件属于 scripts/ 验收工具，不承载业务逻辑。
-"""
+"""HTTP CRUD/validation smoke; --drain-local runs an isolated offline worker flow."""
 
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import json
+from pathlib import Path
 import sys
 import time
-from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
-# 允许从项目根目录或 scripts/ 目录直接执行验收脚本。
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app.domain.contracts import ProductDraft, SourceField, SkuDraft
+from app.domain.contracts import FieldSource, ProductDraft, SourceField, SkuDraft
+from scripts.smoke_support import client_request, isolated_runtime, sample_image
 
 
 def request(base_url: str, method: str, path: str, payload: Any = None) -> tuple[int, Any, bytes]:
-    """发起 JSON 请求并同时保留二进制响应，下载接口可复用同一 helper。"""
-
     body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {"Accept": "application/json"}
     if body is not None:
         headers["Content-Type"] = "application/json"
+    return raw_request(base_url, method, path, body, headers)
+
+
+def raw_request(base_url, method, path, body, headers):
     try:
-        with urlopen(Request(f"{base_url}{path}", data=body, headers=headers, method=method), timeout=20) as response:
+        with urlopen(Request(f"{base_url}{path}", data=body, headers=headers, method=method), timeout=30) as response:
             raw = response.read()
-            content_type = response.headers.get("content-type", "")
-            return response.status, (json.loads(raw) if "json" in content_type else None), raw
+            return response.status, (json.loads(raw) if "json" in response.headers.get("content-type", "") else None), raw
     except HTTPError as error:
         raw = error.read()
         try:
@@ -44,97 +42,141 @@ def request(base_url: str, method: str, path: str, payload: Any = None) -> tuple
             detail = raw.decode("utf-8", errors="replace")
         return error.code, detail, raw
     except URLError as error:
-        raise RuntimeError(f"无法连接 API: {error}") from error
+        raise RuntimeError(f"Cannot connect to API: {error}") from error
 
 
 def assert_status(actual: int, expected: int, message: str) -> None:
-    """统一断言 HTTP 状态码，失败时输出可直接定位的上下文。"""
-
     if actual != expected:
         raise AssertionError(f"{message}: expected {expected}, got {actual}")
 
 
 def build_draft() -> ProductDraft:
-    """构造最小可确认商品；图片和事实字段故意留空，运行后应产生阻塞草稿。"""
+    """Valid form fields; the image must be uploaded through the real API."""
+    def manual(value):
+        return SourceField(value=value, source=FieldSource.MANUAL, confirmed=True)
 
-    draft = ProductDraft()
-    draft.title = SourceField(value="Smoke Test Product")
-    draft.spu = SourceField(value=f"SMOKE-{int(time.time())}")
-    draft.category_id = SourceField(value="CAT-001", confirmed=True)
-    draft.skus = [SkuDraft(sku=SourceField(value=f"SKU-{int(time.time())}"))]
+    suffix = uuid4().hex[:12]
+    draft = ProductDraft(
+        title=manual("Blue Desktop Display Stand for Home and Office"),
+        main_image_title=manual("Display Stand"), main_image_subtitle=manual("Desktop accessory"),
+        core_keyword=manual("desktop display stand"),
+        spu=manual(f"SMOKE-{suffix}"), category_id=manual("1"), brand_id=manual("0"),
+        weight=manual(0.1), product_length=manual(80), product_width=manual(60), product_height=manual(90),
+        skus=[SkuDraft(
+            sku=manual(f"SKU-{suffix}"), sku_spec_name=manual("Blue"),
+            spec_1=manual("color:Blue"), price=manual(19.99), stock=manual(10),
+        )],
+    )
+    draft.listing.english_title = draft.title.model_copy()
+    draft.listing.bullet_points = [
+        manual(text) for text in (
+            "Blue desktop display stand.", "For a home or office desktop.",
+            "Made from PLA material.", "A display accessory for daily use.", "Includes one display stand.",
+        )
+    ]
+    draft.listing.description = manual("A blue PLA display stand for a home or office desktop.")
+    draft.listing.search_terms = manual("desktop display stand")
     return draft
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="API/worker 联调冒烟验证")
-    parser.add_argument("--base-url", default="http://127.0.0.1:8000", help="API 根地址")
-    parser.add_argument("--drain-local", action="store_true", help="提交队列后同步执行本地 worker actor")
-    args = parser.parse_args()
-    base_url = args.base_url.rstrip("/")
+def upload_image(base_url, product, client=None):
+    path = f"/api/v1/products/{product['id']}/assets"
+    if client is not None:
+        response = client.post(path, data={"version": product["version"], "role": "main"},
+                               files=[("files", ("smoke.png", sample_image(), "image/png"))])
+        return response.status_code, response.json(), response.content
+    boundary = f"smoke-{uuid4().hex}"
+    parts = []
+    for name, value in (("version", product["version"]), ("role", "main")):
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode())
+    parts.extend([
+        f'--{boundary}\r\nContent-Disposition: form-data; name="files"; filename="smoke.png"\r\nContent-Type: image/png\r\n\r\n'.encode(),
+        sample_image(), f"\r\n--{boundary}--\r\n".encode(),
+    ])
+    return raw_request(base_url, "POST", path, b"".join(parts), {"Content-Type": f"multipart/form-data; boundary={boundary}"})
 
-    status, health, _ = request(base_url, "GET", "/health")
+
+def verify_artifacts(call, batch_id, product_count):
+    status, artifacts, _ = call("GET", f"/api/v1/batches/{batch_id}/artifacts")
+    assert_status(status, 200, "artifact list")
+    kinds = [item["kind"] for item in artifacts]
+    assert kinds.count("batch_full_draft") == 1, kinds
+    assert kinds.count("optimized_copy") == product_count, kinds
+    workbook = next(item for item in artifacts if item["kind"] == "batch_full_draft")
+    status, _, raw = call("GET", f"/api/v1/artifacts/{workbook['id']}/download")
+    assert_status(status, 200, "artifact download")
+    assert raw.startswith(b"PK"), "Download is not an XLSX package"
+    status, blockers, _ = call("GET", f"/api/v1/batches/{batch_id}/blockers")
+    assert_status(status, 200, "export validation blockers")
+    assert isinstance(blockers, list), blockers
+    return len(artifacts)
+
+
+def run_smoke(base_url, client=None, drain=None, run_workers=False):
+    def call(method, path, payload=None):
+        return client_request(client, base_url, method, path, payload) if client else request(base_url, method, path, payload)
+
+    status, health, _ = call("GET", "/health")
     assert_status(status, 200, "health")
-    assert health.get("status") == "ok"
-
-    status, batch, _ = request(base_url, "POST", "/api/v1/batches", {"name": "联调冒烟批次"})
-    assert_status(status, 201, "创建批次")
+    assert health["status"] == "ok"
+    status, batch, _ = call("POST", "/api/v1/batches", {"name": "API smoke test"})
+    assert_status(status, 201, "create batch")
     batch_id = batch["id"]
-
-    draft = build_draft()
-    status, created, _ = request(base_url, "POST", f"/api/v1/batches/{batch_id}/products", draft.model_dump(mode="json"))
-    assert_status(status, 201, "创建商品")
+    status, created, _ = call("POST", f"/api/v1/batches/{batch_id}/products", build_draft().model_dump(mode="json"))
+    assert_status(status, 201, "create product")
     product_id = created["id"]
-
-    stale = json.loads(json.dumps(created, ensure_ascii=False))
-    stale["title"]["value"] = "stale edit"
-    status, conflict, _ = request(base_url, "PATCH", f"/api/v1/products/{product_id}", {"version": 0, "draft": stale})
-    assert_status(status, 422, "非法版本应被 Pydantic 拒绝")
-    status, conflict, _ = request(base_url, "PATCH", f"/api/v1/products/{product_id}", {"version": created["version"], "draft": stale})
-    assert_status(status, 200, "首次保存")
-    status, conflict, _ = request(base_url, "PATCH", f"/api/v1/products/{product_id}", {"version": created["version"], "draft": stale})
-    assert_status(status, 409, "过期版本冲突")
+    status, validation, _ = call("POST", f"/api/v1/batches/{batch_id}/validate")
+    assert_status(status, 200, "negative validation")
+    assert not validation["valid"] and any(item["code"] == "IMAGE_REQUIRED" for item in validation["issues"]), validation
+    status, _, _ = call("POST", f"/api/v1/products/{product_id}/confirm")
+    assert_status(status, 422, "invalid form cannot be confirmed")
+    status, created, _ = upload_image(base_url, created, client)
+    assert_status(status, 201, "upload image")
+    updated = json.loads(json.dumps(created))
+    updated["title"]["value"] = "Blue Desktop Display Stand for Everyday Home Use"
+    updated["listing"]["english_title"]["value"] = updated["title"]["value"]
+    status, _, _ = call("PATCH", f"/api/v1/products/{product_id}", {"version": 0, "draft": updated})
+    assert_status(status, 422, "invalid version")
+    status, _, _ = call("PATCH", f"/api/v1/products/{product_id}", {"version": created["version"], "draft": updated})
+    assert_status(status, 200, "save")
+    status, conflict, _ = call("PATCH", f"/api/v1/products/{product_id}", {"version": created["version"], "draft": updated})
+    assert_status(status, 409, "stale version")
     assert conflict["detail"]["code"] == "VERSION_CONFLICT"
+    status, validation, _ = call("POST", f"/api/v1/batches/{batch_id}/validate")
+    assert_status(status, 200, "valid form")
+    assert validation["valid"], validation
+    status, _, _ = call("POST", f"/api/v1/products/{product_id}/confirm")
+    assert_status(status, 200, "confirm")
+    if drain or run_workers:
+        status, _, _ = call("POST", f"/api/v1/batches/{batch_id}/run", {})
+        assert_status(status, 202, "run")
+        if drain:
+            drain(product_id)
+        deadline = time.monotonic() + (30 if drain else 1800)
+        while True:
+            status, detail, _ = call("GET", f"/api/v1/batches/{batch_id}")
+            assert_status(status, 200, "batch detail")
+            if detail["status"] in {"completed", "completed_with_blockers", "failed", "cancelled"}:
+                break
+            if time.monotonic() >= deadline:
+                raise AssertionError("Worker smoke timed out")
+            time.sleep(2)
+        assert detail["status"] in {"completed", "completed_with_blockers"}, detail
+        verify_artifacts(call, batch_id, 1)
+    return {"ok": True, "batch_id": batch_id, "product_id": product_id, "offline": bool(drain)}
 
-    status, validation, _ = request(base_url, "POST", f"/api/v1/batches/{batch_id}/validate")
-    assert_status(status, 200, "批次校验")
-    assert validation["valid"] is True, validation
-    status, confirmed, _ = request(base_url, "POST", f"/api/v1/products/{product_id}/confirm")
-    assert_status(status, 200, "确认商品")
-    status, _, _ = request(base_url, "POST", f"/api/v1/batches/{batch_id}/run")
-    assert_status(status, 202, "运行批次")
 
-    if args.drain_local:
-        # API 已完成入队；这里直接调用 actor，验证数据库状态和导出闭环。
-        from app.worker.actors import run_product
-
-        run_product(product_id)
-
-    status, detail, _ = request(base_url, "GET", f"/api/v1/batches/{batch_id}")
-    assert_status(status, 200, "读取批次详情")
-    if args.drain_local:
-        assert detail["status"] == "completed_with_blockers", detail
-        assert detail["products"][0]["status"] == "completed_with_blockers", detail
-
-        status, artifacts, _ = request(base_url, "GET", f"/api/v1/batches/{batch_id}/artifacts")
-        assert_status(status, 200, "产物列表")
-        assert len(artifacts) >= 3, artifacts
-        status, _, raw = request(base_url, "GET", f"/api/v1/artifacts/{artifacts[0]['id']}/download")
-        assert_status(status, 200, "产物下载")
-        assert raw, "下载响应为空"
-
-    print(json.dumps({
-        "ok": True,
-        "batch_id": batch_id,
-        "product_id": product_id,
-        "status": detail["status"],
-        "drained_local": args.drain_local,
-    }, ensure_ascii=False, indent=2))
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base-url", default="http://127.0.0.1:8000")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--drain-local", action="store_true", help="Temporary PostgreSQL schema and storage; external calls disabled")
+    mode.add_argument("--run-workers", action="store_true", help="Run live workers; external services and model charges may apply")
+    args = parser.parse_args()
+    with isolated_runtime() if args.drain_local else nullcontext((None, None)) as (client, drain):
+        print(json.dumps(run_smoke(args.base_url.rstrip("/"), client, drain, args.run_workers), indent=2))
     return 0
 
 
 if __name__ == "__main__":
-    try:
-        raise SystemExit(main())
-    except (AssertionError, RuntimeError) as error:
-        print(f"联调失败: {error}", file=sys.stderr)
-        raise SystemExit(1) from error
+    raise SystemExit(main())

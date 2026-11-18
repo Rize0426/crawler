@@ -70,7 +70,7 @@ class AmazonBrowserStartupTests(TestCase):
             context = SimpleNamespace(
                 output_dir=root, seed_listing_path=seed, product_source=ProductSourceKind.AMAZON,
                 image_text_language=ImageTextLanguage.EN, product_id=uuid4(),
-                service_options=SimpleNamespace(offline=False),
+                service_options=SimpleNamespace(offline=False), product_draft_path=None,
             )
             with patch.object(stages, "_run_stage", side_effect=lambda c, _s, fn: fn(c)), patch(
                 "app.config.load_dotenv", return_value={},

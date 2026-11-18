@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ProductDraft } from '../api/client'
-import { applyBulkField, bulkFieldDefinitions, bulkValueError, draftFingerprint, getPricingSettings, setPriceMode } from './productEditing'
+import { applyBulkField, bulkFieldDefinitions, bulkValueError, draftFingerprint, getPricingSettings, maxSpecDimensions, setPriceMode } from './productEditing'
 
 const field = <T = string,>(value: T | null = null) => ({
   value, source: 'default' as const, source_file: null, confidence: 1, confirmed: false, warnings: [],
@@ -54,6 +54,37 @@ describe('template bulk fields', () => {
     expect(keys(templates[1])).not.toContain('pricing_settings.currency')
     expect(keys(templates[0])).not.toContain('material')
     expect(keys(templates[2]).some((key) => key.startsWith('xiaohongshu.'))).toBe(false)
+    expect(keys(templates[2])).not.toContain('spec_3')
+    expect(keys(templates[0])).toContain('spec_3')
+    expect(keys(templates[1])).toContain('spec_3')
+  })
+
+  it('uses declared spec limits with a safe fallback for older metadata', () => {
+    expect(maxSpecDimensions(templates[2])).toBe(2)
+    expect(maxSpecDimensions(templates[0])).toBe(3)
+    expect(bulkFieldDefinitions(templates[0], 2).some((field) => field.value === 'spec_3')).toBe(false)
+  })
+
+  it('applies Amazon title affixes to the published title while preserving the original name', () => {
+    const draft = product()
+    applyBulkField(draft, 'title_prefix', 'New ', templates[0])
+    applyBulkField(draft, 'title_suffix', ' Edition', templates[0])
+    expect(draft.title.value).toBe('Original title')
+    expect(draft.listing.english_title).toMatchObject({
+      value: 'New English title Edition', source: 'manual', confirmed: true,
+    })
+    applyBulkField(draft, 'title', 'Source name', templates[0])
+    expect(draft.listing.english_title.value).toBe('New English title Edition')
+    draft.listing.english_title.value = null
+    applyBulkField(draft, 'title_prefix', 'New ', templates[0])
+    expect(draft.listing.english_title.value).toBe('New Source name')
+  })
+
+  it.each(templates.slice(1))('keeps unused Listing titles unchanged for %s title affixes', (template) => {
+    const draft = product()
+    applyBulkField(draft, 'title_prefix', 'New ', template)
+    expect(draft.title.value).toBe('New Original title')
+    expect(draft.listing.english_title.value).toBe('English title')
   })
 
   it.each([

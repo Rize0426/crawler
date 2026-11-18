@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import shutil
 from pathlib import Path
 from typing import Annotated, Any
@@ -15,6 +14,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from PIL import Image, UnidentifiedImageError
 from sqlalchemy import delete, select, text
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.api.dependencies import current_user_id
 from app.api.schemas import (
@@ -70,11 +70,14 @@ def _redact_job_storage_paths(value: Any) -> Any:
     return value
 
 
-def _single_job_response(db: Session, job: SingleImageJobRecord) -> SingleImageJobResponse:
-    records = db.scalars(select(ManagedFileRecord).where(
-        ManagedFileRecord.single_image_job_id == job.id,
-        ManagedFileRecord.owner_id == job.owner_id,
-    ).order_by(ManagedFileRecord.created_at)).all()
+def _single_job_response(
+    db: Session, job: SingleImageJobRecord, *, records: list[ManagedFileRecord] | None = None,
+) -> SingleImageJobResponse:
+    if records is None:
+        records = db.scalars(select(ManagedFileRecord).where(
+            ManagedFileRecord.single_image_job_id == job.id,
+            ManagedFileRecord.owner_id == job.owner_id,
+        ).order_by(ManagedFileRecord.created_at)).all()
     snapshot = _redact_job_storage_paths(dict(job.stage_snapshot or {}))
     snapshot.pop("selected_reference_paths", None)
     snapshot.pop("reference_candidate_pool", None)
@@ -124,13 +127,27 @@ def _single_job_response(db: Session, job: SingleImageJobRecord) -> SingleImageJ
 
 
 @router.get("/single-image-jobs", response_model=list[SingleImageJobResponse])
-def list_single_image_jobs(db: Db, user_id: User) -> list[SingleImageJobResponse]:
+def list_single_image_jobs(
+    db: Db, user_id: User,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[SingleImageJobResponse]:
     jobs = db.scalars(
         select(SingleImageJobRecord)
         .where(SingleImageJobRecord.owner_id == user_id)
-        .order_by(SingleImageJobRecord.created_at.desc())
+        .order_by(SingleImageJobRecord.created_at.desc(), SingleImageJobRecord.id.desc())
+        .limit(limit).offset(offset)
     ).all()
-    return [_single_job_response(db, job) for job in jobs]
+    if not jobs:
+        return []
+    files = db.scalars(select(ManagedFileRecord).where(
+        ManagedFileRecord.owner_id == user_id,
+        ManagedFileRecord.single_image_job_id.in_([job.id for job in jobs]),
+    ).order_by(ManagedFileRecord.created_at)).all()
+    by_job: dict[UUID, list[ManagedFileRecord]] = {}
+    for file in files:
+        by_job.setdefault(file.single_image_job_id, []).append(file)
+    return [_single_job_response(db, job, records=by_job.get(job.id, [])) for job in jobs]
 
 
 @router.post("/single-image-jobs", response_model=SingleImageJobResponse, status_code=202)
@@ -244,15 +261,30 @@ def delete_single_image_job(job_id: UUID, db: Db, user_id: User) -> MessageRespo
 
 @router.get("/single-image-jobs/{job_id}/events")
 async def single_image_events(job_id: UUID, db: Db, user_id: User) -> StreamingResponse:
-    _owned_single_job(db, job_id, user_id)
+    def authorize():
+        try:
+            _owned_single_job(db, job_id, user_id)
+        finally:
+            db.rollback()
 
-    async def events():
-        while True:
+    def snapshot():
+        try:
             db.expire_all()
             job = _owned_single_job(db, job_id, user_id)
-            payload = _single_job_response(db, job).model_dump(mode="json")
-            yield f"event: job\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
-            if job.status in {"completed", "partial", "failed", "cancelled"}:
+            return job.status, _single_job_response(db, job).model_dump_json()
+        finally:
+            db.rollback()
+
+    await run_in_threadpool(authorize)
+
+    async def events():
+        last_payload = ""
+        while True:
+            status, payload = await run_in_threadpool(snapshot)
+            if payload != last_payload:
+                yield f"event: job\ndata: {payload}\n\n"
+                last_payload = payload
+            if status in {"completed", "partial", "failed", "cancelled"}:
                 break
             await asyncio.sleep(2)
 

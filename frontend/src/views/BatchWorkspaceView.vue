@@ -31,12 +31,12 @@ import {
   type UploadInstance,
 } from 'element-plus'
 import { AlertCircle, ArrowLeft, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Clipboard, Download, Eye, FileCheck2, LoaderCircle, Play, Plus, RotateCcw, Save, Trash2, Upload, X } from 'lucide-vue-next'
-import { api, type ArtifactPreview, type GeneratedImage, type GeneratedImageProduct, type ImportRecord, type ProductDraft, type ValidationIssue, type XiaohongshuSettings } from '../api/client'
+import { api, type ArtifactPreview, type BatchDetail, type GeneratedImage, type GeneratedImageProduct, type ImportRecord, type ProductDraft, type ValidationIssue, type XiaohongshuSettings } from '../api/client'
 import { useWorkspaceStore } from '../stores/workspace'
 import { confirmMissingMainImageFields } from '../utils/mainImageFields'
 import { copyText } from '../utils/clipboard'
 import { productExecutionInfo, productStageLabel } from '../utils/pipelineProgress'
-import { applyBulkField, bulkFieldDefinitions, bulkValueError, defaultCustomPricing, draftFingerprint, getPricingSettings, priceModeOptions, setPriceMode, type BulkField } from '../utils/productEditing'
+import { applyBulkField, bulkFieldDefinitions, bulkValueError, defaultCustomPricing, draftFingerprint, getPricingSettings, maxSpecDimensions, priceModeOptions, setPriceMode, type BulkField } from '../utils/productEditing'
 import PageHeader from '../components/PageHeader.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import WorkspaceHelp from '../components/WorkspaceHelp.vue'
@@ -105,6 +105,7 @@ const deletingAssetId = ref('')
 const assetInput = ref<HTMLInputElement | null>(null)
 const assetUploadTarget = ref<{ productId: string; role: string } | null>(null)
 let eventSource: EventSource | null = null
+const eventsConnected = ref(false)
 let eventReconnectTimer: ReturnType<typeof setTimeout> | undefined
 let disposed = false
 
@@ -153,7 +154,12 @@ function cloneDraft(product: ProductDraft): ProductDraft {
 }
 
 const hasBatchId = computed(() => Boolean(batchId.value.trim()))
-const batch = useQuery({ queryKey: computed(() => ['batch', batchId.value]), queryFn: () => api.getBatch(batchId.value), enabled: hasBatchId, refetchInterval: 10000 })
+const batch = useQuery({
+  queryKey: computed(() => ['batch', batchId.value]),
+  queryFn: () => api.getBatch(batchId.value),
+  enabled: hasBatchId,
+  refetchInterval: computed(() => eventsConnected.value ? false : 10000),
+})
 const templates = useQuery({ queryKey: ['platform-templates'], queryFn: api.listPlatformTemplates })
 const artifacts = useQuery({ queryKey: computed(() => ['artifacts', batchId.value]), queryFn: () => api.listArtifacts(batchId.value), enabled: computed(() => hasBatchId.value && store.activeTab === 'results') })
 const blockers = useQuery({ queryKey: computed(() => ['blockers', batchId.value]), queryFn: () => api.listBlockers(batchId.value), enabled: computed(() => hasBatchId.value && store.activeTab === 'results') })
@@ -191,6 +197,7 @@ const isDomesticMiaoshou = computed(() => templateKey.value === 'douyin-miaoshou
 const isMiaoshouForm = computed(() => isDomesticMiaoshou.value || isCrossborder.value)
 const isAmazonForm = computed(() => templateKey.value === 'amazon-us-v1')
 const isOverseasPricing = computed(() => isCrossborder.value || isAmazonForm.value)
+const specDimensions = computed(() => maxSpecDimensions(templateKey.value, selectedTemplate.value?.max_spec_dimensions))
 const xiaohongshuExport = useQuery({
   queryKey: computed(() => ['xiaohongshu-export', batchId.value]),
   queryFn: () => api.getXiaohongshuExport(batchId.value),
@@ -607,6 +614,7 @@ watch([batchId, () => store.activeTab], () => {
   clearTimeout(eventReconnectTimer)
   eventSource?.close()
   eventSource = null
+  eventsConnected.value = false
   if (['progress', 'results'].includes(store.activeTab)) connectEvents()
   if (store.activeTab === 'results') void refreshResults()
 })
@@ -739,7 +747,7 @@ async function beforeTabLeave() {
   return await confirmUnsavedAction()
 }
 
-const bulkFields = computed(() => bulkFieldDefinitions(templateKey.value))
+const bulkFields = computed(() => bulkFieldDefinitions(templateKey.value, specDimensions.value))
 const selectedBulkField = computed(() => bulkFields.value.find((field) => field.value === bulkField.value))
 watch(bulkField, () => {
   bulkValue.value = ''
@@ -1299,6 +1307,7 @@ async function refreshResults() {
 function connectEvents() {
   if (disposed) return
   const id = batchId.value.trim()
+  eventsConnected.value = false
   if (!id) {
     eventSource?.close()
     eventSource = null
@@ -1307,14 +1316,30 @@ function connectEvents() {
   eventSource?.close()
   const source = new EventSource(`/api/v1/batches/${encodeURIComponent(id)}/events`)
   eventSource = source
-  source.addEventListener('batch', async () => {
+  source.onopen = () => {
+    if (eventSource === source && batchId.value === id) eventsConnected.value = true
+  }
+  source.addEventListener('batch', (event) => {
     if (eventSource !== source || batchId.value !== id) return
-    await queryClient.invalidateQueries({ queryKey: ['batch', id] })
+    try {
+      const detail = JSON.parse((event as MessageEvent).data) as BatchDetail
+      if (detail.id !== id || !Array.isArray(detail.products) || typeof detail.status !== 'string') throw new Error('Invalid batch snapshot')
+      queryClient.setQueryData(['batch', id], detail)
+      if (['completed', 'completed_with_blockers', 'failed', 'cancelled'].includes(detail.status)) {
+        source.close()
+        eventSource = null
+        eventsConnected.value = false
+        void refreshResults()
+      }
+    } catch {
+      void batch.refetch()
+    }
   })
   source.onerror = async () => {
     source.close()
     if (eventSource !== source || batchId.value !== id) return
     eventSource = null
+    eventsConnected.value = false
     await batch.refetch()
     if (disposed || eventSource !== null || batchId.value !== id
       || !['progress', 'results'].includes(store.activeTab)
@@ -1607,7 +1632,7 @@ onBeforeUnmount(() => {
               <div class="section-heading product-form-heading"><h2>基础信息</h2><el-button v-if="isAmazonForm" id="workspace-translate" :icon="RotateCcw" :loading="translationPending" :disabled="editingLocked || save.isPending.value" @click="retranslateCopy">补全英文文案</el-button></div>
               <el-alert v-if="isAmazonForm && amazonCopyError" :title="amazonCopyError" type="warning" show-icon :closable="false" />
               <el-form label-position="top" class="form-grid" :disabled="editingLocked">
-                <el-form-item label="商品标题" data-validation-field="title" required><el-input v-model="localDraft.title.value" minlength="30" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.title)" /><small class="field-source">30-150 characters, English only · {{ sourceLabel[localDraft.title.source] }}</small></el-form-item>
+                <el-form-item label="商品原始名称" data-validation-field="title"><el-input v-model="localDraft.title.value" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.title)" /><small class="field-source">用于原图名称核对；导出使用 Listing 发布英文标题 · {{ sourceLabel[localDraft.title.source] }}</small></el-form-item>
                 <el-form-item label="SPU（商品组编码）" data-validation-field="spu" required><el-input v-model="localDraft.spu.value" @update:model-value="markManual(localDraft.spu)" /></el-form-item>
                 <el-form-item label="平台类目 ID" data-validation-field="category_id" required><el-input v-model="localDraft.category_id.value" inputmode="numeric" @update:model-value="markManual(localDraft.category_id)" /><small class="field-source">1-99999 的纯数字</small></el-form-item>
                 <el-form-item label="品牌 ID" data-validation-field="brand_id" required><el-input v-model="localDraft.brand_id.value" inputmode="numeric" @update:model-value="markManual(localDraft.brand_id)" /><small class="field-source">0-999999 的纯数字</small></el-form-item>
@@ -1646,12 +1671,12 @@ onBeforeUnmount(() => {
             <section v-if="!isMiaoshouForm" class="form-section">
               <h2 id="workspace-listing-heading">Listing</h2>
               <el-form label-position="top" :disabled="editingLocked">
-                <el-form-item label="英文标题" data-validation-field="listing.english_title" required><el-input v-model="localDraft.listing.english_title.value" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.listing.english_title)" /></el-form-item>
+                <el-form-item label="发布英文标题" data-validation-field="listing.english_title" required><el-input v-model="localDraft.listing.english_title.value" minlength="30" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.listing.english_title)" /><small class="field-source">30-150 个英文字符；直接用于 Amazon 导出，留空时使用商品原始名称 · {{ sourceLabel[localDraft.listing.english_title.source] }}</small></el-form-item>
                 <el-form-item v-for="(bullet, index) in localDraft.listing.bullet_points" :key="index" :label="`五点描述 ${index + 1}`" :data-validation-field="`listing.bullet_points.${index}`">
-                  <el-input v-model="bullet.value" type="textarea" :rows="2" maxlength="500" show-word-limit />
+                  <el-input v-model="bullet.value" type="textarea" :rows="2" maxlength="500" show-word-limit @update:model-value="markManual(bullet)" />
                 </el-form-item>
-                <el-form-item label="产品描述" data-validation-field="listing.description"><el-input v-model="localDraft.listing.description.value" type="textarea" :rows="4" /></el-form-item>
-                <el-form-item label="搜索词" data-validation-field="listing.search_terms"><el-input v-model="localDraft.listing.search_terms.value" /></el-form-item>
+                <el-form-item label="产品描述" data-validation-field="listing.description"><el-input v-model="localDraft.listing.description.value" type="textarea" :rows="4" @update:model-value="markManual(localDraft.listing.description)" /></el-form-item>
+                <el-form-item label="搜索词" data-validation-field="listing.search_terms"><el-input v-model="localDraft.listing.search_terms.value" @update:model-value="markManual(localDraft.listing.search_terms)" /></el-form-item>
               </el-form>
             </section>
 
@@ -1671,7 +1696,7 @@ onBeforeUnmount(() => {
                     <el-form-item v-if="isMiaoshouForm" label="SKU规格名称" :data-validation-field="`skus.${index}.sku_spec_name`"><el-input v-model="sku.sku_spec_name.value" placeholder="例如：颜色" @update:model-value="markManual(sku.sku_spec_name)" /><small v-for="warning in sku.sku_spec_name.source !== 'manual' ? sku.sku_spec_name.warnings : []" :key="warning" class="field-source error-text">{{ warning }}</small></el-form-item>
                     <el-form-item label="规格 1" :data-validation-field="`skus.${index}.spec_1`" :required="!isMiaoshouForm"><el-input v-model="sku.spec_1.value" :placeholder="isMiaoshouForm ? '例如：白色' : 'color:Black'" @update:model-value="markManual(sku.spec_1)" /></el-form-item>
                     <el-form-item label="规格 2" :data-validation-field="`skus.${index}.spec_2`"><el-input v-model="sku.spec_2.value" :placeholder="isMiaoshouForm ? '例如：L（可选）' : 'size:L（可选）'" @update:model-value="markManual(sku.spec_2)" /></el-form-item>
-                    <el-form-item label="规格 3" :data-validation-field="`skus.${index}.spec_3`"><el-input v-model="sku.spec_3.value" placeholder="可选" @update:model-value="markManual(sku.spec_3)" /></el-form-item>
+                    <el-form-item v-if="specDimensions >= 3 || sku.spec_3.value" label="规格 3" :data-validation-field="`skus.${index}.spec_3`"><el-input v-model="sku.spec_3.value" :placeholder="specDimensions < 3 ? '合并到前两列后清空' : '可选'" @update:model-value="markManual(sku.spec_3)" /><small v-if="specDimensions < 3" class="field-source error-text">当前模板仅支持两列规格，请将历史第三规格合并到前两列后清空。</small></el-form-item>
                     <el-form-item :label="isMiaoshouForm ? 'SKU价格' : '售价'" :data-validation-field="`skus.${index}.price`" required><el-input-number :model-value="sku.price.value" :min="0" :precision="2" controls-position="right" @update:model-value="setSkuPrice(sku, $event)" /></el-form-item>
                     <el-form-item :label="isMiaoshouForm ? 'SKU库存' : '库存'" :data-validation-field="`skus.${index}.stock`" required><el-input-number v-model="sku.stock.value" :min="0" :max="99999" :precision="0" controls-position="right" @update:model-value="markManual(sku.stock)" /></el-form-item>
                   </el-form>

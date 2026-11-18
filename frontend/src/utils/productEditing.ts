@@ -63,13 +63,17 @@ export function setPriceMode(draft: ProductDraft, mode: string, template: string
   if (mode === 'formula') draft.form_data.pricing_settings = getPricingSettings(draft, template)
 }
 
-export function bulkFieldDefinitions(template: string): BulkFieldDefinition[] {
+export function maxSpecDimensions(template: string, declared?: number): number {
+  return declared ?? (template === 'miaoshou-crossborder-v1' ? 2 : 3)
+}
+
+export function bulkFieldDefinitions(template: string, maxDimensions = maxSpecDimensions(template)): BulkFieldDefinition[] {
   const domestic = template === 'douyin-miaoshou-v1'
   const amazon = template === 'amazon-us-v1'
   const fields: BulkFieldDefinition[] = [
-    { value: 'title_prefix', label: '商品标题前缀', clearable: false, maxLength: 150 },
-    { value: 'title_suffix', label: '商品标题后缀', clearable: false, maxLength: 150 },
-    { value: 'title', label: '商品标题', maxLength: 150 },
+    { value: 'title_prefix', label: amazon ? '发布英文标题前缀' : '商品标题前缀', clearable: false, maxLength: 150 },
+    { value: 'title_suffix', label: amazon ? '发布英文标题后缀' : '商品标题后缀', clearable: false, maxLength: 150 },
+    { value: 'title', label: amazon ? '商品原始名称' : '商品标题', maxLength: 150 },
     { value: 'price', label: '全部 SKU 售价', input: 'number', min: 0, precision: 2 },
     { value: 'stock', label: '全部 SKU 库存', input: 'number', min: 0, max: 99999, precision: 0, defaultValue: 100 },
     { value: 'price_mode', label: '价格模式', input: 'select', options: priceModeOptions, clearable: false },
@@ -81,7 +85,7 @@ export function bulkFieldDefinitions(template: string): BulkFieldDefinition[] {
     { value: 'component_colors', label: '商品组成颜色（逗号分隔）', maxLength: 500 },
     { value: 'spec_1', label: '全部 SKU 规格 1', maxLength: 200 },
     { value: 'spec_2', label: '全部 SKU 规格 2', maxLength: 200 },
-    { value: 'spec_3', label: '全部 SKU 规格 3', maxLength: 200 },
+    ...(maxDimensions >= 3 ? [{ value: 'spec_3' as const, label: '全部 SKU 规格 3', maxLength: 200 }] : []),
     { value: 'upload_sku_image', label: '全部 SKU 规格图', input: 'select', clearable: false,
       options: [{ value: 'true', label: '填写 / 上传' }, { value: 'false', label: '不填写 / 不上传' }] },
   ]
@@ -149,14 +153,10 @@ export function applyBulkField(draft: ProductDraft, field: BulkField, value: str
     target.confirmed = true
   }
   if (field === 'title_prefix' || field === 'title_suffix') {
-    const title = String(draft.title.value ?? '')
     const affix = String(value ?? '')
-    draft.title = { ...draft.title, value: field === 'title_prefix' ? affix + title : title + affix, source: 'manual', confirmed: true }
-    if (draft.listing.english_title.value) {
-      const english = draft.listing.english_title.value
-      draft.listing.english_title = { ...draft.listing.english_title,
-        value: field === 'title_prefix' ? affix + english : english + affix, source: 'manual', confirmed: true }
-    }
+    const target = template === 'amazon-us-v1' ? draft.listing.english_title : draft.title
+    const title = String(target.value || (template === 'amazon-us-v1' ? draft.title.value : '') || '')
+    manual(target, field === 'title_prefix' ? affix + title : title + affix)
   } else if (field === 'stock' || field === 'price') {
     if (field === 'price') setPriceMode(draft, 'custom', template)
     draft.skus.forEach((sku) => manual(sku[field], value as number | null))

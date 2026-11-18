@@ -23,6 +23,8 @@ const loading = ref(false)
 const loadError = ref(false)
 const loadErrorMessage = ref('')
 const deletingId = ref('')
+const pageSize = 50
+const hasMore = ref(false)
 
 const statusLabel: Record<string, string> = {
   queued: '排队中', recognizing: '识别商品', waiting_rate_limit: '等待视觉服务', collecting: '采集参考素材',
@@ -52,11 +54,14 @@ function resultCount(job: SingleImageJob) {
   return `${job.result.images_ok ?? 0} / 6`
 }
 
-async function loadJobs() {
+async function loadJobs(append = false) {
+  if (loading.value) return
   loading.value = true
   loadError.value = false
   try {
-    jobs.value = await api.listSingleImageJobs()
+    const page = await api.listSingleImageJobs(pageSize + 1, append ? jobs.value.length : 0)
+    hasMore.value = page.length > pageSize
+    jobs.value = append ? [...jobs.value, ...page.slice(0, pageSize)] : page.slice(0, pageSize)
   } catch (error) {
     loadError.value = true
     loadErrorMessage.value = error instanceof Error ? error.message : '历史任务加载失败'
@@ -97,27 +102,27 @@ async function removeJob(job: SingleImageJob) {
   }
 }
 
-onMounted(loadJobs)
+onMounted(() => loadJobs())
 </script>
 
 <template>
   <section class="page single-image-home-page">
     <PageHeader title="单图生图">
       <WorkspaceHelp context="single-home" />
-      <el-button :icon="RefreshCw" title="刷新历史任务" :loading="loading" @click="loadJobs">刷新</el-button>
+      <el-button :icon="RefreshCw" title="刷新历史任务" :loading="loading" @click="loadJobs()">刷新</el-button>
       <el-button id="single-create" type="primary" :icon="ImagePlus" @click="createJob">新建任务</el-button>
     </PageHeader>
 
     <div id="single-summary" class="metric-strip single-image-metrics">
-      <StatCard label="历史任务" :value="jobs.length" :icon="Images" tone="blue" :loading="loading" />
-      <StatCard label="已完成" :value="completedCount" :icon="CheckCircle2" tone="green" :loading="loading" />
-      <StatCard label="进行中" :value="runningCount" :icon="Clock3" :loading="loading" />
+      <StatCard label="已加载任务" :value="jobs.length" :icon="Images" tone="blue" :loading="loading" />
+      <StatCard label="其中已完成" :value="completedCount" :icon="CheckCircle2" tone="green" :loading="loading" />
+      <StatCard label="其中进行中" :value="runningCount" :icon="Clock3" :loading="loading" />
     </div>
 
     <el-alert v-if="loadError" title="历史任务加载失败，请检查 API 服务后重试" :description="loadErrorMessage" type="error" show-icon :closable="false" />
     <div class="collection-heading"><h2 id="single-history-heading">生成记录 <span class="count-label">{{ jobs.length }}</span></h2></div>
     <el-table v-loading="loading" :data="jobs" class="data-table single-image-history-table" empty-text="尚无历史生图任务" @row-click="openJob">
-      <template #empty><EmptyState :icon="Images" :title="loadError ? '暂时无法获取任务' : '还没有生图任务'" :description="loadError ? '请检查服务后重新加载。' : '上传商品主图，开始生产商品视觉素材。'"><el-button v-if="!loadError" type="primary" :icon="ImagePlus" @click="createJob">新建任务</el-button><el-button v-else :icon="RefreshCw" @click="loadJobs">重新加载</el-button></EmptyState></template>
+      <template #empty><EmptyState :icon="Images" :title="loadError ? '暂时无法获取任务' : '还没有生图任务'" :description="loadError ? '请检查服务后重新加载。' : '上传商品主图，开始生产商品视觉素材。'"><el-button v-if="!loadError" type="primary" :icon="ImagePlus" @click="createJob">新建任务</el-button><el-button v-else :icon="RefreshCw" @click="loadJobs()">重新加载</el-button></EmptyState></template>
       <el-table-column label="商品图" width="92">
         <template #default="scope">
           <img v-if="inputFile(asSingleImageJob(scope.row))" class="history-thumb" :src="inputFile(asSingleImageJob(scope.row))!.url" alt="商品主图" />
@@ -160,5 +165,6 @@ onMounted(loadJobs)
         </template>
       </el-table-column>
     </el-table>
+    <el-button v-if="hasMore" :icon="ArrowRight" :loading="loading" @click="loadJobs(true)">加载更多</el-button>
   </section>
 </template>

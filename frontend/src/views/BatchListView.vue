@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query'
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/vue-query'
 import { useRouter } from 'vue-router'
 import {
   ElAlert,
@@ -38,7 +38,14 @@ watch(templateKey, (key) => {
   if (key === 'douyin-miaoshou-v1') imageTextLanguage.value = 'zh-CN'
   if (key === 'miaoshou-crossborder-v1') imageTextLanguage.value = 'en'
 })
-const batches = useQuery({ queryKey: ['batches'], queryFn: api.listBatches })
+const pageSize = 50
+const batches = useInfiniteQuery({
+  queryKey: ['batches', 'paged'],
+  queryFn: ({ pageParam }) => api.listBatches(pageSize + 1, pageParam),
+  initialPageParam: 0,
+  getNextPageParam: (page, pages) => page.length > pageSize ? pages.length * pageSize : undefined,
+})
+const batchRows = computed(() => batches.data.value?.pages.flatMap((page) => page.slice(0, pageSize)) ?? [])
 const templates = useQuery({ queryKey: ['platform-templates'], queryFn: api.listPlatformTemplates })
 const createBatch = useMutation({
   mutationFn: () => api.createBatch({
@@ -101,12 +108,12 @@ function textColumnWidth(values: string[], min: number, max: number) {
 }
 
 const batchNameWidth = computed(() => textColumnWidth(
-  ['批次', ...(batches.data.value ?? []).map((batch) => batch.name)],
+  ['批次', ...batchRows.value.map((batch) => batch.name)],
   112,
   280,
 ))
 const templateWidth = computed(() => textColumnWidth(
-  ['目标模板', ...(batches.data.value ?? []).map((batch) => templateLabel[batch.template_key] ?? batch.template_key)],
+  ['目标模板', ...batchRows.value.map((batch) => templateLabel[batch.template_key] ?? batch.template_key)],
   156,
   236,
 ))
@@ -121,14 +128,14 @@ const templateWidth = computed(() => textColumnWidth(
     </PageHeader>
 
     <div id="batch-summary" class="metric-strip">
-      <StatCard label="批次数" :value="batches.data.value?.length ?? 0" :icon="Boxes" tone="blue" :loading="batches.isLoading.value" />
-      <StatCard label="商品数" :value="batches.data.value?.reduce((sum, item) => sum + item.product_count, 0) ?? 0" :icon="Package" :loading="batches.isLoading.value" />
-      <StatCard label="SKU 行数" :value="batches.data.value?.reduce((sum, item) => sum + item.sku_count, 0) ?? 0" :icon="FileSpreadsheet" :loading="batches.isLoading.value" />
+      <StatCard label="已加载批次" :value="batchRows.length" :icon="Boxes" tone="blue" :loading="batches.isLoading.value" />
+      <StatCard label="其中商品数" :value="batchRows.reduce((sum, item) => sum + item.product_count, 0)" :icon="Package" :loading="batches.isLoading.value" />
+      <StatCard label="其中 SKU" :value="batchRows.reduce((sum, item) => sum + item.sku_count, 0)" :icon="FileSpreadsheet" :loading="batches.isLoading.value" />
     </div>
 
     <el-alert v-if="batches.isError.value" title="批次加载失败，请检查 API 服务后重试" :description="batches.error.value?.message" type="error" show-icon :closable="false" />
-    <div class="collection-heading"><h2 id="batch-history-heading">全部批次 <span class="count-label">{{ batches.data.value?.length ?? 0 }}</span></h2></div>
-    <el-table v-loading="batches.isLoading.value" :data="batches.data.value ?? []" class="data-table batch-table" :fit="true" empty-text="尚无批次" @row-click="(row: BatchSummary) => router.push(`/batches/${row.id}`)">
+    <div class="collection-heading"><h2 id="batch-history-heading">批次记录 <span class="count-label">{{ batchRows.length }}</span></h2></div>
+    <el-table v-loading="batches.isLoading.value" :data="batchRows" class="data-table batch-table" :fit="true" empty-text="尚无批次" @row-click="(row: BatchSummary) => router.push(`/batches/${row.id}`)">
       <template #empty><EmptyState :icon="Boxes" :title="batches.isError.value ? '暂时无法获取批次' : '创建你的第一个生产批次'" :description="batches.isError.value ? '请检查服务后重新加载。' : '集中整理商品、SKU 与图片，完成物料生产与数据包交付。'"><el-button v-if="!batches.isError.value" type="primary" :icon="Plus" @click="dialogVisible = true">新建批次</el-button><el-button v-else :icon="RefreshCw" @click="batches.refetch()">重新加载</el-button></EmptyState></template>
       <el-table-column prop="name" label="批次" :min-width="batchNameWidth" show-overflow-tooltip><template #default="scope"><div class="batch-name-cell"><span class="batch-glyph"><Boxes :size="16" /></span><router-link class="table-name" :to="`/batches/${scope.row.id}`" @click.stop>{{ scope.row.name }}</router-link></div></template></el-table-column>
       <el-table-column label="状态" min-width="104">
@@ -143,6 +150,7 @@ const templateWidth = computed(() => textColumnWidth(
         <template #default="scope"><div class="table-actions"><el-button class="danger-action" :icon="Trash2" circle title="删除批次" aria-label="删除批次" @click.stop="removeBatch(asBatchSummary(scope.row))" /><el-button :icon="ArrowRight" circle title="打开批次" aria-label="打开批次" @click.stop="router.push(`/batches/${scope.row.id}`)" /></div></template>
       </el-table-column>
     </el-table>
+    <el-button v-if="batches.hasNextPage.value" :icon="ArrowRight" :loading="batches.isFetchingNextPage.value" @click="batches.fetchNextPage()">加载更多</el-button>
 
     <el-dialog v-model="dialogVisible" title="新建批次" width="420px" class="batch-create-dialog" :close-on-click-modal="false" :close-on-press-escape="!createTourOpen && !createBatch.isPending.value" :show-close="!createBatch.isPending.value">
       <WorkspaceHelp context="batch-create" @active="createTourOpen = $event" />

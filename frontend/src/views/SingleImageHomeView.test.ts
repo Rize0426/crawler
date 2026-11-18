@@ -9,11 +9,12 @@ const clientSource = readFileSync(new URL('../api/client.ts', import.meta.url), 
 
 describe('单图生图首页', () => {
   it('加载历史任务并提供删除操作', () => {
-    expect(source).toContain('api.listSingleImageJobs()')
+    expect(source).toContain('api.listSingleImageJobs(pageSize + 1, append ? jobs.value.length : 0)')
+    expect(source).toContain('loadJobs(true)')
     expect(source).toContain('api.deleteSingleImageJob(job.id)')
     expect(source).toContain('删除生图任务')
     expect(source).toContain(':disabled="!terminalStatuses.has(scope.row.status)"')
-    expect(clientSource).toContain("listSingleImageJobs: () => request<SingleImageJob[]>('/api/v1/single-image-jobs')")
+    expect(clientSource).toContain('listSingleImageJobs: (limit = 50, offset = 0)')
     expect(clientSource).toContain("method: 'DELETE'")
   })
 

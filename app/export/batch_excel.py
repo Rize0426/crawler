@@ -18,7 +18,8 @@ from typing import Any
 
 from openpyxl import load_workbook
 
-from app.domain.contracts import IssueLevel, ProductDraft, ValidationIssue
+from app.domain.contracts import FieldSource, IssueLevel, ProductDraft, ValidationIssue
+from app.domain.sku_validation import sku_numeric_issues, specification_combination_issues
 from app.io_utils import atomic_output_path, save_json
 
 
@@ -92,6 +93,19 @@ def _validate_https(urls: list[str]) -> bool:
     return bool(urls) and all(value.startswith("https://") for value in urls)
 
 
+def _sku_image_issues(
+    product: ProductDraft, assets: VerifiedAssetUrls, index: int, url: str, excel_row: int,
+) -> list[ValidationIssue]:
+    if not product.skus[index].upload_sku_image or (assets.verified and _validate_https([url])):
+        return []
+    return [ValidationIssue(
+        level=IssueLevel.ERROR, code="SKU_IMAGE_UPLOAD_FAILED",
+        message="已选择上传 SKU 图片，但未获得通过公网验证的 HTTPS 地址",
+        product_id=product.id, spu=product.spu.value, sku=product.skus[index].sku.value,
+        field="sku_image", excel_row=excel_row,
+    )]
+
+
 def product_rows(
     product: ProductDraft,
     assets: VerifiedAssetUrls,
@@ -105,10 +119,16 @@ def product_rows(
     form_data = product.form_data if isinstance(product.form_data, dict) else {}
     bullet_values = [str(_field_value(item) or "") for item in product.listing.bullet_points]
     form_bullets = form_data.get("selling_points")
-    if not any(bullet_values) and isinstance(form_bullets, list):
+    if (
+        not any(bullet_values) and isinstance(form_bullets, list)
+        and not any(item.source == FieldSource.MANUAL or item.confirmed for item in product.listing.bullet_points)
+    ):
         bullet_values = [str(item).strip() for item in form_bullets[:5] if str(item).strip()]
     bullets = "\n".join(bullet_values)
-    description_value = _field_value(product.listing.description) or form_data.get("description") or ""
+    description_field = product.listing.description
+    description_value = _field_value(description_field) or ""
+    if not description_value and description_field.source != FieldSource.MANUAL and not description_field.confirmed:
+        description_value = form_data.get("description") or ""
     extra_facts = []
     for label, key in (("材质", "material"), ("规格", "specifications")):
         value = form_data.get(key)
@@ -118,7 +138,7 @@ def product_rows(
     carousel = list(assets.carousel)
     details = list(assets.details)
     rows: list[dict[str, Any]] = []
-    issues: list[ValidationIssue] = []
+    issues = specification_combination_issues(product, spec_format="key:value")
     for offset, sku in enumerate(product.skus):
         excel_row = first_excel_row + offset
         sku_id = str(sku.id)
@@ -141,6 +161,12 @@ def product_rows(
         inventory_value = _field_value(sku.stock)
         if inventory_value in (None, ""):
             inventory_value = _form_number(form_data.get("inventory"), integer=True)
+        numeric_issues = sku_numeric_issues(
+            product, offset, price=price_value, stock=inventory_value, max_stock=99999,
+        )
+        for issue in numeric_issues:
+            issue.excel_row = excel_row
+        issues.extend(numeric_issues)
         values = {
             "spu": _field_value(product.spu),
             "title": str(
@@ -189,13 +215,7 @@ def product_rows(
                     message=f"导出必填字段为空: {field}", product_id=product.id,
                     spu=_field_value(product.spu), sku=_field_value(sku.sku), field=field, excel_row=excel_row,
                 ))
-        if sku.upload_sku_image and not sku_image:
-            issues.append(ValidationIssue(
-                level=IssueLevel.ERROR, code="SKU_IMAGE_UPLOAD_FAILED",
-                message="已选择上传 SKU 图片，但未获得通过公网验证的 HTTPS 地址",
-                product_id=product.id, spu=_field_value(product.spu), sku=_field_value(sku.sku),
-                field="sku_image", excel_row=excel_row,
-            ))
+        issues.extend(_sku_image_issues(product, assets, offset, sku_image, excel_row))
         for spec_index, spec_value in spec_values.items():
             if (
                 not _has_nonblank_value(spec_value)
@@ -280,7 +300,7 @@ def miaoshou_product_rows(
     )
     detail_urls = tuple(value for value in detail_slots if value)
     rows: list[dict[str, Any]] = []
-    issues: list[ValidationIssue] = []
+    issues = specification_combination_issues(product, spec_format="value")
     for offset, sku in enumerate(product.skus):
         row = first_excel_row + offset
         sku_value = _field_value(sku.sku)
@@ -288,6 +308,10 @@ def miaoshou_product_rows(
         stock = _field_value(sku.stock)
         sku_spec_name = _miaoshou_sku_spec_name(sku)
         spec_1 = _miaoshou_spec_value(sku.spec_1)
+        numeric_issues = sku_numeric_issues(product, offset, price=price, stock=stock)
+        for issue in numeric_issues:
+            issue.excel_row = row
+        issues.extend(numeric_issues)
         values = {
             "spu": _field_value(product.spu), "title": title,
             "sku_spec_name": sku_spec_name,
@@ -299,6 +323,7 @@ def miaoshou_product_rows(
             "main_image_1": text_main, "main_image_2": "", "main_image_3": "", "main_image_4": "", "main_image_5": "",
             "detail_images": ",".join(detail_urls), "attributes": str(attributes),
         }
+        issues.extend(_sku_image_issues(product, assets, offset, values["sku_image"], row))
         for field in ("spu", "title", "sku", "price", "inventory", "main_image_1", "detail_images"):
             if values[field] in (None, ""):
                 issues.append(ValidationIssue(
@@ -329,7 +354,9 @@ def crossborder_product_rows(
     pricing = product.form_data.get("pricing") or {}
     urls = [assets.generated_by_slot.get(slot, "") for slot in SLOTS]
     image_text = ",".join(url for url in urls if url)
-    issues = publication_issues(product)
+    issues = publication_issues(product) + specification_combination_issues(
+        product, spec_format="value", max_dimensions=2,
+    )
     for slot in SLOTS:
         problem = image_problem(assets.generated_paths_by_slot.get(slot))
         if problem:
@@ -344,6 +371,13 @@ def crossborder_product_rows(
         ))
     rows = []
     for index, sku in enumerate(product.skus):
+        excel_row = first_excel_row + index
+        sku_image = assets.sku_by_id.get(str(sku.id), "") if sku.upload_sku_image else ""
+        issues.extend(_sku_image_issues(product, assets, index, sku_image, excel_row))
+        numeric_issues = sku_numeric_issues(product, index, price=sku.price.value, stock=sku.stock.value)
+        for issue in numeric_issues:
+            issue.excel_row = excel_row
+        issues.extend(numeric_issues)
         values = {
             "spu": product.spu.value, "title": product.title.value,
             "currency": pricing.get("currency") or (product.form_data.get("pricing_settings") or {}).get("currency", "CNY"),
@@ -354,7 +388,7 @@ def crossborder_product_rows(
             "custom_attributes": "", "product_video": "", "product_certificate": "", "size_chart": "",
             "spec_1": _miaoshou_spec_value(sku.spec_1), "spec_2": _miaoshou_spec_value(sku.spec_2),
             "sku": sku.sku.value, "price": sku.price.value,
-            "sku_image": "", "inventory": sku.stock.value,
+            "sku_image": sku_image, "inventory": sku.stock.value,
             "weight_kg": product.weight.value,
             "dimensions_cm": "X".join(_millimeters_to_centimeters(value) for value in (
                 product.product_length.value, product.product_width.value, product.product_height.value,

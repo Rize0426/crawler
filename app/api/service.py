@@ -85,7 +85,9 @@ def sync_product_children(db: Session, record: ProductRecord, draft: ProductDraf
 
 def batch_detail(db: Session, batch_id: UUID) -> BatchDetail:
     record = db.scalar(
-        select(BatchRecord).where(BatchRecord.id == batch_id).options(selectinload(BatchRecord.products))
+        select(BatchRecord).where(BatchRecord.id == batch_id).options(
+            selectinload(BatchRecord.products).selectinload(ProductRecord.assets),
+        )
     )
     if not record:
         raise HTTPException(status_code=404, detail="批次不存在")
@@ -104,12 +106,16 @@ def batch_detail(db: Session, batch_id: UUID) -> BatchDetail:
     )
 
 
-def batch_summaries(db: Session, owner_id: str) -> list[BatchSummary]:
+def batch_summaries(
+    db: Session, owner_id: str, *, limit: int = 50, offset: int = 0,
+) -> list[BatchSummary]:
     """Read only one owner's batch summaries with counts in a single SQL query."""
 
     owned_batches = (
         select(BatchRecord.id.label("batch_id"))
         .where(BatchRecord.owner_id == owner_id)
+        .order_by(BatchRecord.created_at.desc(), BatchRecord.id.desc())
+        .limit(limit).offset(offset)
         .subquery()
     )
     product_counts = (
@@ -135,7 +141,7 @@ def batch_summaries(db: Session, owner_id: str) -> list[BatchSummary]:
         .join(owned_batches, owned_batches.c.batch_id == BatchRecord.id)
         .outerjoin(product_counts, product_counts.c.batch_id == BatchRecord.id)
         .outerjoin(sku_counts, sku_counts.c.batch_id == BatchRecord.id)
-        .order_by(BatchRecord.created_at.desc())
+        .order_by(BatchRecord.created_at.desc(), BatchRecord.id.desc())
     ).all()
     return [
         BatchSummary(

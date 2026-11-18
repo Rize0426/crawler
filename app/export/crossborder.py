@@ -98,11 +98,21 @@ def publication_issues(draft: ProductDraft) -> list[ValidationIssue]:
             message=str(draft.form_data["_crossborder_copy_error"]), product_id=draft.id, field="title",
         ))
     for field, value in copy_fields(draft).items():
+        field_path = field
+        if field.startswith("sku_"):
+            _, index, name = field.split("_", 2)
+            field_path = f"skus.{index}.{name}"
+        elif field.startswith("bullet_"):
+            field_path = f"listing.bullet_points.{field.split('_')[1]}"
+        elif field.startswith("color_"):
+            field_path = "component_colors"
+        elif field == "search_terms":
+            field_path = "listing.search_terms"
         for problem in copy_problems(value):
             issues.append(ValidationIssue(
                 level=IssueLevel.ERROR, code="CROSSBORDER_COPY_REVIEW",
                 message=f"{field}：{problem}", product_id=draft.id,
-                spu=draft.spu.value, field=field,
+                spu=draft.spu.value, field=field_path,
             ))
     if not str(draft.title.value or "").strip():
         issues.append(ValidationIssue(
@@ -115,7 +125,7 @@ def publication_issues(draft: ProductDraft) -> list[ValidationIssue]:
             product_id=draft.id, field="title",
         ))
     for index, sku in enumerate(draft.skus):
-        if sku.spec_3.value:
+        if str(sku.spec_3.value or "").strip():
             issues.append(ValidationIssue(
                 level=IssueLevel.ERROR, code="CROSSBORDER_SPEC_LIMIT",
                 message="跨境模板仅支持两列 SKU 规格，请合并第三规格后导出",
