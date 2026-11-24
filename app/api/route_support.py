@@ -159,7 +159,7 @@ def _try_lock_import_worker(db: Session, record: ImportRecord) -> None:
     source = Path(record.storage_path)
     if not source.exists():
         return
-    digest = import_content_sha256(source)
+    digest = (getattr(record, "summary", None) or {}).get("content_sha256") or import_content_sha256(source)
     lock_key = import_lock_key(record.batch_id, record.kind, digest)
     if not db.scalar(text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": lock_key}):
         raise HTTPException(status_code=409, detail="导入任务仍在停止中，请稍后再删除")

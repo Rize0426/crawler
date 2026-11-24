@@ -110,6 +110,9 @@ class AssetRecord(TimestampMixin, Base):
 
 class ImportRecord(TimestampMixin, Base):
     __tablename__ = "imports"
+    __table_args__ = (
+        Index("ix_imports_batch_content_sha256", "batch_id", text("(summary ->> 'content_sha256')")),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     batch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("batches.id", ondelete="CASCADE"), index=True)

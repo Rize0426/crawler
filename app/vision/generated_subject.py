@@ -290,16 +290,37 @@ def review_generated_product_subjects(
         [(slot, generated_images[slot]) for slot in DETAIL_SUBJECT_SLOTS],
         audit_dir / "subject-review-generated.jpg",
     )
+    feature_detail = _compressed_review_image(
+        generated_images[FEATURE_SLOT], audit_dir / "subject-review-03-detail.jpg", max_edge=1536,
+    )
     reference_sheet = _labeled_contact_sheet(
         [(f"layout_reference_{index + 1}", path) for index, path in enumerate(reference_images[:4])],
         audit_dir / "subject-review-references.jpg", tile=(360, 360),
     )
     prompt = (
         "Review product identity for four generated ecommerce images in one request. Image 1 is the user's original product and the only "
-        "identity source. Image 2 is a labeled contact sheet with exactly four generated slots. The optional final sheet contains layout-only "
-        "reference products and must never define the target. Judge every slot independently. Ignore backgrounds, text, labels, arrows, crop, "
-        "layout, lighting, and camera angle. A close-up may show only part of the correct product. Fail only clear product replacement, reference "
-        "product intrusion, or incompatible major physical structure. Do not fail a correct product merely for a new angle or partial close-up. "
+        "identity source. Image 2 is a labeled contact sheet with exactly four generated slots. Image 3 is a higher-resolution "
+        "copy of 03_features_function so its small insets can be inspected. Optional layout-reference sheets never define the target. "
+        "Judge every slot independently. Ignore backgrounds, text, labels, arrows, crop, "
+        "layout and lighting, except the source-projection and geometry constraints below. Preserve image 1's visible product projection; "
+        "04 retains the original view. A close-up may show only part of the correct product. "
+        "In 01/02/03, whole-object in-plane rotation, translation and uniform scaling are allowed for naturally supported placement. "
+        "Do not fail a correct product merely because the entire object is diagonal; this is not a new 3D camera view. "
+        "Do not force every product upright, left-leaning or coaxial. Invented unsupported 3D viewpoints or changed "
+        "internal fixed-part angles fail state_evidence_match. "
+        "Evidenced action poses remain allowed in 03. "
+        "Inspect EVERY product instance in every inset, not just the largest instance. Preserve relative part proportions, "
+        "silhouette, connections and original angles BETWEEN fixed parts, including non-coaxial assemblies. "
+        "Separately rotated parts, changed relative sizes or bent rigid parts fail major_structure_match. "
+        "Clearly stretched, widened, compressed or missing parts and "
+        "strong foreshortening are shape failures, not an excuse to ignore camera angle. "
+        "Do not infer exact 3D camera angles from a 2D image; assess canvas lean separately from perspective distortion. "
+        "Check the color, count and position of distinctive small parts in EVERY inset, especially eyes and facial features. "
+        "An original black eye must not disappear or become pink/body-colored, even if the large hero is correct. "
+        "For a clear changed/missing distinctive part or part-color mismatch, set major_structure_match=false and "
+        "identify the exact inset and part in the reason; ordinary lighting shifts alone are not recoloring. "
+        "Fail clear product replacement, reference product intrusion, incompatible major physical structure or clear proportion distortion. "
+        "Do not fail a correct product merely for a mild angle or partial close-up. "
         "Return exactly one JSON object with slots as an array. The slot field must use exactly one of these strings: "
         "01_lifestyle_atmosphere, 02_detail_closeup, 03_features_function, 04_dimensions_specs; never use numeric slot IDs. "
         "Each item must contain slot, target_subject_visible (boolean), "
@@ -311,7 +332,8 @@ def review_generated_product_subjects(
     )
     actions = [path for path in action_reference_images or [] if path.is_file()]
     prompt += (
-        " Also return state_evidence_match (boolean) for each slot. Product state, connections and assembly must match image 1; "
+        " Also return state_evidence_match (boolean) for each slot, including source projection and internal part angles in 01/02/03. "
+        "Product state, connections and assembly must match image 1; "
         "text or layout references never justify invented action states, missing parts, disassembly or internal structures. "
     )
     if actions:
@@ -325,6 +347,7 @@ def review_generated_product_subjects(
         {"type": "input_text", "text": prompt},
         {"type": "input_image", "image_url": data_url(original_upload), "detail": "high"},
         {"type": "input_image", "image_url": data_url(generated_sheet), "detail": "high"},
+        {"type": "input_image", "image_url": data_url(feature_detail), "detail": "high"},
     ]
     if reference_sheet is not None:
         content.append({"type": "input_image", "image_url": data_url(reference_sheet), "detail": "low"})
@@ -364,6 +387,7 @@ def review_generated_product_subjects(
                     **service_audit,
                     "original_image": str(original_image.resolve()),
                     "generated_images": {slot: str(path.resolve()) for slot, path in generated_images.items()},
+                    "feature_detail_image": str(feature_detail.resolve()),
                     "reference_images": [str(path.resolve()) for path in reference_images if path.is_file()],
                     "action_reference_images": [str(path.resolve()) for path in actions],
                     "attempts": attempts,

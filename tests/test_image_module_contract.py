@@ -37,7 +37,7 @@ class ImageModuleContractTests(unittest.TestCase):
         self.assertGreater(prompt.index("【最高优先级：本槽位任务合同】"), prompt.index("平台模板结束"))
         self.assertEqual(prompt.count("【最高优先级：本槽位任务合同】"), 1)
         self.assertEqual(prompt.count(module["objective"]), 1)
-        self.assertLess(len(prompt), 1800)
+        self.assertLess(len(prompt), 2600)
         self.assertIn("本槽位唯一任务", prompt)
         self.assertIn("不得猜测或编造数字、单位、功效、性能", prompt)
 
@@ -55,17 +55,151 @@ class ImageModuleContractTests(unittest.TestCase):
             with self.subTest(slot=module["slot"]):
                 prompt = image_prompt(module, "商品信息：可拆装商品", "{{product_copy}}", "zh-CN")
                 self.assertIn("保持商品图原有外形、比例、颜色、连接与组装状态", prompt)
-                self.assertIn("文字描述不能作为补画不可见孔洞、内部结构、拆解状态或新视角的依据", prompt)
+                self.assertIn("文字描述不能作为补画不可见孔洞、内部结构、拆解状态或未知侧背面结构的依据", prompt)
 
     def test_features_slot_never_uses_a_structure_diagram_as_missing_fact_fallback(self) -> None:
-        """缺少卖点时退回完整展示，不生成拆解或内部示意图。"""
+        """缺少动作时改用有内容的情境分镜，不生成拆解或内部示意图。"""
 
         module = load_image_modules(IMAGE_MODULES_CONFIG)[2]
         prompt = image_prompt(module, "商品信息：", "{{product_copy}}", "en")
-        self.assertIn("没有卖点事实时只展示完整商品，省略功能标签", prompt)
+        self.assertIn("没有动作依据时用同一主环境中的不同实物搭配与情境分镜", prompt)
+        self.assertIn("不把同一张图拆成部位裁切", prompt)
         self.assertIn("文字提到可拆装也不能据此补画拆解状态", prompt)
         self.assertNotIn("使用分层、分部标注或正交结构关系图", prompt)
         self.assertNotIn("结构替代版", prompt)
+
+    def test_empty_plans_keep_captions_and_allow_relevant_natural_copy(self) -> None:
+        modules = load_image_modules(IMAGE_MODULES_CONFIG)
+        plan = {"mode": "verified_source_excerpts", "slots": {
+            "02_detail_closeup": [], "03_features_function": [],
+        }}
+        for language in ("zh-CN", "en"):
+            detail = image_prompt(
+                modules[1], "Star wand", "{{product_copy}}", language,
+                detail_fact_copy="Rounded star head and segmented grip.", detail_content_plan=plan,
+            )
+            self.assertIn("Rounded star head and segmented grip.", detail)
+            self.assertIn("局部特写镜头框和简短描述", detail)
+            self.assertIn("不得推断材质、工艺、隐藏结构、性能", detail)
+            self.assertNotIn("没有已选标签时不从标题", detail)
+            usage = image_prompt(
+                modules[2], "Star wand", "{{product_copy}}", language,
+                detail_fact_copy="For pretend play and display.", detail_content_plan=plan,
+            )
+            self.assertIn("For pretend play and display.", usage)
+            self.assertIn("每个分镜各有对应说明", usage)
+            self.assertIn("缺少图像依据时保持原姿态", usage)
+            self.assertIn("一幅大幅完整商品主视觉加两幅有不同主题的辅助情境分镜", usage)
+            self.assertIn("每个辅助分镜都要有对应的简短文字", usage)
+            self.assertIn("不要求连续摘录原文", usage)
+            self.assertIn("舒适、美观等适度主观描述", usage)
+            self.assertNotIn("镜头数量不等于标签数量", usage)
+            self.assertNotIn("只有一条已确认用途时只展示这一条", usage)
+
+    def test_verified_fact_anchors_do_not_lock_final_captions_or_panel_count(self) -> None:
+        plan = {"mode": "verified_source_excerpts", "slots": {
+            "02_detail_closeup": [{"label": "分段握柄", "kind": "visible_detail"}],
+            "03_features_function": [{"label": "角色扮演", "kind": "usage"}],
+        }}
+        for language in ("zh-CN", "en"):
+            for module in load_image_modules(IMAGE_MODULES_CONFIG)[1:3]:
+                with self.subTest(language=language, slot=module["slot"]):
+                    prompt = image_prompt(module, "Star wand", "{{product_copy}}", language,
+                                          detail_content_plan=plan)
+                    self.assertIn("事实锚点，非逐字上图稿", prompt)
+                    self.assertIn("可自然改写、翻译", prompt)
+                    self.assertIn("舒适、美观等适度主观描述", prompt)
+                    self.assertIn("一个锚点可以支持多个不同主题的分镜说明", prompt)
+                    self.assertNotIn("只把 label 作为可见文字", prompt)
+                    self.assertNotIn("不能改写已确定的标签", prompt)
+                    self.assertNotIn("无依据的舒适", prompt)
+                    self.assertNotIn("labels exactly", prompt)
+
+    def test_static_storyboard_uses_distinct_scenes_with_individual_captions(self) -> None:
+        prompt = image_prompt(
+            load_image_modules(IMAGE_MODULES_CONFIG)[2], "Star wand", "{{product_copy}}", "en",
+            scene_reference_count=1,
+        )
+        self.assertIn("Both insets must be contextual product scenes", prompt)
+        self.assertIn("ALL THREE views show the ENTIRE product", prompt)
+        self.assertIn("主视觉与两幅情境格均完整展示整件商品", prompt)
+        self.assertIn("EACH inset its OWN short complementary caption", prompt)
+        self.assertIn("ONE large complete-product HERO", prompt)
+        self.assertIn("delicate theme-matched frames", prompt)
+        self.assertIn("不要仅靠散景光斑", prompt)
+        self.assertIn("主背景仍延续套图", prompt)
+        self.assertNotIn("plus two distinctly framed close-up insets", prompt)
+        self.assertNotIn("TWO clearly bounded close-up insets", prompt)
+
+    def test_approved_story_composition_is_shared_across_template_canvases(self) -> None:
+        from app.generation.profiles import image_profile
+
+        for template, language in (("amazon-us-v1", "en"), ("miaoshou-crossborder-v1", "en"),
+                                   ("douyin-miaoshou-v1", "zh-CN")):
+            with self.subTest(template=template):
+                profile = image_profile(template, language)
+                self.assertIn("03_features_function", [item.slot for item in profile.slots])
+                prompt = image_prompt(load_image_modules(IMAGE_MODULES_CONFIG)[2], "Wand", "{{product_copy}}", language)
+                self.assertIn("ONE large complete-product HERO and TWO contextual use/display insets", prompt)
+                self.assertIn("保持本模板画幅", prompt)
+                self.assertIn("主镜头保留01环境", prompt)
+                self.assertIn("UNIVERSAL COMPOSITION", prompt)
+
+    def test_displays_allow_whole_object_placement_but_preserve_internal_geometry(self) -> None:
+        for module in load_image_modules(IMAGE_MODULES_CONFIG)[:3]:
+            with self.subTest(slot=module["slot"]):
+                prompt = image_prompt(module, "Toy", "{{product_copy}}")
+                self.assertIn("锁定原图可见投影，不重新推演3D机位", prompt)
+                self.assertIn("商品可作为完整整体平移、等比缩放", prompt)
+                self.assertIn("不改变各部件之间的夹角、连接、相对尺寸与远近关系", prompt)
+                self.assertIn("原图中不共轴的部件也保持原有夹角", prompt)
+                self.assertIn("不强制所有商品直立", prompt)
+                self.assertNotIn("魔法棒", prompt)
+                self.assertNotIn("15度", prompt)
+                self.assertNotIn("5度", prompt)
+                self.assertNotIn("0至8度", prompt)
+                self.assertIn("不是改变关节、开合、连接或玩法状态", prompt)
+                self.assertIn("图像依据不足时沿用原视角", prompt)
+                self.assertIn("前景或中景清晰可见", prompt)
+                self.assertIn("不把布景做成套装清单、附赠物、新部件", prompt)
+                self.assertIn("不凭主题添加发光、声音、投射或自动运动", prompt)
+        dimension = image_prompt(
+            load_image_modules(IMAGE_MODULES_CONFIG)[3], "Toy", "{{product_copy}}",
+            scene_reference_count=1,
+        )
+        self.assertNotIn("【可信机位与实物布景】", dimension)
+        self.assertIn("商品保持原视角，不新增道具或其他视图", dimension)
+        self.assertIn("厚度仅在规格文字区列出数值和单位", dimension)
+        self.assertNotIn("【可信机位与实物布景】", dimension)
+
+    def test_static_storyboard_preserves_projection_without_product_specific_reference(self) -> None:
+        prompt = image_prompt(
+            load_image_modules(IMAGE_MODULES_CONFIG)[2], "Product", "{{product_copy}}", "en",
+            scene_reference_count=1, external_reference_count=0,
+        )
+        self.assertIn("UNIVERSAL COMPOSITION", prompt)
+        self.assertIn("Whole-object in-plane rotation is allowed", prompt)
+        self.assertIn("NEVER rotate individual parts or invent a new 3D view", prompt)
+        self.assertIn("including parts that are not coaxial in the source", prompt)
+        self.assertIn("THIS product's known use and support surfaces", prompt)
+        self.assertNotIn("魔法棒", prompt)
+        self.assertNotIn("wand", prompt.lower())
+        self.assertNotIn("已认可姿态参考", prompt)
+        self.assertNotIn("5 degrees", prompt)
+        self.assertNotIn("15 degrees", prompt)
+        self.assertNotIn("0-8 degrees", prompt)
+
+    def test_scene_reference_and_action_references_have_distinct_numbered_roles(self) -> None:
+        module = load_image_modules(IMAGE_MODULES_CONFIG)[2]
+        prompt = image_prompt(
+            module, "Press toy", "{{product_copy}}", external_reference_count=2,
+            scene_reference_count=1, action_reference_count=1,
+            action_reference_facts=["Press", "Release"],
+        )
+        self.assertIn("@图片4 是同一商品已完成的01场景图", prompt)
+        self.assertIn("@图片5 起的 1 张", prompt)
+        self.assertIn("每一步原图", prompt)
+        self.assertIn("不是动作或尺寸证据", prompt)
 
     def test_dimensions_slot_does_not_turn_product_colors_into_options(self) -> None:
         """四色构成和颜色名称只描述当前商品，不得渲染为颜色选择。"""

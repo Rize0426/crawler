@@ -127,7 +127,7 @@ class GeneratedSubjectReviewTests(unittest.TestCase):
                     config={}, destination=root / "audit.json", action_reference_images=[action], action_reference_facts=["按下按钮"],
                 )
             content = request.call_args.kwargs["payload"]["input"][0]["content"]
-            self.assertEqual(len(content), 4)
+            self.assertEqual(len(content), 5)
             self.assertIn("Only 03_features_function", content[0]["text"])
             self.assertEqual(audit["action_reference_images"], [str(action.resolve())])
             del payload["slots"][0]["state_evidence_match"]
@@ -366,13 +366,52 @@ class GeneratedSubjectReviewTests(unittest.TestCase):
                 )
             self.assertEqual(request.call_count, 1)
             content = request.call_args.kwargs["payload"]["input"][0]["content"]
-            self.assertEqual([item["type"] for item in content], ["input_text", "input_image", "input_image", "input_image"])
+            self.assertEqual([item["type"] for item in content], ["input_text", "input_image", "input_image", "input_image", "input_image"])
             self.assertIn("specific visible mismatch", content[0]["text"])
             self.assertIn("what the generated image shows versus what image 1 shows", content[0]["text"])
             self.assertIn("do not invent details that cannot be observed", content[0]["text"])
+            self.assertIn("whole-object in-plane rotation", content[0]["text"])
+            self.assertIn("Do not fail a correct product merely because the entire object is diagonal", content[0]["text"])
+            self.assertIn("original angles BETWEEN fixed parts, including non-coaxial assemblies", content[0]["text"])
+            self.assertIn("changed relative sizes or bent rigid parts fail major_structure_match", content[0]["text"])
+            self.assertNotIn("15 degrees", content[0]["text"])
+            self.assertIn("Inspect EVERY product instance in every inset", content[0]["text"])
+            self.assertIn("Clearly stretched, widened, compressed or missing parts", content[0]["text"])
+            self.assertIn("Do not infer exact 3D camera angles from a 2D image", content[0]["text"])
+            self.assertIn("assess canvas lean separately from perspective distortion", content[0]["text"])
+            self.assertIn("especially eyes and facial features", content[0]["text"])
+            self.assertIn("higher-resolution copy of 03_features_function", content[0]["text"])
+            with Image.open(audit["feature_detail_image"]) as detail:
+                self.assertEqual(detail.size, (1200, 900))
             self.assertTrue(all(item["decision"] == "pass" for item in audit["slots"].values()))
             with Image.open(root / "subject-review-original.jpg") as compressed:
                 self.assertLessEqual(max(compressed.size), 1024)
+
+    def test_changed_inset_eye_color_fails_even_when_hero_identity_is_confident(self) -> None:
+        payload = {"slots": [{
+            "slot": slot, "target_subject_visible": True, "identity_confidence": .99,
+            "major_structure_match": slot != "03_features_function",
+            "reference_product_intrusion": False, "subject_replaced": False,
+            "reason": "Bottom-right inset: one original black eye became body-colored pink.",
+        } for slot in DETAIL_SUBJECT_SLOTS]}
+        result = _normalize_product_review(payload, "vision", {})
+        self.assertEqual(result["slots"]["03_features_function"]["decision"], "fail")
+        self.assertTrue(all(result["slots"][slot]["decision"] == "pass"
+                            for slot in DETAIL_SUBJECT_SLOTS if slot != "03_features_function"))
+
+    def test_unsupported_inset_3d_view_fails_even_when_product_identity_matches(self) -> None:
+        payload = {"slots": [{
+            "slot": slot, "target_subject_visible": True, "identity_confidence": .99,
+            "major_structure_match": True,
+            "state_evidence_match": slot != "03_features_function",
+            "reference_product_intrusion": False, "subject_replaced": False,
+            "reason": "Bottom-right inset invents a side view with unsupported hidden surfaces.",
+        } for slot in DETAIL_SUBJECT_SLOTS]}
+        result = _normalize_product_review(payload, "vision", {}, require_state_evidence=True)
+        self.assertEqual(result["slots"]["03_features_function"]["decision"], "fail")
+        self.assertTrue(result["slots"]["03_features_function"]["major_structure_match"])
+        self.assertTrue(all(result["slots"][slot]["decision"] == "pass"
+                            for slot in DETAIL_SUBJECT_SLOTS if slot != "03_features_function"))
 
     def test_invalid_confidence_and_non_boolean_decisions_fail_closed(self) -> None:
         normalized = _normalize({

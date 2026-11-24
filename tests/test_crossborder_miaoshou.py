@@ -18,7 +18,7 @@ from app.domain.pricing import calculate_product_pricing
 from app.export.batch_excel import VerifiedAssetUrls, crossborder_product_rows, export_batch
 from app.export.crossborder import KEY, adapt_crossborder_copy, copy_fields, copy_problems, publication_issues
 from app.export.templates import get_platform_template
-from app.generation.crossborder import MAX_BYTES, OUTPUT_SIZE, REQUEST_SIZE, image_problem
+from app.generation.crossborder import MAX_BYTES, OUTPUT_SIZE, REQUEST_SIZE, detail_canvas_contract, image_problem
 from app.generation.images import generate_detail_image, generate_local_product_main_image
 from app.generation.profiles import image_profile
 from app.pipeline.context import context_from_product
@@ -55,6 +55,26 @@ def assets(root=None):
 
 
 class CrossborderTests(TestCase):
+    def test_detail_canvas_preserves_natural_caption_policy(self):
+        for slot in ("02_detail_closeup", "03_features_function"):
+            contract = detail_canvas_contract(slot)
+            self.assertIn("moderate subjective comfort or appearance wording", contract)
+            self.assertIn("exact source quotations are not required", contract)
+            self.assertIn("Do not invent actions, physical capabilities", contract)
+            self.assertNotIn("English and factual", contract)
+        self.assertIn("English and factual", detail_canvas_contract("04_dimensions_specs"))
+
+    def test_measurement_annotations_are_exclusive_to_the_dimensions_slot(self):
+        for slot in ("01_lifestyle_atmosphere", "02_detail_closeup", "03_features_function"):
+            with self.subTest(slot=slot):
+                contract = detail_canvas_contract(slot)
+                self.assertIn("Do not add product measurements, size labels, dimension arrows", contract)
+                self.assertNotIn("Dimension annotations belong in this slot", contract)
+        self.assertIn("use supplied measurements and units, never estimates",
+                      detail_canvas_contract("04_dimensions_specs"))
+        with self.assertRaises(ValueError):
+            detail_canvas_contract("00_product_main_text")
+
     def test_domestic_usd_and_cny_calculation_and_fx_change(self):
         self.assertEqual(calculate_product_pricing((74, 65, 75)).final_price, "12.99")
         usd = calculate_product_pricing((74, 65, 75), {"mode": "overseas", "currency": "USD"})
@@ -376,8 +396,20 @@ class CrossborderTests(TestCase):
             Image.new("RGB", OUTPUT_SIZE, "white").save(source)
             Image.new("RGB", (600, 900), "green").save(reference)
             draft = product()
+            draft.form_data["attributes"] = "Function: Press the button to lift the lens cover."
+            draft.listing.bullet_points[0].value = "Approximate model dimensions: 74 x 65 x 75 mm."
             draft.assets = [image_asset(source, AssetRole.MAIN)]
             context = context_from_product(draft, root / "pipeline", template_key=KEY, image_text_language="en")
+            facts = json.loads(context.product_facts_path.read_text(encoding="utf-8"))
+            self.assertIn("74 x 65 x 75 mm", facts["generation_product_copy"])
+            self.assertNotIn("74 x 65 x 75 mm", facts["detail_product_copy"])
+            self.assertNotIn("Press the button", facts["detail_product_copy"])
+            # Historical confirmed snapshots did not have the isolated detail copy.
+            del facts["detail_product_copy"]
+            context.product_facts_path.write_text(json.dumps(facts), encoding="utf-8")
+            context = context_from_product(draft, root / "pipeline", template_key=KEY, image_text_language="en")
+            facts = json.loads(context.product_facts_path.read_text(encoding="utf-8"))
+            self.assertNotIn("74 x 65 x 75 mm", facts["detail_product_copy"])
 
             def select_references(**kwargs):
                 (kwargs["destination"] / "reference_selection.json").write_text(json.dumps({
@@ -391,6 +423,20 @@ class CrossborderTests(TestCase):
                 self.assertEqual(options["max_output_bytes"], MAX_BYTES)
                 self.assertIn("1:1", prompt)
                 self.assertNotIn("16:9", prompt)
+                if output.name.startswith(("02_detail_closeup", "03_features_function")):
+                    self.assertNotIn("Approximate model dimensions", prompt)
+                    self.assertNotIn("74 x 65 x 75 mm", prompt)
+                    self.assertIn("Do not add product measurements, size labels, dimension arrows", prompt)
+                elif output.name.startswith("04_dimensions_specs"):
+                    self.assertIn("Length: 74", prompt)
+                    self.assertIn("Dimension annotations belong in this slot only", prompt)
+                if not output.name.startswith("01_lifestyle_atmosphere"):
+                    self.assertTrue(options["scene_reference_path"].is_file())
+                    self.assertIn("套图主环境参考", prompt)
+                    if output.name.startswith(("03_features_function", "04_dimensions_specs")):
+                        self.assertEqual(options["external_reference_paths"], [])
+                else:
+                    self.assertIsNone(options["scene_reference_path"])
                 output.parent.mkdir(parents=True, exist_ok=True)
                 Image.new("RGB", OUTPUT_SIZE, "white").save(output)
                 return {"ok": True, "output": str(output)}

@@ -101,6 +101,16 @@ def semantic_extraction():
 
 
 class ProductProcessingTests(TestCase):
+    def test_partial_action_evidence_keeps_confirmed_steps_in_original_order(self):
+        raw = semantic_extraction()
+        raw["action_sequences"][0]["steps"][1]["evidence"][0]["confidence"] = .2
+        facts = ProductExtraction.model_validate(raw)
+        steps = facts.action_sequences[0].confirmed_steps()
+        self.assertEqual([step.caption for step in steps], ["按下骨头", "松手复位"])
+        self.assertIn("按压前方骨头造型按键", facts.function)
+        self.assertIn("松手后复位", facts.function)
+        self.assertNotIn("前爪随之转动", facts.function)
+
     def test_detail_purpose_alias_still_requires_accepted_feature_evidence(self):
         raw = semantic_extraction()
         raw["features"][0]["purpose"] = "detail"
@@ -262,7 +272,8 @@ class ProductProcessingTests(TestCase):
                              "动作原文之外的引用")
             facts = ProductExtraction.model_validate(result["facts"])
             draft = build_draft(facts)
-            self.assertIn("按压前方骨头造型按键", draft.form_data["attributes"])
+            self.assertNotIn("按压前方骨头造型按键", facts.function)
+            self.assertIn("前爪随之转动", facts.function)
             self.assertIn("需人工确认", draft.form_data["attributes"])
             self.assertTrue(any("原文引用" in issue.reason for issue in facts.review_issues))
             self.assertEqual(len(facts.review_issues), 1)
@@ -282,7 +293,8 @@ class ProductProcessingTests(TestCase):
                 })
             request.assert_called_once()
             self.assertEqual(result["facts"]["action_sequences"][0]["steps"][0]["caption"], "不是原文")
-            self.assertIn("按压前方骨头造型按键", result["facts"]["function"])
+            self.assertNotIn("按压前方骨头造型按键", result["facts"]["function"])
+            self.assertIn("前爪随之转动", result["facts"]["function"])
             self.assertTrue(any("需人工确认" in issue["reason"] for issue in result["facts"]["review_issues"]))
 
     def test_round_dimensions_fill_equal_axes_and_choose_smallest_state_height(self):
@@ -364,6 +376,48 @@ class ProductProcessingTests(TestCase):
             draft.assets = [asset for asset in draft.assets if str(asset.id) != evidence["original_asset_id"]]
             context = context_from_product(draft, root / "output", template_key="douyin-miaoshou-v1", image_text_language="zh-CN")
             self.assertEqual(context.action_reference_images, [])
+
+    def test_partial_action_crop_excludes_unconfirmed_state_pixels(self):
+        for overlap in (False, True):
+            with self.subTest(overlap=overlap), TemporaryDirectory() as directory:
+                root = Path(directory)
+                original = root / "original.png"
+                source = Image.new("RGB", (600, 600), "white")
+                regions = [(.05, .65, .3, .9), (.35, .65, .6, .9), (.65, .65, .9, .9)]
+                for bounds, color in zip(regions, ("red", "lime", "blue")):
+                    source.paste(color, tuple(int(value * 600) for value in bounds))
+                source.save(original)
+                raw = semantic_extraction()
+                steps = raw["action_sequences"][0]["steps"]
+                for index, step in enumerate(steps):
+                    bounds = [0, .6, 1, .95] if overlap and index == 1 else regions[index]
+                    step["evidence"][0]["bbox"] = bounds
+                    step["evidence"].append({
+                        "image_index": 0, "bbox": bounds, "kind": "visual",
+                        "observation": "原图对应的动作状态", "confidence": .95,
+                    })
+                for evidence in steps[1]["evidence"]:
+                    evidence["confidence"] = .2
+
+                def generate(_config, _prompt, output, _reference, **kwargs):
+                    Image.new("RGB", (480, 480), "white").save(output)
+                    return {"ok": True}
+
+                with patch("app.product_processing.extract_product", return_value={"facts": raw}), patch(
+                    "app.product_processing.generate_product_main_image", side_effect=generate,
+                ):
+                    draft = prepare_product([original], root / "prepared", {})
+                reference = draft.form_data.get("_processing_action_reference")
+                if overlap:
+                    self.assertIsNone(reference)
+                    continue
+                self.assertEqual(reference["facts"], ["按压前方骨头造型按键", "松手后复位"])
+                with Image.open(reference["path"]) as crop:
+                    self.assertEqual(crop.size, (150, 300))
+                    self.assertGreater(crop.getpixel((75, 75))[0], 240)
+                    self.assertGreater(crop.getpixel((75, 225))[2], 240)
+                    self.assertFalse(any(green > 200 and red < 100 and blue < 100
+                                         for red, green, blue in crop.getdata()))
 
     def test_import_save_strips_processing_action_marker(self):
         db = Mock()
@@ -988,7 +1042,8 @@ class ProductProcessingTests(TestCase):
                         self.assertEqual(len(images), 1)
                         self.assertEqual(images[0]["image_url"]["detail"], "high")
                         self.assertTrue(images[0]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
-                        self.assertEqual(payload["response_format"], {"type": "json_object"})
+                        self.assertEqual(payload["response_format"]["type"], "json_schema")
+                        self.assertTrue(payload["response_format"]["json_schema"]["strict"])
 
     def test_independent_service_rejects_incomplete_or_conflicting_config(self):
         shared = {"AIHUB_IMAGE_BASE_URL": "https://images.invalid/v1", "AIHUB_IMAGE_API_KEY": "image-key"}

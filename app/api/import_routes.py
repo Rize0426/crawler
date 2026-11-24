@@ -5,6 +5,8 @@ from __future__ import annotations
 from fastapi import APIRouter
 from app.api.route_support import *  # noqa: F401,F403
 from app.api.route_support import _owned_batch, _require_editable_products, _try_lock_import_worker, _try_lock_product_workers, _managed_storage_target, _move_to_tombstone
+from app.importers.deduplication import find_duplicate_import
+from app.importers.service import import_fingerprint_sha256
 
 router = APIRouter(prefix="/api/v1")
 
@@ -87,10 +89,12 @@ def _enqueue_uploads(
         folder.mkdir(parents=True, exist_ok=False)
         created_folders.append(folder)
         stored: list[Path] = []
+        fingerprints: list[tuple[str, bytes]] = []
         total_bytes = 0
         for index, (upload, suffix) in enumerate(uploads, 1):
             # 原始文件名只用于展示，实际存储使用有序内部名称。
             target = folder / f"source-{index:03d}{suffix}"
+            file_digest = hashlib.sha256()
             with target.open("wb") as output:
                 while chunk := upload.file.read(1024 * 1024):
                     total_bytes += len(chunk)
@@ -100,7 +104,9 @@ def _enqueue_uploads(
                         db.rollback()
                         raise HTTPException(status_code=413, detail="同一商品组文件合计超过 100 MB 限制")
                     output.write(chunk)
+                    file_digest.update(chunk)
             stored.append(target)
+            fingerprints.append((suffix, file_digest.digest()))
             if processing_mode:
                 try:
                     with Image.open(target) as image:
@@ -113,16 +119,8 @@ def _enqueue_uploads(
                     db.rollback()
                     raise HTTPException(status_code=422, detail="图片损坏、格式不支持或像素超过限制")
         record_path = stored[0] if group_kind in {"zip", "rar"} else folder
-        content_sha256 = import_content_sha256(record_path)
-        existing_records = db.scalars(select(ImportRecord).where(
-            ImportRecord.batch_id == batch_id,
-            ImportRecord.status.in_({"pending", "parsing", "completed"}),
-        )).all()
-        duplicate = next((
-            item for item in existing_records
-            if (item.kind == "product_processing") == bool(processing_mode)
-            and Path(item.storage_path).exists() and import_content_sha256(Path(item.storage_path)) == content_sha256
-        ), None)
+        content_sha256 = import_fingerprint_sha256(fingerprints)
+        duplicate = find_duplicate_import(db, batch_id, content_sha256, processing=bool(processing_mode))
         if duplicate:
             for created_folder in created_folders:
                 shutil.rmtree(created_folder, ignore_errors=True)

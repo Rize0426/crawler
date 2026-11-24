@@ -123,7 +123,7 @@ export function tutorialSteps(context: HelpContext, templateKey = ''): GuideStep
     { target: '.import-monitor-heading', title: '等待解析并核对提示', description: '“文件解析”的“查看详情”可查看缺失字段、主体警告和失败原因。尚无导入记录时可先了解流程，完成教学后导入资料。', result: '所有导入记录完成，再继续运行。' },
     { target: '.product-form-heading', title: guide.product, description: guide.fields, result: '左侧切换商品，按当前模板逐项确认。' },
     ...(guide.translation ? [{ target: '#workspace-translate', title: guide.translation, description: guide.translationHelp, result: '英文文案正确，失败提示已处理。' }] : []),
-    { target: '#workspace-pricing-heading', title: '确认价格模式与售价', description: guide.pricing, result: '价格模式、货币与 SKU 售价符合预期。' },
+    { target: '#workspace-pricing-heading', title: '确认价格模式与售价', description: `${guide.pricing} 定价方式在每个 SKU 售价旁切换，对当前商品的全部 SKU 生效；公式参数也位于 SKU 区域。`, result: '价格模式、货币与 SKU 售价符合预期。' },
     ...(templateKey === 'amazon-us-v1' ? [{ target: '#workspace-listing-heading', title: '检查 Amazon 英文 Listing', description: '检查英文标题、五点描述、产品描述和搜索词。补全文案后仍需人工复核，内容只能包含已确认的商品事实；修改后与基础信息一并保存。', result: '英文 Listing 可用于本次导出。' }] : []),
     { target: '#workspace-sku-heading', title: '维护 SKU 与变体', description: guide.sku, result: '变体、规格、价格和库存正确。' },
     { target: '#workspace-assets-heading', title: '补充和调整图片资产', description: '点击各图片分组的“新增图片”补充同一商品的参考图。核对图片角色、SKU 绑定和主图选择；错误图片可移除，操作后记得保存草稿。运行后生成图在“结果中心”查看。', result: '图片与当前商品及变体对应。' },

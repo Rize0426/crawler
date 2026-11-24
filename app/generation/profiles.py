@@ -63,7 +63,7 @@ def image_profile(
 
         if normalized != ImageTextLanguage.EN:
             raise ValueError("CROSSBORDER_IMAGE_LANGUAGE_MUST_BE_EN")
-        return ImageProfile("en-six", "en-six-v2", (
+        return ImageProfile("en-six", "en-six-v4", (
             ImageSlotSpec(PRODUCT_MAIN_TEXT_SLOT, "generated_main", 1, CROSSBORDER_SIZE, "主图、详情图"),
             ImageSlotSpec(PRODUCT_MAIN_PLAIN_SLOT, "generated_main", 2, CROSSBORDER_SIZE, "主图、详情图"),
             *(ImageSlotSpec(str(module["slot"]), "detail", index + 3, CROSSBORDER_SIZE, str(module.get("brief") or "详情图"))
@@ -81,11 +81,11 @@ def image_profile(
             ImageSlotSpec(str(module["slot"]), "detail", index + 3, detail_size, str(module.get("brief") or "详情图"))
             for index, module in enumerate(detail_modules)
         )
-        return ImageProfile("zh-cn-six", "zh-cn-six-v2", tuple(slots))
+        return ImageProfile("zh-cn-six", "zh-cn-six-v3", tuple(slots))
     if template_key == "amazon-us-v1":
         detail_options = detail_image_generation_options("amazon", normalized)
         return ImageProfile(
-            "amazon-detail-four", "amazon-detail-four-v1",
+            "amazon-detail-four", "amazon-detail-four-v2",
             tuple(
                 ImageSlotSpec(str(module["slot"]), "detail", index + 1, tuple(detail_options["output_size"]), str(module.get("brief") or "详情图"))
                 for index, module in enumerate(detail_modules)

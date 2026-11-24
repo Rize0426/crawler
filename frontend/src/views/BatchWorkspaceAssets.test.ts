@@ -245,6 +245,11 @@ describe('bulk editing and editable formula pricing', () => {
     vi.mocked(api.previewProductPricing).mockResolvedValue(pricingResult)
     await mountPage()
     const price = (index = 0) => wrapper.find(`[data-validation-field="skus.${index}.price"]`).findComponent({ name: 'ElInputNumber' })
+    const priceModeSelect = (index = 0) => wrapper.find(`[data-validation-field="skus.${index}.price"]`).findComponent({ name: 'ElSelect' })
+    expect(wrapper.find('[aria-label="价格设置"] [aria-label="商品定价"]').exists()).toBe(true)
+    expect(wrapper.findAll('[aria-label="价格设置"] .sku-price-controls')).toHaveLength(2)
+    expect(priceModeSelect().props('modelValue')).toBe('formula')
+    expect(priceModeSelect(1).props('modelValue')).toBe('formula')
     expect(price().attributes('modelvalue')).toBe('12.99')
     expect(price().attributes('disabled')).toBeUndefined()
     let resolve!: (result: ProductPricing) => void
@@ -254,6 +259,7 @@ describe('bulk editing and editable formula pricing', () => {
     price().vm.$emit('update:modelValue', 45.5)
     await flushPromises()
     expect(wrapper.find('[aria-label="价格设置"]').findComponent({ name: 'ElSelect' }).props('modelValue')).toBe('custom')
+    expect(priceModeSelect(1).props('modelValue')).toBe('custom')
     expect(wrapper.find('[aria-label="商品定价"]').exists()).toBe(false)
     resolve({ ...pricingResult, final_price: '99.99' })
     await flushPromises()
@@ -267,9 +273,10 @@ describe('bulk editing and editable formula pricing', () => {
     expect(server.products[0].form_data).not.toHaveProperty('pricing')
     expect(server.products[0].skus.map((sku) => sku.price.value)).toEqual([45.5, 12.99])
     expect(server.products[0].skus[0].price).toMatchObject({ source: 'manual', confirmed: true })
-    wrapper.find('[aria-label="价格设置"]').findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', 'formula')
+    priceModeSelect(1).vm.$emit('update:modelValue', 'formula')
     await flushPromises()
     expect(wrapper.find('[aria-label="商品定价"]').exists()).toBe(true)
+    expect(priceModeSelect().props('modelValue')).toBe('formula')
     expect(price().attributes('modelvalue')).toBe('12.99')
     expect(price(1).attributes('modelvalue')).toBe('12.99')
     expect(api.previewProductPricing).toHaveBeenLastCalledWith([74, 70, 80], expect.objectContaining({
@@ -412,29 +419,43 @@ describe('run validation and conflict recovery', () => {
     draft.main_image_title = { ...field(amazon ? null : 'Current main title'), source: 'vision' as ProductDraft['main_image_title']['source'], confirmed: false }
     const originalMainTitle = copy(draft.main_image_title)
     draft.form_data._processing_extraction = {
-      title_verification: { status: 'uncertain', source_sha256: draft.assets[0].sha256 },
+      title_verification: {
+        status: 'uncertain', source_sha256: draft.assets[0].sha256, selected_text: '小猪揉面上班',
+        readings: [{ text: '小猪抒面上班', confidence: .7292 }],
+      },
       title_block: { text: 'Original printed title' },
     }
     mockValidation([validationIssue({ code: 'TITLE_SOURCE_REVIEW_REQUIRED', field: amazon ? 'title' : 'main_image_title' })])
     await mountPage()
+    expect(wrapper.find('.title-source-review').exists()).toBe(false)
+    expect(wrapper.find('.editor [data-validation-field="title"] input').exists()).toBe(true)
+    expect(wrapper.find('.editor .title-source-images').exists()).toBe(false)
+    expect(wrapper.find('.title-review-trigger').text()).toContain('待人工确认')
+    expect(wrapper.find('.title-review-trigger').text()).toContain('避免用错字')
+    expect(wrapper.find('#workspace-title-review').text()).toBe('对照原图确认')
     await wrapper.find('#workspace-run').trigger('click')
     await flushPromises()
     if (amazon) expect(wrapper.find('.run-validation-issue').text()).not.toContain('主标题')
     await wrapper.find('.run-validation-issue button').trigger('click')
     await flushPromises()
-    expect(wrapper.find('.title-source-review').classes()).toContain('validation-target')
+    expect(wrapper.find('.title-source-review').exists()).toBe(true)
+    expect(wrapper.find('.title-review-evidence').text()).toContain('模型识别原名：小猪揉面上班')
+    expect(wrapper.find('.title-review-evidence').text()).toContain('本地文字核验：小猪抒面上班')
+    expect(wrapper.find('.title-review-evidence').text()).not.toContain('Current title')
     expect(wrapper.find('[data-label="核对商品标题"] input').exists()).toBe(true)
     expect(wrapper.find('[data-label="核对主标题"] input').exists()).toBe(!amazon)
     if (amazon) expect(wrapper.find('.title-source-review').text()).not.toContain('主标题')
     expect(wrapper.find('.title-source-images a').attributes('href')).toContain('/assets/original/preview')
-    expect(wrapper.find('.title-source-review button').attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('#title-review-confirm').attributes('disabled')).toBeUndefined()
     mockValidation([])
-    await wrapper.find('.title-source-review button').trigger('click')
+    await wrapper.find('#title-review-confirm').trigger('click')
     await flushPromises()
     expect(server.products[0].title).toMatchObject({ value: 'Current title', source: 'manual', confirmed: true })
     if (amazon) expect(server.products[0].main_image_title).toEqual(originalMainTitle)
     else expect(server.products[0].main_image_title).toMatchObject({ value: 'Current main title', source: 'manual', confirmed: true })
-    expect(wrapper.find('.title-source-review').text()).toContain('已确认')
+    expect(wrapper.find('.title-source-review').exists()).toBe(false)
+    expect(wrapper.find('.title-review-trigger').text()).toContain('已确认')
+    expect(wrapper.find('#workspace-title-review').text()).toBe('查看核对详情')
     expect(wrapper.find('.run-validation-summary').exists()).toBe(false)
     expect(api.runBatch).not.toHaveBeenCalled()
   })
@@ -444,11 +465,103 @@ describe('run validation and conflict recovery', () => {
     server.products[0].form_data._processing_extraction = { title_verification: { status: 'uncertain' } }
     mockValidation([])
     await mountPage()
-    expect(wrapper.find('.title-source-review').text()).toContain('已确认')
+    expect(wrapper.find('.title-review-trigger').text()).toContain('已确认')
     expect(wrapper.find('[data-label="核对主标题"] input').exists()).toBe(false)
     await wrapper.find('#workspace-run').trigger('click')
     await flushPromises()
     expect(api.runBatch).toHaveBeenCalledWith('batch-1')
+    expect(api.saveProduct).not.toHaveBeenCalled()
+  })
+
+  it.each(validationTemplates)('discards cancelled name review edits while preserving the form for %s', async (templateKey) => {
+    server.template_key = templateKey
+    server.products[0].form_data._processing_extraction = { title_verification: { status: 'uncertain' } }
+    await mountPage()
+    await wrapper.find('.editor [data-validation-field="title"] input').setValue('Unsaved form title')
+    await wrapper.find('#workspace-title-review').trigger('click')
+    expect(wrapper.find<HTMLInputElement>('[data-label="核对商品标题"] input').element.value).toBe('Unsaved form title')
+    await wrapper.find('[data-label="核对商品标题"] input').setValue('Cancelled title')
+    if (templateKey !== 'amazon-us-v1') {
+      await wrapper.find('[data-label="核对主标题"] input').setValue('Cancelled main title')
+    }
+    await wrapper.find('#title-review-cancel').trigger('click')
+    expect(wrapper.find('.title-source-review').exists()).toBe(false)
+    expect(wrapper.find<HTMLInputElement>('.editor [data-validation-field="title"] input').element.value).toBe('Unsaved form title')
+    expect(api.saveProduct).not.toHaveBeenCalled()
+    await wrapper.find('#workspace-title-review').trigger('click')
+    expect(wrapper.find<HTMLInputElement>('[data-label="核对商品标题"] input').element.value).toBe('Unsaved form title')
+    if (templateKey !== 'amazon-us-v1') {
+      expect(wrapper.find<HTMLInputElement>('[data-label="核对主标题"] input').element.value).toBe('河狸盖个章')
+    }
+  })
+
+  it.each(validationTemplates)('validates and saves names from the review dialog for %s', async (templateKey) => {
+    server.template_key = templateKey
+    const amazon = templateKey === 'amazon-us-v1'
+    const draft = server.products[0]
+    draft.title = { ...field('Current title'), source: 'vision', confirmed: false }
+    draft.main_image_title = { ...field(amazon ? null : 'Current main title'), source: 'vision', confirmed: false }
+    const originalMainTitle = copy(draft.main_image_title)
+    draft.form_data._processing_extraction = { title_verification: { status: 'uncertain' } }
+    await mountPage()
+    await wrapper.find('#workspace-title-review').trigger('click')
+    await wrapper.find('[data-label="核对商品标题"] input').setValue('   ')
+    expect(wrapper.find('#title-review-confirm').attributes('disabled')).toBeDefined()
+    await wrapper.find('#title-review-confirm').trigger('click')
+    expect(api.saveProduct).not.toHaveBeenCalled()
+    await wrapper.find('[data-label="核对商品标题"] input').setValue('Reviewed title')
+    if (!amazon) {
+      await wrapper.find('[data-label="核对主标题"] input').setValue('')
+      expect(wrapper.find('#title-review-confirm').attributes('disabled')).toBeDefined()
+      await wrapper.find('[data-label="核对主标题"] input').setValue('Reviewed main title')
+    }
+    expect(wrapper.find('.title-review-trigger').text()).toContain('待人工确认')
+    await wrapper.find('#title-review-confirm').trigger('click')
+    await flushPromises()
+    expect(server.products[0].title).toMatchObject({ value: 'Reviewed title', source: 'manual', confirmed: true })
+    if (amazon) expect(server.products[0].main_image_title).toEqual(originalMainTitle)
+    else expect(server.products[0].main_image_title).toMatchObject({ value: 'Reviewed main title', source: 'manual', confirmed: true })
+    expect(wrapper.find('.title-source-review').exists()).toBe(false)
+    expect(wrapper.find('.title-review-trigger').text()).toContain('已确认')
+    expect(wrapper.find<HTMLInputElement>('.editor [data-validation-field="title"] input').element.value).toBe('Reviewed title')
+  })
+
+  it('retains dialog input and pending review after a failed save so the user can retry', async () => {
+    server.products[0].title = { ...field('Current title'), source: 'vision', confirmed: false }
+    server.products[0].form_data._processing_extraction = { title_verification: { status: 'uncertain' } }
+    vi.mocked(api.saveProduct).mockRejectedValueOnce(new Error('保存失败，请稍后重试'))
+    await mountPage()
+    await wrapper.find('#workspace-title-review').trigger('click')
+    await wrapper.find('[data-label="核对商品标题"] input').setValue('Reviewed title')
+    await wrapper.find('#title-review-confirm').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.title-source-review').exists()).toBe(true)
+    expect(wrapper.find('.title-source-review el-alert-stub').attributes('title')).toBe('保存失败，请稍后重试')
+    expect(wrapper.find<HTMLInputElement>('[data-label="核对商品标题"] input').element.value).toBe('Reviewed title')
+    expect(wrapper.find<HTMLInputElement>('.editor [data-validation-field="title"] input').element.value).toBe('Current title')
+    expect(wrapper.find('.title-review-trigger').text()).toContain('待人工确认')
+    await wrapper.find('#title-review-confirm').trigger('click')
+    await flushPromises()
+    expect(server.products[0].title).toMatchObject({ value: 'Reviewed title', source: 'manual', confirmed: true })
+    expect(wrapper.find('.title-source-review').exists()).toBe(false)
+  })
+
+  it('closes the name review when the selected product changes', async () => {
+    const second = copy(server.products[0])
+    second.id = 'product-2'
+    second.title.value = 'Second product title'
+    server.products.push(second)
+    server.products.forEach((draft) => {
+      draft.form_data._processing_extraction = { title_verification: { status: 'uncertain' } }
+    })
+    await mountPage()
+    await wrapper.find('#workspace-title-review').trigger('click')
+    await wrapper.find('[data-label="核对商品标题"] input').setValue('Cancelled first product title')
+    useWorkspaceStore().selectedProductId = 'product-2'
+    await flushPromises()
+    expect(wrapper.find('.title-source-review').exists()).toBe(false)
+    await wrapper.find('#workspace-title-review').trigger('click')
+    expect(wrapper.find<HTMLInputElement>('[data-label="核对商品标题"] input').element.value).toBe('Second product title')
     expect(api.saveProduct).not.toHaveBeenCalled()
   })
 

@@ -849,11 +849,31 @@ def generate_images(context: PipelineContext) -> StageResult:
         product_name = str(facts.get("product_name") or title).strip()
         product_info = str(facts.get("product_info") or product_copy).strip()
 
+        def scene_reference(slot: str) -> Path | None:
+            if slot not in {"02_detail_closeup", "03_features_function", "04_dimensions_specs"}:
+                return None
+            scene = next((item for item in reversed(results) if item.get("slot") == "01_lifestyle_atmosphere"), None)
+            if scene is None:
+                path = current.output_dir / "01_lifestyle_atmosphere.response.json"
+                try:
+                    scene = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    return None
+            if not isinstance(scene, dict) or not scene.get("ok") or not scene.get("output"):
+                return None
+            image = Path(scene["output"])
+            if not image.is_file():
+                return None
+            if scene.get("output_sha256") and scene["output_sha256"] != hashlib.sha256(image.read_bytes()).hexdigest():
+                return None
+            return image
+
         def slot_input_key(slot: str) -> str:
             payload: dict[str, Any] = {
                 "slot": slot, "main": [_file_fingerprint(path) for path in current.seed_images[:1]],
                 "options": current.service_options.model_dump(mode="json"),
                 "config_version": current.config_version,
+                "image_strategy": profile.version,
             }
             if current.template_key != "douyin-miaoshou-v1":
                 payload["stage_key"] = stage_key
@@ -879,6 +899,7 @@ def generate_images(context: PipelineContext) -> StageResult:
                     specification_copy=specification_copy if slot == "04_dimensions_specs" else None,
                     detail_facts=detail_facts if slot in {"02_detail_closeup", "03_features_function"} else None,
                     detail_options=detail_options,
+                    scene_reference=_file_fingerprint(scene) if (scene := scene_reference(slot)) else None,
                     models={key: value for key, value in config.items()
                             if key in {"AIHUB_IMAGE_MODEL", "AIHUB_IMAGE_FALLBACK_MODEL", "AIHUB_TEXT_MODEL", "AIHUB_IMAGE_QUALITY"}},
                 )
@@ -1035,9 +1056,14 @@ def generate_images(context: PipelineContext) -> StageResult:
                     offline=current.service_options.offline or current.service_options.skip_images,
                     processing_evidence=facts.get("processing_detail_evidence"),
                     prepared_bundle=facts.get("preparation"),
+                    identity_copy=title if current.template_key != "amazon-us-v1" else "",
                     cancel_check=current.cancel_check,
                 )
             slot_references = external_reference_paths[:1] if current.subject_retry_strategy else external_reference_paths
+            scene_path = scene_reference(slot)
+            if scene_path and slot in {"03_features_function", "04_dimensions_specs"}:
+                # The suite scene supplies style; unrelated diagrams can override the slot's evidence and layout.
+                slot_references = []
             prompt = image_prompt(
                 module,
                 (str(facts.get("detail_product_copy", product_copy)) if product_copy else "")
@@ -1048,17 +1074,14 @@ def generate_images(context: PipelineContext) -> StageResult:
                 sku_count=facts.get("sku_count"),
                 action_reference_count=len(current.action_reference_images) if slot == "03_features_function" else 0,
                 action_reference_facts=current.action_reference_facts if slot == "03_features_function" else [],
+                scene_reference_count=1 if scene_path else 0,
                 **specification_options,
                 **detail_options_for_slot,
             )
             if is_crossborder:
-                prompt += (
-                    "\nCanvas contract: create one square 1:1 image at 1024x1024. "
-                    "Arrange all product parts, English labels and dimension annotations inside the square "
-                    "with clear margins; no cropping or portrait/landscape composition. "
-                    "All visible text must be English and factual. No medical, therapeutic, safety, "
-                    "environmental, certification, trademark, promotional or guaranteed-result claims.\n"
-                )
+                from app.generation.crossborder import detail_canvas_contract
+
+                prompt += detail_canvas_contract(slot)
             retry_suffix = (
                 f".retry-{current.image_task_attempt}" if current.force_image_generation else
                 f".subject-retry-{current.image_task_attempt}" if current.subject_retry_strategy else ""
@@ -1088,16 +1111,21 @@ def generate_images(context: PipelineContext) -> StageResult:
                         generation_prompt, encoding="utf-8",
                     )
                 action_paths = current.action_reference_images if slot == "03_features_function" else []
-                generation_inputs = [*current.seed_images[:1], *generation_references, *action_paths]
+                generation_inputs = [
+                    *current.seed_images[:1], *generation_references,
+                    *([scene_path] if scene_path else []), *action_paths,
+                ]
                 result = generate_detail_image(
                     config, generation_prompt, output_path, generation_inputs,
                     external_reference_paths=generation_references,
                     action_reference_paths=action_paths,
+                    scene_reference_path=scene_path,
                     request_idempotency_key=request_key,
                     progress_callback=lambda snapshot, slot=slot, completed=len(results): slot_progress(snapshot, slot, completed),
                     cancel_check=current.cancel_check,
                     **detail_options,
                 )
+            result["scene_reference"] = _file_fingerprint(scene_path) if scene_path else None
             finish_slot(result, slot, input_key)
             if not result.get("ok") and not result.get("skipped"):
                 issues.append(ValidationIssue(

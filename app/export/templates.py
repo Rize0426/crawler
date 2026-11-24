@@ -34,7 +34,7 @@ class PlatformTemplate:
     template_path: Path
     mapping_path: Path
     form_profile: str = "amazon-us-v1"
-    image_profile: str = "amazon-detail-four-v1"
+    image_profile: str = "amazon-detail-four-v2"
     export_profile: str = "amazon-us"
     required_image_language: ImageTextLanguage | None = None
     required_product_fields: tuple[str, ...] = (
@@ -59,7 +59,7 @@ TEMPLATES = {
         rules_summary="英文商品文案；22 列；六张 1024×1024 图片，每张不超过 2 MB；USD/CNY 国外定价",
         template_path=resource_path("miaoshou_crossborder_v1.xlsx"),
         mapping_path=resource_path("miaoshou_crossborder_v1.mapping.json"),
-        form_profile="miaoshou-v1", image_profile="en-six-v2",
+        form_profile="miaoshou-v1", image_profile="en-six-v4",
         export_profile=CROSSBORDER_TEMPLATE_KEY, required_image_language=ImageTextLanguage.EN,
         required_product_fields=("spu", "title"), title_label="英文商品标题",
         title_min_length=1, title_language="en", spec_format="value", spec_required=False,
@@ -73,7 +73,7 @@ TEMPLATES = {
         validation_profile="amazon-us",
         rules_summary="英文 Listing；标题 30-150 字符；Amazon 美国站字段与导出限制",
         template_path=IMPORT_TEMPLATE, mapping_path=IMPORT_MAPPING,
-        image_profile="amazon-detail-four-v1", export_profile="amazon-us",
+        image_profile="amazon-detail-four-v2", export_profile="amazon-us",
     ),
     "douyin-miaoshou-v1": PlatformTemplate(
         key="douyin-miaoshou-v1", label="妙手模板（支持抖音抖店、小红书千帆）",
@@ -83,7 +83,7 @@ TEMPLATES = {
         validation_profile="douyin-miaoshou-v1",
         rules_summary="支持抖音抖店 XLSX 与小红书千帆 ZIP；17 列；六张生成图；主图位置1与详情首图复用模板图文主图",
         template_path=MIAOSHOU_DOUYIN_TEMPLATE, mapping_path=MIAOSHOU_DOUYIN_MAPPING,
-        form_profile="miaoshou-v1", image_profile="zh-cn-six-v2",
+        form_profile="miaoshou-v1", image_profile="zh-cn-six-v3",
         export_profile="miaoshou-v1", required_image_language=ImageTextLanguage.ZH_CN,
         required_product_fields=("spu", "title"), title_label="中文商品标题",
         title_min_length=1, title_language="zh-CN", spec_format="value", spec_required=False,

@@ -81,6 +81,9 @@ const imageProgressTimer = setInterval(() => { imageProgressNow.value = Date.now
 const refreshingExport = ref(false)
 const validationIssues = ref<ValidationIssue[]>([])
 const validationDialog = ref(false)
+const titleReviewDialog = ref(false)
+const titleReviewInput = ref({ title: '', mainTitle: '' })
+const titleReviewError = ref('')
 const validationPending = ref(false)
 const highlightedField = ref<HTMLElement | null>(null)
 const blockingIssues = computed(() => validationIssues.value.filter((issue) => issue.level === 'error'))
@@ -510,7 +513,10 @@ const executionActive = computed(() => (
 ))
 const editingLocked = computed(() => runPending.value || savingDrafts.value || executionActive.value || assetPending.value || translationPending.value)
 const titleExtraction = computed(() => localDraft.value?.form_data._processing_extraction as {
-  title_verification?: { status?: string; reason?: string; source_sha256?: string }
+  title_verification?: {
+    status?: string; reason?: string; source_sha256?: string; selected_text?: string
+    readings?: { text?: string; confidence?: number }[]
+  }
   title_block?: { text?: string; selected_text?: string }
 } | undefined)
 const hasTitleReview = computed(() => ['mismatch', 'uncertain', 'unavailable'].includes(
@@ -523,6 +529,8 @@ const titleReviewFields = computed(() => {
 })
 const titleReviewHasValues = computed(() => titleReviewFields.value.length > 0
   && titleReviewFields.value.every((field) => String(field.value ?? '').trim()))
+const titleReviewInputValid = computed(() => Boolean(titleReviewInput.value.title.trim())
+  && (!isMiaoshouForm.value || Boolean(titleReviewInput.value.mainTitle.trim())))
 const titleReviewPending = computed(() => hasTitleReview.value && Boolean(localDraft.value)
   && (!titleReviewHasValues.value || !titleReviewFields.value.every((field) => field.source === 'manual' || field.confirmed)))
 const titleSourceAssets = computed(() => {
@@ -593,6 +601,7 @@ watch(batchId, () => {
   initializedResultBatchId.value = ''
   validationIssues.value = []
   validationDialog.value = false
+  titleReviewDialog.value = false
   conflictMessage.value = ''
   conflictProductId.value = ''
 }, { immediate: true })
@@ -641,6 +650,7 @@ watch(selected, (product) => {
 }, { immediate: true })
 
 watch(() => selected.value?.id, () => {
+  titleReviewDialog.value = false
   highlightedField.value?.classList.remove('validation-target')
   highlightedField.value = null
   if (editorRef.value) editorRef.value.scrollTop = 0
@@ -1154,6 +1164,10 @@ async function locateValidationIssue(issue: ValidationIssue) {
   importDetailsOpen.value = false
   if (issue.product_id) store.selectedProductId = issue.product_id
   await nextTick()
+  if (issue.code === 'TITLE_SOURCE_REVIEW_REQUIRED' && hasTitleReview.value) {
+    openTitleReview()
+    return
+  }
   const editor = editorRef.value
   if (!editor) return
   let field = issue.code === 'TITLE_SOURCE_REVIEW_REQUIRED' ? 'title-review' : issue.field ?? ''
@@ -1176,13 +1190,32 @@ async function locateValidationIssue(issue: ValidationIssue) {
   focusTarget.focus({ preventScroll: true })
 }
 
+function openTitleReview() {
+  if (!localDraft.value || !hasTitleReview.value) return
+  titleReviewInput.value = {
+    title: localDraft.value.title.value ?? '',
+    mainTitle: localDraft.value.main_image_title.value ?? '',
+  }
+  titleReviewError.value = ''
+  titleReviewDialog.value = true
+}
+
 async function confirmReviewedTitles() {
-  if (editingLocked.value || !titleReviewHasValues.value) return
+  if (editingLocked.value || save.isPending.value || !localDraft.value || !titleReviewInputValid.value) return
+  const draft = localDraft.value
+  const originalTitle = { ...draft.title }
+  const originalMainTitle = { ...draft.main_image_title }
+  draft.title.value = titleReviewInput.value.title
+  if (isMiaoshouForm.value) draft.main_image_title.value = titleReviewInput.value.mainTitle
   titleReviewFields.value.forEach(markManual)
+  titleReviewError.value = ''
   try {
     await save.mutateAsync()
+    titleReviewDialog.value = false
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : '名称保存失败')
+    Object.assign(draft.title, originalTitle)
+    Object.assign(draft.main_image_title, originalMainTitle)
+    titleReviewError.value = error instanceof Error ? error.message : '名称保存失败，请重试'
   }
 }
 
@@ -1586,21 +1619,14 @@ onBeforeUnmount(() => {
           </aside>
 
           <main v-if="localDraft" ref="editorRef" class="editor" tabindex="0" aria-label="商品表单">
-            <section v-if="hasTitleReview" class="form-section title-source-review" data-validation-field="title-review">
-              <div class="section-heading"><h2>原图名称核对</h2><el-tag :type="titleReviewPending ? 'warning' : 'success'">{{ titleReviewPending ? '待人工确认' : '已确认' }}</el-tag></div>
-              <p>{{ titleReviewPending ? titleExtraction?.title_verification?.reason || '原图文字未通过自动核验，请人工核对名称。' : '名称已人工核对。修改后请保存草稿，再点击确认并运行。' }}</p>
-              <p>请对照原图{{ isAmazonForm ? '核对下方商品标题' : '填写下方两项' }}。文字正确时无需改字，直接点击“确认以上名称并保存”。</p>
-              <div v-if="titleSourceAssets.length" class="title-source-images">
-                <a v-for="asset in titleSourceAssets" :key="asset.id" :href="`/api/v1/assets/${asset.id}/preview`" target="_blank" rel="noopener noreferrer" :title="`查看原图：${asset.filename}`"><img :src="`/api/v1/assets/${asset.id}/preview`" :alt="`名称核对原图：${asset.filename}`" /></a>
+            <div v-if="hasTitleReview" class="title-review-trigger" :class="{ 'is-pending': titleReviewPending }" data-validation-field="title-review">
+              <component :is="titleReviewPending ? AlertCircle : CheckCircle2" :size="20" class="title-review-status-icon" aria-hidden="true" />
+              <div class="title-review-summary">
+                <div class="title-review-summary-heading"><strong>商品名称核对</strong><el-tag size="small" :type="titleReviewPending ? 'warning' : 'success'">{{ titleReviewPending ? '待人工确认' : '已确认' }}</el-tag></div>
+                <p>{{ titleReviewPending ? '图片文字识别存在疑问，请对照原图确认商品名称，避免用错字。' : '商品名称已人工核对，可随时查看原图和确认内容。' }}</p>
               </div>
-              <p v-else>当前没有可查看的原始参考图，请在“图片资产”中补充原图后核对。</p>
-              <p v-if="titleExtraction?.title_block?.text" class="field-source">识别原文（仅供核对）：{{ titleExtraction.title_block.text }}</p>
-              <el-form label-position="top" class="form-grid" :disabled="editingLocked">
-                <el-form-item label="核对商品标题" required><el-input v-model="localDraft.title.value" maxlength="150" show-word-limit @update:model-value="markManual(localDraft.title)" /></el-form-item>
-                <el-form-item v-if="isMiaoshouForm" label="核对主标题" required><el-input v-model="localDraft.main_image_title.value" @update:model-value="markManual(localDraft.main_image_title)" /></el-form-item>
-              </el-form>
-              <el-button type="primary" :loading="save.isPending.value" :disabled="editingLocked || !titleReviewHasValues" @click="confirmReviewedTitles">确认以上名称并保存</el-button>
-            </section>
+              <el-button id="workspace-title-review" :type="titleReviewPending ? 'warning' : 'default'" :plain="!titleReviewPending" :icon="titleReviewPending ? FileCheck2 : Eye" aria-haspopup="dialog" :aria-expanded="titleReviewDialog" @click="openTitleReview">{{ titleReviewPending ? '对照原图确认' : '查看核对详情' }}</el-button>
+            </div>
             <section v-if="isMiaoshouForm" class="form-section">
               <div class="section-heading product-form-heading"><div class="section-title-group"><h2>{{ isCrossborder ? '妙手跨境商品信息' : '妙手商品信息' }}</h2><el-tag effect="plain">{{ isCrossborder ? '22 列模板' : '17 列模板' }}</el-tag></div><el-button v-if="isCrossborder" id="workspace-translate" :icon="RotateCcw" :loading="translationPending" :disabled="editingLocked || save.isPending.value" @click="retranslateCopy">重新翻译</el-button></div>
               <el-alert v-if="isCrossborder && crossborderCopyError" :title="crossborderCopyError" type="error" show-icon :closable="false" />
@@ -1646,28 +1672,6 @@ onBeforeUnmount(() => {
               </el-form>
             </section>
 
-            <section class="form-section" aria-label="价格设置" data-validation-field="pricing">
-              <div id="workspace-pricing-heading" class="section-heading"><h2>价格设置</h2><el-select v-model="priceMode" class="pricing-mode-select" aria-label="价格模式" :disabled="editingLocked"><el-option v-for="option in priceModeOptions" :key="option.value" :value="option.value" :label="option.label" /></el-select></div>
-            </section>
-            <section v-if="automaticPricing" class="form-section" aria-label="商品定价">
-              <div class="section-heading"><h2>{{ isOverseasPricing ? '国外定价' : '国内定价' }}（{{ pricingCurrency }}）</h2><span v-if="pricingPreview.isFetching.value">计算中...</span></div>
-              <el-form label-position="top" class="form-grid" :disabled="editingLocked">
-                <el-form-item label="目标毛利率（%）"><el-input-number v-model="pricingMargin" :min="0" :max="99.99" :precision="2" :step="0.01" controls-position="right" /></el-form-item>
-                <el-form-item label="折扣"><el-input-number v-model="pricingDiscount" :min="0.1" :max="10" :precision="1" controls-position="right" /></el-form-item>
-                <el-form-item v-if="isOverseasPricing" label="导出货币"><el-segmented v-model="pricingCurrency" class="pricing-currency" block :options="['USD', 'CNY']" /></el-form-item>
-                <el-form-item v-if="isOverseasPricing" label="汇率（1 USD = CNY）"><el-input-number v-model="pricingExchangeRate" :min="0.0001" :precision="4" :step="0.01" controls-position="right" /></el-form-item>
-              </el-form>
-              <el-alert v-if="pricingError" :title="pricingError" type="warning" show-icon :closable="false" />
-              <dl class="pricing-summary">
-                <div><dt>产品体积（cm³）</dt><dd>{{ pricingPreview.data.value?.volume_cm3 ?? '-' }}</dd></div>
-                <div><dt>生产成本（元）</dt><dd>{{ pricingPreview.data.value?.production_cost_display ?? '-' }}</dd></div>
-                <div><dt>理论售价（{{ pricingCurrency }}）</dt><dd>{{ pricingPreview.data.value?.rounded_price ?? '-' }}</dd></div>
-                <div><dt>最终售价（{{ pricingCurrency }}）</dt><dd>{{ pricingPreview.data.value?.final_price ?? '-' }}</dd></div>
-                <div v-if="isOverseasPricing"><dt>美元售价（USD）</dt><dd>{{ pricingPreview.data.value?.usd_price ?? '-' }}</dd></div>
-                <div><dt>实际毛利率</dt><dd>{{ pricingPreview.data.value ? `${pricingPreview.data.value.actual_margin}%` : '-' }}</dd></div>
-              </dl>
-            </section>
-
             <section v-if="!isMiaoshouForm" class="form-section">
               <h2 id="workspace-listing-heading">Listing</h2>
               <el-form label-position="top" :disabled="editingLocked">
@@ -1680,7 +1684,7 @@ onBeforeUnmount(() => {
               </el-form>
             </section>
 
-            <section class="form-section">
+            <section class="form-section" aria-label="价格设置">
               <div id="workspace-sku-heading" class="section-heading"><div><h2>{{ isMiaoshouForm ? '妙手 SKU 信息' : 'SKU' }}</h2><p v-if="isMiaoshouForm">每个 SKU 对应模板一行；规格为空时可作为单规格商品。</p></div><el-button :icon="Plus" :disabled="editingLocked" @click="addSku">新增变体</el-button></div>
               <div class="sku-editor-list">
                 <article v-for="(sku, index) in localDraft.skus" :key="sku.id" class="sku-editor-row" :data-validation-field="`skus.${index}.upload_sku_image`">
@@ -1697,10 +1701,34 @@ onBeforeUnmount(() => {
                     <el-form-item label="规格 1" :data-validation-field="`skus.${index}.spec_1`" :required="!isMiaoshouForm"><el-input v-model="sku.spec_1.value" :placeholder="isMiaoshouForm ? '例如：白色' : 'color:Black'" @update:model-value="markManual(sku.spec_1)" /></el-form-item>
                     <el-form-item label="规格 2" :data-validation-field="`skus.${index}.spec_2`"><el-input v-model="sku.spec_2.value" :placeholder="isMiaoshouForm ? '例如：L（可选）' : 'size:L（可选）'" @update:model-value="markManual(sku.spec_2)" /></el-form-item>
                     <el-form-item v-if="specDimensions >= 3 || sku.spec_3.value" label="规格 3" :data-validation-field="`skus.${index}.spec_3`"><el-input v-model="sku.spec_3.value" :placeholder="specDimensions < 3 ? '合并到前两列后清空' : '可选'" @update:model-value="markManual(sku.spec_3)" /><small v-if="specDimensions < 3" class="field-source error-text">当前模板仅支持两列规格，请将历史第三规格合并到前两列后清空。</small></el-form-item>
-                    <el-form-item :label="isMiaoshouForm ? 'SKU价格' : '售价'" :data-validation-field="`skus.${index}.price`" required><el-input-number :model-value="sku.price.value" :min="0" :precision="2" controls-position="right" @update:model-value="setSkuPrice(sku, $event)" /></el-form-item>
+                    <el-form-item :id="index === 0 ? 'workspace-pricing-heading' : undefined" :label="isMiaoshouForm ? 'SKU价格' : '售价'" :data-validation-field="`skus.${index}.price`" required>
+                      <div class="sku-price-controls">
+                        <el-input-number :model-value="sku.price.value" :min="0" :precision="2" controls-position="right" @update:model-value="setSkuPrice(sku, $event)" />
+                        <el-select v-model="priceMode" class="pricing-mode-select" :aria-label="`变体 ${index + 1} 定价方式`" :disabled="editingLocked"><el-option v-for="option in priceModeOptions" :key="option.value" :value="option.value" :label="option.label" /></el-select>
+                      </div>
+                      <small class="field-source">定价方式对当前商品全部 SKU 生效；直接改价将切换为自定义价格。</small>
+                    </el-form-item>
                     <el-form-item :label="isMiaoshouForm ? 'SKU库存' : '库存'" :data-validation-field="`skus.${index}.stock`" required><el-input-number v-model="sku.stock.value" :min="0" :max="99999" :precision="0" controls-position="right" @update:model-value="markManual(sku.stock)" /></el-form-item>
                   </el-form>
                 </article>
+              </div>
+              <div v-if="automaticPricing" class="sku-formula-pricing" aria-label="商品定价" data-validation-field="pricing">
+                <div class="section-heading"><h3>{{ isOverseasPricing ? '国外定价' : '国内定价' }}（{{ pricingCurrency }}）</h3><span v-if="pricingPreview.isFetching.value">计算中...</span></div>
+                <el-form label-position="top" class="form-grid" :disabled="editingLocked">
+                  <el-form-item label="目标毛利率（%）"><el-input-number v-model="pricingMargin" :min="0" :max="99.99" :precision="2" :step="0.01" controls-position="right" /></el-form-item>
+                  <el-form-item label="折扣"><el-input-number v-model="pricingDiscount" :min="0.1" :max="10" :precision="1" controls-position="right" /></el-form-item>
+                  <el-form-item v-if="isOverseasPricing" label="导出货币"><el-segmented v-model="pricingCurrency" class="pricing-currency" block :options="['USD', 'CNY']" /></el-form-item>
+                  <el-form-item v-if="isOverseasPricing" label="汇率（1 USD = CNY）"><el-input-number v-model="pricingExchangeRate" :min="0.0001" :precision="4" :step="0.01" controls-position="right" /></el-form-item>
+                </el-form>
+                <el-alert v-if="pricingError" :title="pricingError" type="warning" show-icon :closable="false" />
+                <dl class="pricing-summary">
+                  <div><dt>产品体积（cm³）</dt><dd>{{ pricingPreview.data.value?.volume_cm3 ?? '-' }}</dd></div>
+                  <div><dt>生产成本（元）</dt><dd>{{ pricingPreview.data.value?.production_cost_display ?? '-' }}</dd></div>
+                  <div><dt>理论售价（{{ pricingCurrency }}）</dt><dd>{{ pricingPreview.data.value?.rounded_price ?? '-' }}</dd></div>
+                  <div><dt>最终售价（{{ pricingCurrency }}）</dt><dd>{{ pricingPreview.data.value?.final_price ?? '-' }}</dd></div>
+                  <div v-if="isOverseasPricing"><dt>美元售价（USD）</dt><dd>{{ pricingPreview.data.value?.usd_price ?? '-' }}</dd></div>
+                  <div><dt>实际毛利率</dt><dd>{{ pricingPreview.data.value ? `${pricingPreview.data.value.actual_margin}%` : '-' }}</dd></div>
+                </dl>
               </div>
             </section>
 
@@ -1755,16 +1783,27 @@ onBeforeUnmount(() => {
           <div><span>SKU 行</span><strong>{{ batch.data.value?.sku_count ?? 0 }}</strong></div>
           <div><span>有问题的商品/批次</span><strong>{{ blockers.data.value?.length ?? 0 }}</strong></div>
         </div>
-        <section class="result-actions">
-          <a v-if="isMiaoshouForm || isAmazonForm" class="el-button el-button--primary" :href="`/api/v1/batches/${batchId}/result.xlsx`"><Download :size="16" />{{ isCrossborder ? '下载妙手跨境 XLSX' : isMiaoshouForm ? '下载妙手抖店 XLSX' : '下载 Amazon 批量导入 XLSX' }}</a>
-          <a v-if="isMiaoshouForm || isAmazonForm" class="el-button" :href="`/api/v1/batches/${batchId}/validated-result.xlsx`"><FileCheck2 :size="16" />下载仅通过校验的数据</a>
-          <el-button v-if="isMiaoshouForm || isAmazonForm" :icon="FileCheck2" :loading="refreshingExport" :disabled="!canRefreshExport" @click="refreshLatestExport">{{ isDomesticMiaoshou ? '重新导出抖音与小红书' : '重新生成最新 XLSX' }}</el-button>
-          <template v-if="isDomesticMiaoshou">
-            <template v-for="(item, index) in xiaohongshuPackages" :key="item.id">
-              <a v-if="isCurrentXiaohongshuPackage(item)" class="el-button el-button--primary" :href="`/api/v1/artifacts/${item.id}/download`"><Download :size="16" />下载小红书妙手 ZIP{{ xiaohongshuPackages.length > 1 ? `（${index + 1}）` : '' }}</a>
-              <el-button v-else disabled :title="`${item.filename} 已过期，请重新导出`"><Download :size="16" />{{ item.filename }} · 需刷新</el-button>
-            </template>
-          </template>
+        <section class="result-actions" aria-label="下载文件">
+          <div class="result-actions-heading">
+            <h2>下载文件</h2>
+            <el-button v-if="isMiaoshouForm || isAmazonForm" class="result-export-refresh" :icon="RotateCcw" :loading="refreshingExport" :disabled="!canRefreshExport" @click="refreshLatestExport">{{ isDomesticMiaoshou ? '重新导出抖音与小红书' : '重新生成最新 XLSX' }}</el-button>
+          </div>
+          <div v-if="isMiaoshouForm || isAmazonForm" class="result-download-group">
+            <h3>{{ isCrossborder ? '妙手跨境' : isDomesticMiaoshou ? '抖音抖店' : 'Amazon' }}</h3>
+            <div class="result-download-links">
+              <a class="el-button el-button--primary" :href="`/api/v1/batches/${batchId}/result.xlsx`"><Download :size="16" />{{ isCrossborder ? '下载妙手跨境 XLSX' : isMiaoshouForm ? '下载妙手抖店 XLSX' : '下载 Amazon 批量导入 XLSX' }}</a>
+              <a class="el-button" :href="`/api/v1/batches/${batchId}/validated-result.xlsx`"><FileCheck2 :size="16" />下载仅通过校验的数据</a>
+            </div>
+          </div>
+          <div v-if="isDomesticMiaoshou && xiaohongshuPackages.length" class="result-download-group">
+            <h3>小红书千帆</h3>
+            <div class="result-download-links">
+              <template v-for="(item, index) in xiaohongshuPackages" :key="item.id">
+                <a v-if="isCurrentXiaohongshuPackage(item)" class="el-button el-button--primary" :href="`/api/v1/artifacts/${item.id}/download`"><Download :size="16" />下载小红书妙手 ZIP{{ xiaohongshuPackages.length > 1 ? `（${index + 1}）` : '' }}</a>
+                <el-button v-else disabled :title="`${item.filename} 已过期，请重新导出`"><Download :size="16" />{{ item.filename }} · 需刷新</el-button>
+              </template>
+            </div>
+          </div>
         </section>
         <section v-if="isDomesticMiaoshou" class="form-section">
           <div class="section-heading xiaohongshu-heading"><h2>小红书千帆公共信息</h2><el-tag effect="plain">{{ xiaohongshuStatus }} · {{ xiaohongshuExport.data.value?.ready_count ?? 0 }} 个商品</el-tag></div>
@@ -1827,6 +1866,46 @@ onBeforeUnmount(() => {
         </el-table>
       </el-tab-pane>
     </el-tabs>
+
+    <el-dialog v-model="titleReviewDialog" title="原图名称核对" width="min(1000px, 94vw)" class="title-source-review" destroy-on-close :close-on-click-modal="false" :close-on-press-escape="!save.isPending.value" :show-close="!save.isPending.value">
+      <template v-if="localDraft">
+        <div class="title-review-intro" :class="{ 'is-pending': titleReviewPending }">
+          <component :is="titleReviewPending ? AlertCircle : CheckCircle2" :size="20" aria-hidden="true" />
+          <div><strong>{{ titleReviewPending ? '请帮忙确认名称有没有识别错字' : '商品名称已人工确认' }}</strong><p>{{ titleReviewPending ? '两次图片文字识别的结果不一致或不够清楚。请以原图为准，核对后再保存，避免错误名称用于后续处理。' : '这里保留了原图与识别结果，方便再次核对。需要修改时，编辑右侧名称后保存即可。' }}</p></div>
+        </div>
+        <div class="title-review-content">
+          <div class="title-review-reference">
+            <h3><span>1</span>查看原图</h3>
+            <div v-if="titleSourceAssets.length" class="title-source-images">
+              <a v-for="asset in titleSourceAssets" :key="asset.id" :href="`/api/v1/assets/${asset.id}/preview`" target="_blank" rel="noopener noreferrer" :title="`查看原图：${asset.filename}`"><img :src="`/api/v1/assets/${asset.id}/preview`" :alt="`名称核对原图：${asset.filename}`" /><span class="title-source-zoom"><Eye :size="15" aria-hidden="true" />点击查看大图</span></a>
+            </div>
+            <p v-else>当前没有可查看的原始参考图，请在“图片资产”中补充原图后核对。</p>
+            <details v-if="titleExtraction?.title_block?.text" class="title-review-raw-text"><summary>查看完整识别文字</summary><p>{{ titleExtraction.title_block.text }}</p></details>
+          </div>
+          <div class="title-review-fields">
+            <h3><span>2</span>核对并确认名称</h3>
+            <div class="title-review-evidence">
+              <p v-if="titleExtraction?.title_verification?.selected_text || titleExtraction?.title_block?.selected_text"><strong>模型识别原名：</strong>{{ titleExtraction?.title_verification?.selected_text || titleExtraction?.title_block?.selected_text }}</p>
+              <p v-for="(reading, index) in titleExtraction?.title_verification?.readings ?? []" :key="index"><strong>本地文字核验：</strong>{{ reading.text || '未识别到文字' }}</p>
+              <p v-if="!titleExtraction?.title_verification?.readings?.length" class="field-source">本地文字核验暂未得到可靠结果，请直接对照原图。</p>
+            </div>
+            <p class="title-review-instructions">{{ isAmazonForm || isCrossborder ? '原图中的中文名称与英文标题无需逐字一致，请确认英文表达对应同一个商品。' : '请以原图为准检查下方名称，有错字可直接修改。' }}文字正确时无需修改，直接确认即可。</p>
+            <p v-if="isAmazonForm" class="title-review-publication-note">此处确认商品名称；导出的英文标题在表单「Listing」中单独编辑。</p>
+            <el-form label-position="top" :disabled="editingLocked || save.isPending.value" @submit.prevent="confirmReviewedTitles">
+              <el-form-item label="核对商品标题" required><el-input v-model="titleReviewInput.title" type="textarea" :autosize="{ minRows: 2, maxRows: 4 }" maxlength="150" show-word-limit /></el-form-item>
+              <el-form-item v-if="isMiaoshouForm" label="核对主标题" required><el-input v-model="titleReviewInput.mainTitle" /></el-form-item>
+            </el-form>
+            <el-alert v-if="titleReviewError" :title="titleReviewError" type="error" show-icon :closable="false" />
+          </div>
+        </div>
+      </template>
+      <template #footer>
+        <div class="title-review-footer">
+          <span>确认时会一并保存当前批次的表单修改。</span>
+          <div><el-button id="title-review-cancel" :disabled="save.isPending.value" @click="titleReviewDialog = false">返回表单</el-button><el-button id="title-review-confirm" type="primary" :loading="save.isPending.value" :disabled="editingLocked || !titleReviewInputValid" @click="confirmReviewedTitles">确认以上名称并保存</el-button></div>
+        </div>
+      </template>
+    </el-dialog>
 
     <el-dialog v-model="bulkDialog" title="批量修改商品" width="640px" class="bulk-edit-dialog" :close-on-click-modal="false">
       <el-form label-position="top" :disabled="editingLocked">

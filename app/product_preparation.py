@@ -151,6 +151,52 @@ def preparation_needs_refresh(draft: ProductDraft, template_key: str) -> bool:
                 for issue in issues))
 
 
+def extraction_preparation_schema(template_key: str) -> dict[str, Any]:
+    """Describe the complete bilingual bundle, including sibling language keys."""
+    def obj(properties):
+        return {"type": "object", "properties": properties,
+                "required": list(properties), "additionalProperties": False}
+
+    text = {"type": "string"}
+    publication = dict.fromkeys(("title", "main_image_title", "main_image_subtitle"), text)
+    if template_key == "amazon-us-v1":
+        publication.update(
+            bullet_points={"type": "array", "items": text, "maxItems": 5},
+            description=text, search_terms=text, sku_0_sku_spec_name=text,
+            **{f"sku_0_spec_{index}": text for index in (1, 2, 3)},
+        )
+    elif template_key == "miaoshou-crossborder-v1":
+        publication.update(dict.fromkeys((
+            "material", "attributes", "dimension_details", "source_category",
+            "sku_0_sku_spec_name", "sku_0_spec_1",
+        ), text))
+    # Empty unused colors are allowed; application validation still binds populated
+    # translations to the original evidence and component order.
+    if template_key != "douyin-miaoshou-v1":
+        publication.update({f"color_{index}": text for index in range(20)})
+    retrieval = obj({
+        **dict.fromkeys(("title", "core_phrase", "search_terms", "subtitle_query"), text),
+        "alternate_queries": {"type": "array", "items": text, "maxItems": 3},
+    })
+    detail_item = {
+        **dict.fromkeys(("label", "source_label", "source_quote", "visual_evidence"), text),
+        "kind": {"type": "string", "enum": ["visible_detail", "usage", "operation", "storage"]},
+        "visible_in_input": {"type": "boolean"},
+    }
+    if template_key == "amazon-us-v1":
+        detail_item["source_field"] = {"type": "string", "enum": [
+            *(f"listing.bullet_points.{index}" for index in range(5)), "listing.description",
+        ]}
+    plan = obj({"slots": obj({
+        slot: {"type": "array", "items": obj(detail_item), "maxItems": 3} for slot in DETAIL_SLOTS
+    })})
+    return obj({
+        "publication": obj(publication),
+        "retrieval": obj(dict.fromkeys(("en", "zh-CN"), retrieval)),
+        "detail_plans": obj(dict.fromkeys(("en", "zh-CN"), plan)),
+    })
+
+
 def preparation_instructions(template_key: str, draft: ProductDraft | None = None, *,
                              blocks: list[str] | None = None) -> str:
     from app.export.crossborder import RISK_PATTERNS, copy_fields
@@ -239,7 +285,8 @@ def preparation_instructions(template_key: str, draft: ProductDraft | None = Non
                if draft.listing.description.source == FieldSource.MANUAL or draft.listing.description.confirmed else {}),
         }
     return (
-        ("\nUNIFIED PREPARATION: in the SAME response also return preparation matching this shape: "
+        ("\nUNIFIED PREPARATION: in the SAME response also return a ROOT preparation property "
+         "whose value matches this shape (all extraction facts remain its ROOT siblings): "
          if blocks is None else
          "\nPREPARATION REPAIR: return one JSON object matching this shape, including the outer preparation key. "
          "Return only the requested blocks; do not re-extract source_fields: ")
@@ -268,12 +315,19 @@ def preparation_instructions(template_key: str, draft: ProductDraft | None = Non
         + ("Return both retrieval languages. " if blocks is None else "Return only the requested retrieval languages. ")
         + "Every populated zh-CN retrieval field must be Chinese, not a copy of the English queries. "
         "For each detail_plans language, provide 0-3 items per slot with label, source_label, source_quote, kind, "
-        "visible_in_input, visual_evidence. "
+        "visible_in_input, visual_evidence. These are factual anchors for audit, NOT verbatim final artwork captions. "
+        "The artwork stage may write natural scene-specific captions and subjective comfort/appearance descriptions; "
+        "keep actual actions, construction and objective capabilities grounded in the evidence. "
         + detail_instruction
         + ("Manual/confirmed Listing DATA: " + json.dumps(confirmed_listing, ensure_ascii=False) + ". "
            if confirmed_listing else "")
         + "02 requires visible_detail and actual visible evidence in the original subject; exclude material inference. "
-        "03 uses usage/operation/storage, preserving negation, restrictions and action order. Empty source means empty list. "
+        "Select a short visible shape, decoration or component phrase when the source supports it; do not return an "
+        "empty 02 merely because material or hidden structure cannot be verified. "
+        "03 uses usage/operation/storage, preserving negation, restrictions and original action order. "
+        "Static goods can use supported applications such as pretend play or display; lack of movement is not "
+        "a reason to drop a stated use. Return at least one suitable item when there is clear source evidence, "
+        "but never invent facts to fill a slot. Empty source means empty list. "
         "For a single SKU with multiple component colors, the DESCRIPTION must explicitly describe one fixed color combination "
         "and name every component color, with no selectable color options. A single-color product needs no combination claim."
     )
@@ -345,9 +399,7 @@ def _detail_validation_sources(draft: ProductDraft, sources: dict[str, str]) -> 
                 and (item.concise_fact or item.fact) in sources[DETAIL_SLOTS[0]]):
             extra[DETAIL_SLOTS[0]].extend([item.fact, *[e.text for e in item.evidence if e.kind == "printed"]])
     for sequence in facts.action_sequences:
-        if not all(step.accepted for step in sequence.steps) or sequence.quote_review_reasons():
-            continue
-        for step in sequence.steps:
+        for step in sequence.confirmed_steps():
             if step.fact in sources[DETAIL_SLOTS[1]]:
                 extra[DETAIL_SLOTS[1]].extend([step.fact, step.caption, *[e.text for e in step.evidence if e.kind == "printed"]])
     for item in facts.functions:
@@ -652,7 +704,7 @@ def prepare_import_product(
     assets = [asset for asset in draft.assets if asset.valid and Path(asset.path).is_file()]
     paths = [Path(asset.path) for asset in assets]
     # Image-only uploads need the same evidence extraction as product processing.
-    # Keep original assets here; this entry does not generate a white main image.
+    # Keep originals as evidence; the shared import main-image stage handles white output.
     if paths and not text.strip() and not draft.title.value and not draft.form_data:
         from app.product_processing import (
             ProductExtraction, _verify_extraction_title, build_draft, extract_product, image_asset,
@@ -684,9 +736,7 @@ def prepare_import_product(
         from PIL import Image, ImageOps
         from app.domain.contracts import AssetRole
 
-        # A document-style long image is evidence, not a ready product main image.
-        # Its already-validated subject box gives us a local reference crop, with
-        # no additional understanding or image-generation request at this entry.
+        # A validated subject crop is a reference, not proof of a clean main image.
         crop_path = destination / "subject-main.jpg"
         with Image.open(paths[facts.subject.image_index]) as image:
             image = ImageOps.exif_transpose(image).convert("RGB")
@@ -699,13 +749,24 @@ def prepare_import_product(
             crop.save(crop_path, "JPEG", quality=95)
         for asset in draft.assets:
             asset.role = AssetRole.DETAIL
-        main = image_asset(crop_path, AssetRole.MAIN)
+        from app.product_processing import reuse_clean_main
+
+        original = reuse_clean_main(paths, facts, crop_path)
+        main = image_asset(crop_path, AssetRole.MAIN if original else AssetRole.DETAIL)
         draft.assets = [main, *draft.assets]
         analysis = _local_analysis([Path(a.path) for a in draft.assets], "",
                                    main_detail_only=template_key != "amazon-us-v1")
         for index, item in enumerate(analysis["images"]):
-            item["role"] = "main" if index == 0 else "detail"
-        analysis["main_image"] = main.path
+            item["role"] = "detail"
+            if index == 0:
+                item.update(single_product_subject=True, has_visible_text=None, confidence=.9,
+                            source="validated_subject_crop")
+        analysis["main_image"] = None
+        if original:
+            analysis["images"][0].update(role="main", white_background=True, has_visible_text=False)
+            analysis["main_image"] = main.path
+            main.role = AssetRole.MAIN
+            main.white_background = True
         analysis["derived_subject_crop"] = {"image_index": facts.subject.image_index, "bbox": facts.subject.bbox}
         analysis.update(provider="product_processing", same_subject=facts.same_product)
         audit = draft.form_data["_preparation"]

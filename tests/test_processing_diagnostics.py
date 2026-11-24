@@ -196,6 +196,33 @@ class ProcessingDiagnosticsTests(TestCase):
                 _validated_extraction({"output_text": "[]"}, 1)
             self.assertEqual(events(trace)[-1]["reason"], "expected_object")
 
+    def test_image_protocol_failure_saves_response_without_logging_private_values(self):
+        from app.generation.images import generate_product_main_image
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.jpg"
+            Image.new("RGB", (64, 64), "white").save(source)
+            trace = root / "trace.jsonl"
+            payload = {"data": [{"unexpected": "https://cdn.invalid/image?token=private-token"}]}
+            with diagnostic_context(trace_path=trace), patch(
+                "app.generation.images.http_multipart_json", return_value=payload,
+            ) as request, patch("app.generation.images.image_request_slot"), patch(
+                "app.generation.images.time.sleep",
+            ) as sleep:
+                result = generate_product_main_image({
+                    "AIHUB_IMAGE_BASE_URL": "https://image.invalid/v1", "AIHUB_IMAGE_API_KEY": "private-key",
+                    "AIHUB_TEXT_MODEL": "text", "AIHUB_IMAGE_MODEL": "image",
+                }, "private-prompt", root / "main.jpg", source)
+            self.assertFalse(result["ok"])
+            request.assert_called_once()
+            sleep.assert_not_called()
+            record = next(item for item in events(trace) if item["event"] == "image_response_invalid")
+            artifact = json.loads((root / record["failure_artifact"]).read_text())
+            self.assertEqual(artifact["response"], payload)
+            self.assertEqual(record["data_item_keys"], ["unexpected"])
+            self.assertNotIn("private-token", trace.read_text())
+
     def test_http_open_read_decode_and_correlation_are_recorded_without_content(self):
         for multipart in (False, True):
             with self.subTest(multipart=multipart), TemporaryDirectory() as directory:

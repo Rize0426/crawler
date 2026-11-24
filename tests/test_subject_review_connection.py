@@ -137,7 +137,7 @@ class SubjectReviewConnectionTests(unittest.TestCase):
                     message_key = "messages" if style == "chat_completions" else "input"
                     self.assertNotIn("input" if message_key == "messages" else "messages", payload)
                     content = payload[message_key][0]["content"]
-                    self.assertEqual(len(content), 5 if reviewer is review_generated_product_subjects else 4)
+                    self.assertEqual(len(content), 6 if reviewer is review_generated_product_subjects else 4)
                     self.assertEqual(content[0]["type"], "text" if style == "chat_completions" else "input_text")
                     for item in content[1:]:
                         if style == "chat_completions":

@@ -80,6 +80,28 @@ class DetailContentTests(unittest.TestCase):
         self.assertNotIn("Pull out the drawer and fill it", prompt)
         self.assertIn("原图关闭的抽屉", prompt)
 
+    def test_generator_uploads_scene_between_layout_and_original_action_evidence(self):
+        from PIL import Image
+        from app.generation.images import generate_detail_image, _prepared_multipart_uploads
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            paths = [root / f"{name}.jpg" for name in ("main", "layout", "scene", "action")]
+            for path in paths:
+                Image.new("RGB", (100, 100), "white").save(path)
+            with patch("app.generation.images._generate_image_from_references", return_value={"ok": True}) as generate:
+                generate_detail_image(
+                    {}, "test", root / "output.jpg", paths,
+                    external_reference_paths=[paths[1]], scene_reference_path=paths[2],
+                    action_reference_paths=[paths[3]],
+                )
+                self.assertEqual(generate.call_args.args[3], paths)
+                self.assertEqual(generate.call_args.kwargs["scene_reference_count"], 1)
+                self.assertEqual(generate.call_args.kwargs["action_reference_count"], 1)
+            with _prepared_multipart_uploads(paths, action_reference_count=1, scene_reference_count=1) as (_, audit):
+                self.assertEqual([item["role"] for item in audit["files"]],
+                                 ["input_main", "layout_reference", "scene_reference", "action_reference"])
+
     def setUp(self):
         self.sources = {
             DETAIL_SLOTS[0]: "采用星尘旋涡浮雕与分区纹理握柄。",
@@ -249,6 +271,117 @@ class DetailContentTests(unittest.TestCase):
                 self.assertEqual(request.call_count, 2)
                 with self.assertRaises(ImageGenerationCancelled):
                     prepare_detail_content_plan(**options, cancel_check=lambda: True)
+
+    def test_empty_prepared_plan_reselects_supported_copy_without_discarding_existing_labels(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            image = root / "original.jpg"
+            image.write_bytes(b"original")
+            slots, _ = normalize_content_plan(self.payload, self.sources, "zh-CN")
+            prepared = {"current": True, "detail_plans": {"zh-CN": {
+                "sources": self.sources, "mode": "verified_source_excerpts",
+                "slots": {DETAIL_SLOTS[0]: slots[DETAIL_SLOTS[0]], DETAIL_SLOTS[1]: []},
+            }}}
+            with (
+                patch("app.generation.detail_content.product_image_generation_lock", return_value=nullcontext()),
+                patch("app.generation.detail_content.vision_request_slot", return_value=nullcontext()),
+                patch("app.generation.detail_content._response_text", return_value=json.dumps(self.payload)),
+                patch("app.generation.detail_content.http_json", return_value={}) as request,
+            ):
+                result = prepare_detail_content_plan(
+                    sources=self.sources, input_images=[image], language="zh-CN",
+                    config={
+                        "AIHUB_BASE_URL": "https://unavailable-image-vision.invalid",
+                        "AIHUB_API_KEY": "image-test-key",
+                        "AIHUB_PRODUCT_PROCESSING_BASE_URL": "https://product-processing.invalid/v1",
+                        "AIHUB_PRODUCT_PROCESSING_API_KEY": "processing-test-key",
+                        "AIHUB_PRODUCT_PROCESSING_MODEL": "source-planner",
+                        "AIHUB_PRODUCT_PROCESSING_API_STYLE": "chat_completions",
+                    },
+                    destination=root, prepared_bundle=prepared,
+                )
+            request.assert_called_once()
+            self.assertEqual(request.call_args.args[0], "https://product-processing.invalid/v1/chat/completions")
+            self.assertEqual(request.call_args.kwargs["api_key"], "processing-test-key")
+            self.assertEqual(request.call_args.kwargs["payload"]["model"], "source-planner")
+            self.assertIn("messages", request.call_args.kwargs["payload"])
+            self.assertEqual(request.call_args.kwargs["timeout"], 90)
+            self.assertEqual(result["slots"][DETAIL_SLOTS[0]], slots[DETAIL_SLOTS[0]])
+            self.assertEqual(result["slots"][DETAIL_SLOTS[1]][0]["label"], "角色扮演")
+
+    def test_current_identity_supplies_only_exact_usage_labels_for_slot_03(self):
+        identity = "星尘魔法棒 3D打印角色扮演玩具"
+        usage = {
+            "label": "角色扮演", "source_label": "角色扮演", "source_quote": identity,
+            "source_field": "identity", "kind": "usage",
+        }
+        sources = dict.fromkeys(DETAIL_SLOTS, "材质：PLA")
+        payload = {"slots": {DETAIL_SLOTS[0]: [], DETAIL_SLOTS[1]: [usage]}}
+        slots, rejected = normalize_content_plan(payload, sources, "zh-CN", identity_copy=identity)
+        self.assertFalse(rejected)
+        self.assertEqual(slots[DETAIL_SLOTS[1]][0]["source_field"], "identity")
+        for wrong in (
+            {"slots": {DETAIL_SLOTS[0]: [{**usage, "kind": "visible_detail", "visible_in_input": True}],
+                       DETAIL_SLOTS[1]: []}},
+            {"slots": {DETAIL_SLOTS[0]: [], DETAIL_SLOTS[1]: [{**usage, "source_quote": "旧标题角色扮演"}]}},
+        ):
+            _, rejected = normalize_content_plan(wrong, sources, "zh-CN", identity_copy=identity)
+            self.assertTrue(rejected)
+
+    def test_visual_fallback_does_not_treat_subjective_copy_as_factual_evidence(self):
+        def payload(label):
+            return {"slots": {DETAIL_SLOTS[0]: [{
+                "label": label, "source_label": label, "source_quote": label,
+                "source_field": "input_image", "kind": "visible_detail", "visible_in_input": True,
+                "visual_evidence": label + "位于原图商品下方",
+            }], DETAIL_SLOTS[1]: []}}
+
+        sources = dict.fromkeys(DETAIL_SLOTS, "材质：PLA")
+        for label in ("星形顶部", "分段握柄"):
+            slots, rejected = normalize_content_plan(
+                payload(label), sources, "zh-CN", allow_visual_details=True,
+            )
+            self.assertFalse(rejected)
+            self.assertEqual(slots[DETAIL_SLOTS[0]][0]["source_field"], "input_image")
+        for label in ("舒适握把", "防滑握柄", "PLA材质"):
+            _, rejected = normalize_content_plan(
+                payload(label), sources, "zh-CN", allow_visual_details=True,
+            )
+            self.assertTrue(rejected)
+        _, rejected = normalize_content_plan(payload("分段握柄"), sources, "zh-CN")
+        self.assertTrue(rejected)
+
+    def test_empty_function_source_can_plan_current_identity_use_and_reuse_cache(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            image = root / "original.jpg"
+            image.write_bytes(b"original")
+            sources = dict.fromkeys(DETAIL_SLOTS, "")
+            prepared = {"detail_plans": {"zh-CN": {
+                "sources": sources, "mode": "verified_source_excerpts",
+                "slots": {slot: [] for slot in DETAIL_SLOTS},
+            }}}
+            identity = "星尘魔法棒 角色扮演玩具"
+            payload = {"slots": {DETAIL_SLOTS[0]: [], DETAIL_SLOTS[1]: [{
+                "label": "角色扮演", "source_label": "角色扮演", "source_quote": identity,
+                "source_field": "identity", "kind": "usage",
+            }]}}
+            options = dict(
+                sources=sources, input_images=[image], language="zh-CN",
+                config={"AIHUB_BASE_URL": "https://example.invalid", "AIHUB_API_KEY": "test"},
+                destination=root, prepared_bundle=prepared, identity_copy=identity,
+            )
+            with (
+                patch("app.generation.detail_content.product_image_generation_lock", return_value=nullcontext()),
+                patch("app.generation.detail_content.vision_request_slot", return_value=nullcontext()),
+                patch("app.generation.detail_content._response_text", return_value=json.dumps(payload)),
+                patch("app.generation.detail_content.http_json", return_value={}) as request,
+            ):
+                result = prepare_detail_content_plan(**options)
+                cached = prepare_detail_content_plan(**options)
+            request.assert_called_once()
+            self.assertEqual(result["slots"][DETAIL_SLOTS[1]][0]["label"], "角色扮演")
+            self.assertEqual(cached["slots"], result["slots"])
 
 
 if __name__ == "__main__":

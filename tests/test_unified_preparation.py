@@ -205,7 +205,7 @@ class UnifiedPreparationTests(TestCase):
             extra.assert_not_called()
             self.assertEqual(first.skus[0].spec_1.value, "奶油白")
             self.assertEqual(first.product_length.value, 75)
-            self.assertEqual(first.assets[0].role, AssetRole.MAIN)
+            self.assertEqual(first.assets[0].role, AssetRole.DETAIL)
             self.assertEqual(first.assets[1].role, AssetRole.DETAIL)
             self.assertEqual(first.assets[0].filename, "subject-main.jpg")
             self.assertTrue(audit["called"])

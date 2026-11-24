@@ -597,10 +597,23 @@ def import_content_sha256(path: Path) -> str:
     """计算导入文件或散装文件组的稳定摘要，用于批次内重复上传判断。"""
 
     files = [path] if path.is_file() else sorted(item for item in path.iterdir() if item.is_file())
+    fingerprints: list[tuple[str, bytes]] = []
+    for item in files:
+        file_digest = hashlib.sha256()
+        with item.open("rb") as source:
+            while chunk := source.read(1024 * 1024):
+                file_digest.update(chunk)
+        fingerprints.append((item.suffix, file_digest.digest()))
+    return import_fingerprint_sha256(fingerprints)
+
+
+def import_fingerprint_sha256(files: list[tuple[str, bytes]]) -> str:
+    """Combine streamed file hashes using the existing order-independent format."""
+
     digest = hashlib.sha256()
     fingerprints = [
-        item.suffix.lower().encode("ascii", errors="ignore") + hashlib.sha256(item.read_bytes()).digest()
-        for item in files
+        suffix.lower().encode("ascii", errors="ignore") + file_digest
+        for suffix, file_digest in files
     ]
     for fingerprint in sorted(fingerprints):
         digest.update(fingerprint)

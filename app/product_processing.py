@@ -9,6 +9,7 @@ import logging
 import math
 import re
 import shutil
+import time
 from contextlib import ExitStack
 from io import BytesIO
 from pathlib import Path
@@ -287,6 +288,15 @@ class ActionSequence(ImageRegion):
                     reasons.append(f"第{index + 1}步第{evidence_index + 1}条原文引用与动作文本不一致")
         return reasons
 
+    def confirmed_steps(self) -> list[SemanticActionStep]:
+        """Retain independent supported states without inventing missing transitions."""
+        return [
+            step for step in self.steps
+            if step.accepted
+            and (not step.caption.strip() or step.caption.strip() in self.text)
+            and all(item.kind != "printed" or item.text in self.text for item in step.evidence)
+        ]
+
 
 EvidenceField = Literal["title", "dimensions", "colors", "features", "functions", "actions"]
 
@@ -440,7 +450,7 @@ class ProductExtraction(BaseModel):
             if reasons:
                 issue("actions", f"动作序列{sequence_index + 1}：{_fact_summary(reasons)}，已保留识别字段，需人工确认")
         accepted_sequences = [
-            sequence for sequence in self.action_sequences if all(step.accepted for step in sequence.steps)
+            sequence for sequence in self.action_sequences if sequence.confirmed_steps()
         ]
         # A model may repeat the sequence as a static function. Prefer its ordered steps
         # when all evidence for that function comes from the same action region.
@@ -456,7 +466,7 @@ class ProductExtraction(BaseModel):
 
         accepted_functions = [item for item in self.functions if item.accepted and not from_action_region(item)]
         accepted_steps = [
-            step for sequence in accepted_sequences for step in sequence.steps
+            step for sequence in accepted_sequences for step in sequence.confirmed_steps()
         ]
         self.function = _fact_summary([item.fact for item in [*accepted_steps, *accepted_functions]])
         self.function_evidence = _fact_summary([
@@ -468,8 +478,8 @@ class ProductExtraction(BaseModel):
                 if not item.accepted:
                     issue(field, f"证据不清楚，暂不采用：{item.fact}")
         for sequence in self.action_sequences:
-            if not all(step.accepted for step in sequence.steps):
-                issue("actions", "动作序列存在不确定步骤，整组暂不作为生图动作依据")
+            if len(sequence.confirmed_steps()) != len(sequence.steps) and not sequence.quote_review_reasons():
+                issue("actions", "动作序列存在不确定步骤，仅采用独立确认的步骤，不补画缺失状态")
 
     def _select_features(self) -> None:
         decisions: dict[int, FeatureDecision] = {}
@@ -664,11 +674,17 @@ Schema:
 """
 
 
-def extraction_prompt_schema(template_key: str = "douyin-miaoshou-v1") -> dict[str, Any]:
+def extraction_prompt_schema(template_key: str = "douyin-miaoshou-v1", *,
+                             with_preparation: bool = False) -> dict[str, Any]:
     """Exclude compatibility and derived fields from model output, not validation."""
     schema = SemanticProductExtraction.model_json_schema(mode="validation")
     for name in ("action_story", "feature_selection", "function_evidence", "title_verification"):
         schema["properties"].pop(name, None)
+    schema["properties"].pop("preparation", None)
+    if with_preparation:
+        from app.product_preparation import extraction_preparation_schema
+
+        schema["properties"]["preparation"] = extraction_preparation_schema(template_key)
     if template_key == "amazon-us-v1":
         for name in ("design_inspiration", "function"):
             schema["properties"].pop(name, None)
@@ -694,6 +710,33 @@ def extraction_prompt_schema(template_key: str = "douyin-miaoshou-v1") -> dict[s
     visit(schema["properties"])
     schema["$defs"] = {name: value for name, value in definitions.items() if name in referenced}
     return schema
+
+
+def extraction_response_schema(template_key: str, *, with_preparation: bool) -> dict[str, Any]:
+    """Use the provider's strict subset; local validators retain all evidence rules."""
+    def strict(value):
+        if isinstance(value, list):
+            return [strict(item) for item in value]
+        if not isinstance(value, dict):
+            return value
+        result = {
+            key: ({name: strict(child) for name, child in item.items()}
+                  if key in {"properties", "$defs"} else strict(item))
+            for key, item in value.items() if key not in {"default", "title"}
+        }
+        if "const" in result:
+            result["enum"] = [result.pop("const")]
+        if "prefixItems" in result:
+            items = result.pop("prefixItems")
+            if any(item != items[0] for item in items):
+                raise ValueError("Extraction tuples must have homogeneous item types")
+            result["items"] = items[0]
+        if result.get("type") == "object":
+            result["additionalProperties"] = False
+            result["required"] = list(result.get("properties", {}))
+        return result
+
+    return strict(extraction_prompt_schema(template_key, with_preparation=with_preparation))
 
 
 def _encoded_image(path: Path, bbox=None, *, coordinate_guide=False) -> tuple[dict, int]:
@@ -875,8 +918,11 @@ def extract_product(paths: list[Path], config: dict[str, str], progress=None, ca
                 "design_inspiration is a brief grounded summary, never an invented backstory.",
                 "Do not generate design_inspiration or other attribute summaries for Amazon.",
             ).replace("will NOT enter product attributes", "are not selected as distinctive image details")
+        response_schema = extraction_response_schema(
+            template_key, with_preparation=unified_preparation_enabled(config),
+        )
         content = [{"type": "input_text", "text": prompt
-                    + json.dumps(extraction_prompt_schema(template_key), separators=(",", ":"))
+                    + json.dumps(response_schema, separators=(",", ":"))
                     + "\nReturn ONE complete valid JSON object only, with no prose or Markdown fences. "
                     "Evidence kind MUST be exactly printed (exact text quote) or visual (observation). "
                     "Do not output legacy action_story or computed feature_selection/function_evidence. "
@@ -912,8 +958,10 @@ def extract_product(paths: list[Path], config: dict[str, str], progress=None, ca
     for model in models:
         try:
             requests = []
+            format_mode = "json_schema"
 
             def request(items, phase):
+                nonlocal format_mode
                 if cancel_check and cancel_check():
                     raise ImageGenerationCancelled("商品处理已取消")
                 if style == "chat_completions":
@@ -933,30 +981,84 @@ def extract_product(paths: list[Path], config: dict[str, str], progress=None, ca
                         payload = {"model": model, "messages" if style == "chat_completions" else "input":
                                    [{"role": "user", "content": items}]}
                         format_key = "response_format" if style == "chat_completions" else "text"
-                        payload[format_key] = (
-                            {"type": "json_object"} if style == "chat_completions"
-                            else {"format": {"type": "json_object"}}
-                        )
-                        try:
-                            response = http_json(endpoint, api_key=key, payload=payload, timeout=240, retries=0)
-                        except HttpRequestError as error:
-                            # Compatibility fallback only for an explicitly rejected JSON-mode parameter.
-                            message = str(error).lower()
-                            format_named = "response_format" in message or "text.format" in message or "json_object" in message
-                            rejected = any(word in message for word in ("unsupported", "not supported", "unknown parameter", "unrecognized"))
-                            if error.status_code not in {400, 422} or not format_named or not rejected:
-                                raise
-                            diagnostic_event(logger, "recognition_json_mode_unavailable")
-                            payload = {name: value for name, value in payload.items() if name != format_key}
-                            response = http_json(endpoint, api_key=key, payload=payload, timeout=240, retries=0)
+                        request_key = uuid4().hex
+                        connection_retry_used = False
+                        while True:
+                            if cancel_check and cancel_check():
+                                raise ImageGenerationCancelled("商品处理已取消")
+                            if format_mode == "json_schema":
+                                contract = {"name": "product_extraction", "strict": True, "schema": response_schema}
+                                payload[format_key] = (
+                                    {"type": "json_schema", "json_schema": contract}
+                                    if style == "chat_completions" else
+                                    {"format": {"type": "json_schema", **contract}}
+                                )
+                            elif format_mode == "json_object":
+                                payload[format_key] = (
+                                    {"type": "json_object"} if style == "chat_completions"
+                                    else {"format": {"type": "json_object"}}
+                                )
+                            else:
+                                payload.pop(format_key, None)
+                            try:
+                                response = http_json(
+                                    endpoint, api_key=key, payload=dict(payload), timeout=240, retries=0,
+                                    idempotency_key=request_key,
+                                )
+                                break
+                            except HttpRequestError as error:
+                                if error.status_code is None and not connection_retry_used:
+                                    connection_retry_used = True
+                                    diagnostic_event(logger, "recognition_connection_retry",
+                                                     max_connection_retries=1, same_idempotency_key=True)
+                                    if progress:
+                                        progress("识别服务连接中断，按相同请求重试一次")
+                                    time.sleep(2)
+                                    continue
+                                message = str(error).lower()
+                                format_named = any(name in message for name in (
+                                    "response_format", "text.format", "json_object", "json_schema",
+                                ))
+                                rejected = any(word in message for word in (
+                                    "unsupported", "not supported", "unknown parameter", "unrecognized",
+                                ))
+                                if (not format_mode or error.status_code not in {400, 422}
+                                        or not format_named or not rejected):
+                                    raise
+                                previous_mode = format_mode
+                                # If the entire parameter is rejected, don't send it again.
+                                format_mode = ("json_object" if format_mode == "json_schema"
+                                               and "json_schema" in message else "")
+                                request_key = uuid4().hex
+                                diagnostic_event(logger, "recognition_json_mode_unavailable",
+                                                 rejected_mode=previous_mode, fallback_mode=format_mode)
                     audit["response_id"] = response.get("id")
                 if cancel_check and cancel_check():
                     raise ImageGenerationCancelled("商品处理已取消")
                 return response
 
-            response = request(content, "recognition_request")
-            with diagnostic_phase(logger, "recognition_validate"):
-                facts = _validated_extraction(response, len(paths), template_key=template_key)
+            def validated_request(items, phase):
+                for output_attempt in range(2):
+                    response = request(items, phase if output_attempt == 0 else phase + "_correction")
+                    try:
+                        with diagnostic_phase(logger, "recognition_validate"):
+                            return _validated_extraction(response, len(paths), template_key=template_key)
+                    except ValueError as error:
+                        structural = isinstance(error, ValidationError) or str(error).startswith("EXTRACTION_JSON_INVALID:")
+                        if not structural or output_attempt:
+                            raise
+                        diagnostic_event(logger, "recognition_output_retry", max_corrections=1,
+                                         reason="schema_validation" if isinstance(error, ValidationError) else "invalid_json")
+                        if progress:
+                            progress("识别输出结构不完整，重新校验一次")
+                        items = [*items, {"type": "input_text", "text": (
+                            "The previous response failed JSON/schema validation. Read the ORIGINAL images again. "
+                            "Return one COMPLETE object matching the ROOT schema with ALL closing delimiters. "
+                            "Facts, subject and preparation are ROOT siblings; en and zh-CN are siblings in each "
+                            "language map. Do not repair or invent absent source facts. Keep exact evidence concise."
+                        )}]
+
+            facts = validated_request(content, "recognition_request")
             refinements = list(facts.refinement_requests)
             if refinements:
                 if progress:
@@ -977,8 +1079,7 @@ def extract_product(paths: list[Path], config: dict[str, str], progress=None, ca
                     item, _ = _encoded_image(paths[region.image_index], region.bbox)
                     refined_content.append(item)
                 try:
-                    refined = _validated_extraction(request(refined_content, "recognition_refinement"), len(paths),
-                                                    template_key=template_key)
+                    refined = validated_request(refined_content, "recognition_refinement")
                     # Only requested fields may change; preserve the first pass's subject and other facts.
                     fields = {region.field for region in refinements}
                     mapping = {
@@ -1018,7 +1119,9 @@ def extract_product(paths: list[Path], config: dict[str, str], progress=None, ca
         except HttpRequestError as error:
             if error.status_code == 429:
                 raise VisionRateLimited("商品处理视觉服务限流", retry_after=error.retry_after or 30) from error
-            failures.append({"model": model, "error": f"HTTP {error.status_code or 'connection'}"})
+            detail = (f"HTTP {error.status_code}" if error.status_code else
+                      "商品识别服务连接中断或超时；一次连接重试后仍未取得完整响应")
+            failures.append({"model": model, "error": detail})
         except ValueError as error:
             if str(error).startswith("MULTIPLE_PRODUCTS"):
                 raise
@@ -1325,7 +1428,7 @@ def _prepare_product(
     draft.form_data["_processing_detail_image_sha256"] = hashlib.sha256(white.read_bytes()).hexdigest()
     # Preserve visual action evidence separately from the subject and layout references.
     sequences = (
-        [sequence for sequence in facts.action_sequences if all(step.accepted for step in sequence.steps)]
+        [sequence for sequence in facts.action_sequences if sequence.confirmed_steps()]
         if facts.extraction_profile in SEMANTIC_PROFILES else
         [facts.action_story] if facts.action_story is not None else []
     )
@@ -1333,20 +1436,58 @@ def _prepare_product(
     action_sources = []
     action_facts = []
     for sequence in sequences:
-        original = paths[sequence.image_index]
-        source_asset = next((asset for asset in draft.assets if Path(asset.path).resolve() == original.resolve()), None)
-        if source_asset is not None:
+        steps = sequence.confirmed_steps() if isinstance(sequence, ActionSequence) else sequence.steps
+        regions = [sequence]
+        if len(steps) != len(sequence.steps):
+            # Crop only confirmed step evidence; the full panel may include rejected states.
+            regions = [
+                ImageRegion(
+                    image_index=image_index,
+                    bbox=(
+                        min(item.bbox[0] for item in entries), min(item.bbox[1] for item in entries),
+                        max(item.bbox[2] for item in entries), max(item.bbox[3] for item in entries),
+                    ),
+                )
+                for step in steps
+                for image_index in dict.fromkeys(item.image_index for item in step.evidence if item.kind == "visual")
+                if (entries := [item for item in step.evidence if item.image_index == image_index and item.kind == "visual"])
+            ]
+            rejected_evidence = [
+                item for step in sequence.steps if step not in steps for item in step.evidence
+            ]
+            regions = [
+                region for region in regions
+                if not any(
+                    item.image_index == region.image_index
+                    and min(item.bbox[2], region.bbox[2]) > max(item.bbox[0], region.bbox[0])
+                    and min(item.bbox[3], region.bbox[3]) > max(item.bbox[1], region.bbox[1])
+                    for item in rejected_evidence
+                )
+            ]
+            steps = [
+                step for step in steps if any(
+                    item.kind == "visual" and item.image_index == region.image_index
+                    and item.bbox[0] >= region.bbox[0] and item.bbox[1] >= region.bbox[1]
+                    and item.bbox[2] <= region.bbox[2] and item.bbox[3] <= region.bbox[3]
+                    for item in step.evidence for region in regions
+                )
+            ]
+        for region in regions:
+            original = paths[region.image_index]
+            source_asset = next((asset for asset in draft.assets if Path(asset.path).resolve() == original.resolve()), None)
+            if source_asset is None:
+                continue
             with Image.open(original) as source:
                 source = ImageOps.exif_transpose(source).convert("RGB")
                 w, h = source.size
-                left, top, right, bottom = sequence.bbox
+                left, top, right, bottom = region.bbox
                 crop = source.crop((int(left * w), int(top * h), math.ceil(right * w), math.ceil(bottom * h)))
                 crop.thumbnail((2048, 2048))
                 action_crops.append(crop)
             action_sources.append({
                 "original_asset_id": str(source_asset.id), "original_sha256": source_asset.sha256,
             })
-            action_facts.extend(step.fact for step in sequence.steps)
+        action_facts.extend(step.fact for step in steps)
     if action_crops:
         width = max(crop.width for crop in action_crops)
         composite = Image.new("RGB", (width, sum(crop.height for crop in action_crops)), "white")

@@ -88,10 +88,10 @@ SKU库存：100
         self.assertEqual(template.title_label, "中文商品标题")
         self.assertEqual(template.title_min_length, 1)
         self.assertFalse(template.spec_required)
-        self.assertEqual(template.image_profile, "zh-cn-six-v2")
+        self.assertEqual(template.image_profile, "zh-cn-six-v3")
         self.assertEqual(template.export_profile, "miaoshou-v1")
         amazon = next(item for item in templates if item.key == "amazon-us-v1")
-        self.assertEqual(amazon.image_profile, "amazon-detail-four-v1")
+        self.assertEqual(amazon.image_profile, "amazon-detail-four-v2")
         self.assertEqual(amazon.export_profile, "amazon-us")
 
     def test_image_counts_follow_template_instead_of_language(self) -> None:

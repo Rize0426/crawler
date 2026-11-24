@@ -44,6 +44,7 @@ from app.importers import (
     import_txt, merge_txt_context,
 )
 from app.importers.service import import_content_sha256
+from app.importers.deduplication import find_duplicate_import
 from app.importers.listing import parse_listing_text
 from app.importers.vision import analyze_product_images
 from app.io_utils import atomic_write_text, save_json
@@ -372,7 +373,7 @@ def parse_import(import_id: str) -> None:
         received_at = _utc_now()
         queued_at = getattr(record, "updated_at", None) or getattr(record, "created_at", None)
         source = Path(record.storage_path)
-        content_sha256 = import_content_sha256(source)
+        content_sha256 = (getattr(record, "summary", None) or {}).get("content_sha256") or import_content_sha256(source)
         lock_key: int | None = None
         lock_acquired = False
         lock_connection = None
@@ -399,17 +400,10 @@ def parse_import(import_id: str) -> None:
             )
             if record is None or record.status != "pending":
                 return
-            earlier_records = db.scalars(select(ImportRecord).where(
-                ImportRecord.batch_id == record.batch_id,
-                ImportRecord.id != record.id,
-                ImportRecord.created_at <= record.created_at,
-                ImportRecord.status.in_({"pending", "parsing", "completed"}),
-            )).all()
-            duplicate = next((
-                item for item in earlier_records
-                if (getattr(item, "kind", "") == "product_processing") == (getattr(record, "kind", "") == "product_processing")
-                and Path(item.storage_path).exists() and import_content_sha256(Path(item.storage_path)) == content_sha256
-            ), None)
+            duplicate = find_duplicate_import(
+                db, record.batch_id, content_sha256,
+                processing=getattr(record, "kind", "") == "product_processing", before=record,
+            )
             summary = dict(record.summary or {})
             summary["content_sha256"] = content_sha256
             if isinstance(queued_at, datetime) and queued_at.tzinfo is not None:
@@ -518,6 +512,22 @@ def parse_import(import_id: str) -> None:
                 "size_chart_images": [], "detail_images": [], "excluded_style_references": [],
             }
             timings["vision_seconds"] = round(time.monotonic() - phase_started, 3)
+            from app.importers.main_image import ensure_import_main_image
+
+            phase_started = time.monotonic()
+            import_record_id = record.id
+
+            def import_cancelled() -> bool:
+                with SessionLocal() as check_db:
+                    status = check_db.scalar(select(ImportRecord.status).where(ImportRecord.id == import_record_id))
+                    return status is None or status == "cancelled"
+
+            vision = ensure_import_main_image(
+                draft, vision, vision_config,
+                (source if source.is_dir() else source.parent) / "prepared",
+                cancel_check=import_cancelled,
+            )
+            timings["main_image_seconds"] = round(time.monotonic() - phase_started, 3)
             # 视觉服务只保留原文；发布模板适配器在下一步负责目标语言与平台字段。
             if not unified:
                 apply_vision_form_data(
@@ -587,7 +597,12 @@ def parse_import(import_id: str) -> None:
             elif vision.get("requires_review"):
                 record.status = "completed"
                 record.error_code = "VISION_REVIEW_REQUIRED"
-                record.error_message = "图片分类已完成，但低置信度或同主体判断需要人工确认"
+                main_status = (vision.get("main_image_generation") or {}).get("status")
+                record.error_message = {
+                    "failed": "白底主图生成失败，已保留商品字段和原图；请检查图片服务或补传主图",
+                    "generated": "已补生成白底主图，请核对主体完整性、配色和文字移除结果后保存",
+                    "reference_review_required": "缺少合格白底主图，且未确认可用的完整商品参考图，请人工确认后补图",
+                }.get(main_status, "图片分类已完成，但低置信度或同主体判断需要人工确认")
             else:
                 record.status = "completed"
                 record.error_code = None

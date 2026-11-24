@@ -315,7 +315,7 @@ def context_from_product(
         }} if not amazon_listing_details and all(form_data.get(key) for key in (
             "_processing_extraction", "_processing_detail_sources", "_processing_detail_image_sha256",
         )) else {}),
-        **({"detail_product_copy": detail_product_copy} if template_key == "amazon-us-v1" else {}),
+        "detail_product_copy": detail_product_copy,
         **({"detail_facts_source": AMAZON_DETAIL_SOURCE_VERSION} if amazon_listing_details else {}),
         "action_reference": {"policy": "processing-action-03-v1", "sha256": evidence.get("sha256"), "facts": action_facts} if action_images else None,
         "component_colors": draft.component_colors,
@@ -372,6 +372,10 @@ def context_from_product(
             product_info=description,
             detail_facts=detail_facts if isinstance(prepared, dict) else detail_sources_from_fields({**form_data, "attributes": description}),
             generation_product_copy=english_copy,
+            detail_product_copy="\n".join(filter(None, (
+                draft_title,
+                "Fixed component colors: " + ", ".join(draft.component_colors) if draft.component_colors else "",
+            ))),
             specification_copy="\n".join(
                 f"{label}: {value} mm" for label, value in (
                     ("Length", draft.product_length.value), ("Width", draft.product_width.value),
