@@ -22,7 +22,8 @@ storage/rule_versions.sqlite3
 storage/*.log
 storage/*.err.log
 storage/rule_center_*.json
+storage/acceptance/
 
-%SystemDrive%/
+/delivery/
 rename_probe_old.txt
 secrets/
